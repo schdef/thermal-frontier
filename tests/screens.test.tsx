@@ -1,17 +1,18 @@
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { LandAuctionScreen } from '../src/components/LandAuctionScreen';
+import { LiveOperationScreen } from '../src/components/LiveOperationScreen';
 import { PlanetSelectScreen } from '../src/components/PlanetSelectScreen';
-import { ProductionSetupScreen } from '../src/components/ProductionSetupScreen';
 import { RoundReportScreen } from '../src/components/RoundReportScreen';
-import { SurfaceSurveyScreen } from '../src/components/SurfaceSurveyScreen';
-import { TurmoilDrillingScreen } from '../src/components/TurmoilDrillingScreen';
-import { DEFAULT_TELEMETRY } from '../src/game/session';
-import { surveyFixture } from '../src/ui/fixtures';
+import { createAuctionSet } from '../src/simulation/auction';
+import { generateCaldera7Parcels } from '../src/simulation/generation';
+import { createInitialPlantChainState } from '../src/simulation/update';
 
-describe('6-Stage UI & Screen Experience Specifications', () => {
-  it('Screen 1: Planet Select renders brand lockup, 2D Zephyr-7 art, sector buttons, specs, and Start Round', () => {
+describe('4-Step UI & Screen Experience Specifications', () => {
+  it('Step 1: Planet Select renders brand lockup, 2D Zephyr-7 art, sector buttons, specs, and Start Round', () => {
     const markup = renderToStaticMarkup(
       <PlanetSelectScreen
         campaignRound={1}
@@ -51,7 +52,7 @@ describe('6-Stage UI & Screen Experience Specifications', () => {
     expect(markup).toContain('Basalt-Prime');
   });
 
-  it('Screen 2: Land Auction renders 2x3 grid of 6 isometric parcel cards, 3 rivals, timer capsule, stepper, and trophy banner', () => {
+  it('Step 2: Land Auction renders 2x3 grid of 6 isometric parcel cards, 4 operators, 1-parcel rule, and Start Live Ops CTA', () => {
     const dummyParcels = [
       { id: 'p-1', name: 'Ignis Caldera', region: 'Zephyr-7', terrain: 'Volcanic vents', clue: 'clue', temperature: '140°C', depth: '3 fissures', potential: 'High', marketDistance: '12km', currentBid: 420, nextBid: 460, bidder: 'Rival', timeLeft: '42s', trend: 'rising' as const },
       { id: 'p-2', name: 'Glacial Rift', region: 'Zephyr-7', terrain: 'Ice permafrost', clue: 'clue', temperature: '20°C', depth: '2 fissures', potential: 'Medium', marketDistance: '8km', currentBid: 300, nextBid: 330, bidder: 'Rival', timeLeft: '42s', trend: 'steady' as const },
@@ -70,16 +71,13 @@ describe('6-Stage UI & Screen Experience Specifications', () => {
         timeRemainingSeconds={42}
         isOpen={true}
         auctionEnded={false}
-        playerWon={false}
+        playerWon={true}
         onSelectParcel={() => undefined}
         onBid={() => undefined}
         onWithdraw={() => undefined}
+        onProceedToOperations={() => undefined}
       />,
     );
-
-    expect(markup).toContain('Land Auction');
-    expect(markup).toContain('Bid for the best parcels!');
-    expect(markup).toContain('00:00:42');
 
     expect(markup).toContain('tf-parcels-grid-2x3');
     expect(markup).toContain('#1');
@@ -91,82 +89,124 @@ describe('6-Stage UI & Screen Experience Specifications', () => {
     expect(markup).toContain('tf-art-desert');
     expect(markup).toContain('tf-art-basalt');
 
+    expect(markup).toContain('1 Parcel per Company · All 4 Operators Get Land');
+    expect(markup).toContain('You');
     expect(markup).toContain('Caelum');
     expect(markup).toContain('Vanguard');
     expect(markup).toContain('Helios');
     expect(markup).toContain('Current Bid');
     expect(markup).toContain('Your Bid');
     expect(markup).toContain('Place Bid');
-    expect(markup).toContain('▲');
-    expect(markup).toContain('▼');
+    expect(markup).toContain('All Operators Secured Land — Start Live Ops ▶');
     expect(markup).toContain('Highest Bidder Gets the Parcel!');
-  });
 
-  it('Screen 3: Surface Survey renders hexagonal map, rover with light cone, legend, and Scan Area', () => {
-    const markup = renderToStaticMarkup(
-      <SurfaceSurveyScreen
-        cash={1000}
-        tools={surveyFixture}
-        roverScans={[]}
-        onSelectTool={() => undefined}
-        onPurchase={() => undefined}
-        onProceedToDrilling={() => undefined}
+    // Verify 1-parcel-per-company secured badges & disabled bidding on other open parcels
+    const simParcels = generateCaldera7Parcels(42);
+    const auctions = createAuctionSet(simParcels, { playerCash: 1000, seed: 42 });
+    auctions[simParcels[0].id] = {
+      ...auctions[simParcels[0].id],
+      status: 'ended',
+      winnerId: 'player',
+      finalPrice: 200,
+    };
+    auctions[simParcels[1].id] = {
+      ...auctions[simParcels[1].id],
+      status: 'ended',
+      winnerId: 'rival-1',
+      finalPrice: 180,
+    };
+    const lockedMarkup = renderToStaticMarkup(
+      <LandAuctionScreen
+        parcels={simParcels.map((p, idx) => ({
+          id: p.id,
+          name: p.name ?? `Parcel ${idx + 1}`,
+          region: 'Zephyr-7',
+          terrain: 'Basalt',
+          clue: '100°C',
+          temperature: '100°C',
+          depth: '2 fissures',
+          potential: 'High',
+          marketDistance: '10 km',
+          currentBid: auctions[p.id].currentBid,
+          nextBid: auctions[p.id].nextMinimumBid,
+          bidder: 'None',
+          timeLeft: '40s',
+          trend: 'steady' as const,
+        }))}
+        auctions={auctions}
+        budget={800}
+        selectedParcelId={simParcels[2].id}
+        playerWon={true}
+        onSelectParcel={() => undefined}
+        onBid={() => undefined}
+        onWithdraw={() => undefined}
+        onProceedToOperations={() => undefined}
       />,
     );
-
-    expect(markup).toContain('Surface Survey');
-    expect(markup).toContain('Explore the planet and find the best underground resources!');
-    expect(markup).toContain('tf-survey-hex-svg');
-    expect(markup).toContain('tf-survey-rover');
-    expect(markup).toContain('headlightGlow');
-    expect(markup).toContain('Find:');
-    expect(markup).toContain('Thermal Hotspots');
-    expect(markup).toContain('Minerals');
-    expect(markup).toContain('Stable Ground');
-    expect(markup).toContain('Scan Area');
-    expect(markup).toContain('Surface scanner');
-    expect(markup).toContain('Proceed to Drilling ▶');
+    expect(lockedMarkup).toContain('#1 Won');
+    expect(lockedMarkup).toContain('#2 Won');
+    expect(lockedMarkup).toContain('1-parcel limit reached — bidding on other parcels is locked.');
   });
 
-  it('Screen 4: Drilling renders derrick, strata, depth markers, and interactive drawing controls without leaking hidden reservoirs', () => {
+  it('Step 3: LiveOperationScreen renders widescreen 180x94 world, clear drill-head sign, exit vat, Turmoil wheels, and bottom-to-top lava fill', () => {
+    const basePlant = createInitialPlantChainState();
+    basePlant.storageTankTH = 180;
+    basePlant.wellheadBufferTH = 42;
+    basePlant.scanCars = [
+      {
+        id: 'scan-car-1',
+        x: 34,
+        targetX: 34,
+        state: 'scanning',
+        patrolDir: 1,
+        scanCooldownSec: 6,
+        pulseProgress: 0.45,
+        totalScansDone: 1,
+      },
+    ];
+    basePlant.rovers = [
+      {
+        ...basePlant.rovers[0],
+        x: 72,
+        targetSide: 'east',
+        state: 'outbound',
+        cargoTH: 40,
+      },
+    ];
+
     const markup = renderToStaticMarkup(
-      <TurmoilDrillingScreen
-        cash={1000}
-        snapToLayer={false}
-        onToggleSnapToLayer={() => undefined}
-        onConfirmDrillPath={() => undefined}
-        onDrillingComplete={() => undefined}
-      />,
-    );
-
-    expect(markup).toContain('Drilling');
-    expect(markup).toContain('Draw your drilling path!');
-    expect(markup).toContain('Snap to Layer');
-    expect(markup).toContain('0m');
-    expect(markup).toContain('250m');
-    expect(markup).toContain('500m');
-    expect(markup).toContain('tf-surface-rig');
-    expect(markup).toContain('skyGrad');
-    expect(markup).toContain('Subsurface hidden until drilled');
-    expect(markup).not.toContain('tf-magma-chamber');
-    expect(markup).toContain('polyline');
-    expect(markup).toContain('tf-btn-undo');
-    expect(markup).toContain('tf-btn-clear');
-    expect(markup).toContain('tf-btn-confirm');
-    expect(markup).toContain('Scan Car ($35)');
-    expect(markup).toContain('Speed Mk II ($80)');
-    expect(markup).toContain('Mk I (1×)');
-
-    const echoMarkup = renderToStaticMarkup(
-      <TurmoilDrillingScreen
-        cash={1000}
-        snapToLayer={false}
-        drillSpeedLevel={4}
+      <LiveOperationScreen
+        cash={965}
+        plant={basePlant}
+        wells={[
+          {
+            id: 'well-01',
+            name: 'W-01',
+            parcelId: 'p-1',
+            path: [
+              { x: 50, y: 18 },
+              { x: 50, y: 55 },
+              { x: 64, y: 78 },
+            ],
+            totalLength: 60,
+            maxDepth: 390,
+            cost: 80,
+            crossedLayers: ['ashstone', 'fracture', 'obsidian'],
+            intersectedFaults: [],
+            intersectedAquifers: [],
+            tappedReservoirIds: [],
+            flowContribution: 0,
+            wellheadTempC: 0,
+            status: 'drilling',
+            drillProgress01: 0.5,
+            drillDurationSeconds: 10,
+          },
+        ]}
         echoScans={[
           {
             id: 'echo-1',
             parcelId: 'p-1',
-            scanX: 50,
+            scanX: 34,
             radiusX: 28,
             cost: 35,
             timestamp: 1,
@@ -174,62 +214,149 @@ describe('6-Stage UI & Screen Experience Specifications', () => {
               {
                 id: 'ping-1',
                 kind: 'thermal',
-                approxX: 58,
+                approxX: 38,
                 approxY: 74,
                 radius: 10,
                 strength: 0.85,
-                tempBand: '240–290°C',
-                label: 'Thermal Echo',
+                tempBand: '240–300°C',
+                label: 'Thermal Anomaly Echo',
               },
             ],
           },
         ]}
-        onToggleSnapToLayer={() => undefined}
-        onConfirmDrillPath={() => undefined}
-        onDrillingComplete={() => undefined}
-      />,
-    );
-
-    expect(echoMarkup).toContain('tf-surface-scan-car');
-    expect(echoMarkup).toContain('tf-echo-ping--thermal');
-    expect(echoMarkup).toContain('240–290°C');
-    expect(echoMarkup).toContain('Max Speed (Mk IV)');
-    expect(echoMarkup).not.toContain('tf-magma-chamber');
-  });
-
-  it('Screen 5: Production Setup renders circulation loop, telemetry, storage, export, and return fluid loop', () => {
-    const markup = renderToStaticMarkup(
-      <ProductionSetupScreen
-        cash={2500}
-        storedTherm={240}
-        storageCapacity={500}
-        telemetry={DEFAULT_TELEMETRY}
-        currentPrice={125}
         isPaused={false}
         speed={1}
-        returnLoopActive={true}
         onTogglePause={() => undefined}
         onSetSpeed={() => undefined}
-        onToggleReturnLoop={() => undefined}
-        onExportToMarket={() => undefined}
-        onSettleRound={() => undefined}
+        onFinishRound={() => undefined}
       />,
     );
 
-    expect(markup).toContain('Production Setup');
-    expect(markup).toContain('Turn the heat into profit!');
-    expect(markup).toContain('320 °C');
-    expect(markup).toContain('120 MW');
-    expect(markup).toContain('WELLHEAD');
-    expect(markup).toContain('HEAT EXCHANGER');
-    expect(markup).toContain('STORAGE TANK');
-    expect(markup).toContain('Export (Market)');
-    expect(markup).toContain('Return Fluid');
-    expect(markup).toContain('MAGMA RESERVOIR');
-    expect(markup).toContain('Settle Round ▶');
+    // Unified 2D Widescreen World SVG elements
+    expect(markup).toContain('viewBox="0 0 180 94"');
+    expect(markup).toContain('tf-live-world-svg');
+    expect(markup).toContain('WEST');
+    expect(markup).toContain('EAST');
+    expect(markup).toContain('180/500');
+    expect(markup).toContain('tf-wellhead-buffer-vat');
+    expect(markup).toContain('EXIT VAT');
+    expect(markup).toContain('42/120');
+    expect(markup).toContain('0m');
+    expect(markup).toContain('250m');
+    expect(markup).toContain('500m');
+    expect(markup).toContain('tf-surface-rig');
+    expect(markup).toContain('tf-surface-scan-car');
+    expect(markup).toContain('tf-surface-rover');
+    expect(markup).toContain('tf-echo-ping--thermal');
+    expect(markup).toContain('~240–300°C');
+
+    // Live animated drill head, sign clearance (>= 13 horizontally & <= -4 vertically), and fog-of-war
+    expect(markup).toContain('tf-live-drilling-well');
+    expect(markup).toContain('tf-drill-head');
+    expect(markup).toContain('tf-drill-head-vibrate');
+    expect(markup).toContain('tf-drill-head-sign');
+    expect(markup).not.toContain('tf-magma-chamber');
+
+    const headMatch = markup.match(/class="tf-drill-head" transform="translate\(([^,]+),\s*([^)]+)\)/);
+    const signMatch = markup.match(/class="tf-drill-head-sign" transform="translate\(([^,]+),\s*([^)]+)\)/);
+    expect(headMatch).toBeTruthy();
+    expect(signMatch).toBeTruthy();
+    if (headMatch && signMatch) {
+      const hx = parseFloat(headMatch[1]);
+      const hy = parseFloat(headMatch[2]);
+      const sx = parseFloat(signMatch[1]);
+      const sy = parseFloat(signMatch[2]);
+      expect(Math.abs(sx - hx)).toBeGreaterThanOrEqual(13);
+      expect(sy - hy).toBeLessThanOrEqual(-4);
+    }
+
+    // Turmoil-style bottom action dock + Vehicle Allocation Wheels
+    expect(markup).toContain('Scan Car ($35)');
+    expect(markup).toContain('Patrol');
+    expect(markup).toContain('🚚 + Transport ($75)');
+    expect(markup).toContain('Snap');
+    expect(markup).toContain('Undo');
+    expect(markup).toContain('Clear');
+    expect(markup).toContain('Drill ($0)');
+    expect(markup).toContain('⚡ Drill Mk II ($80)');
+    expect(markup).toContain('tf-wheel-control--west');
+    expect(markup).toContain('tf-wheel-control--east');
+    expect(markup).toContain('Decrease West vehicles');
+    expect(markup).toContain('Increase West vehicles');
+    expect(markup).toContain('Decrease East vehicles');
+    expect(markup).toContain('Increase East vehicles');
+    expect(markup).toContain('🏠 Depot Fallback: 1');
+    expect(markup).toContain('Auto');
+    expect(markup).toContain('← West');
+    expect(markup).toContain('East →');
+    expect(markup).toContain('Hold');
+    expect(markup).toContain('🚚 Rover+ ($95)');
+    expect(markup).toContain('🛢 Depot+ ($90)');
+    expect(markup).toContain('+1 Mio');
+    expect(markup).toContain('tf-ops-toolbar');
+    expect(markup).toContain('Finish ▶');
+
+    // Bottom-to-top lava pipe fill on active parent + branch wells
+    const lavaMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={800}
+        plant={basePlant}
+        wells={[
+          {
+            id: 'well-parent',
+            name: 'W-01',
+            parcelId: 'p-1',
+            path: [
+              { x: 50, y: 18 },
+              { x: 50, y: 80 },
+            ],
+            totalLength: 62,
+            maxDepth: 400,
+            cost: 80,
+            crossedLayers: ['ashstone', 'obsidian'],
+            intersectedFaults: [],
+            intersectedAquifers: [],
+            tappedReservoirIds: [],
+            flowContribution: 0,
+            wellheadTempC: 0,
+            status: 'dry',
+            drillProgress01: 1,
+          },
+          {
+            id: 'well-branch',
+            name: 'W-02',
+            parcelId: 'p-1',
+            parentWellId: 'well-parent',
+            branchFromPoint: { x: 50, y: 50 },
+            path: [
+              { x: 50, y: 50 },
+              { x: 65, y: 82 },
+            ],
+            totalLength: 35,
+            maxDepth: 410,
+            cost: 60,
+            crossedLayers: ['obsidian'],
+            intersectedFaults: [],
+            intersectedAquifers: [],
+            tappedReservoirIds: ['res-1'],
+            flowContribution: 8,
+            wellheadTempC: 260,
+            status: 'active',
+            drillProgress01: 1,
+            lavaFillProgress01: 0.45,
+          },
+        ]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(lavaMarkup).toContain('tf-lava-column');
   });
 
-  it('Screen 6: Round Report renders real profit/loss without hiding negatives, depletion bars, and Continue', () => {
+  it('Step 4: Round Report renders real profit/loss without hiding negatives, depletion bars, and Continue', () => {
     const positiveMarkup = renderToStaticMarkup(
       <RoundReportScreen
         campaignRound={1}
@@ -294,5 +421,63 @@ describe('6-Stage UI & Screen Experience Specifications', () => {
     expect(markup).toContain('FRONTIER');
     expect(markup).toContain('Dig. Harness. Prosper.');
     expect(markup).toContain('Zephyr-7');
+  });
+
+  it('LiveOperationScreen +1 Mio button adds $1,000,000 credits locally and delegates via onAddTestCredits', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    // Standalone uncontrolled mode: starting with $10 leaves upgrades disabled until +1 Mio is clicked
+    await act(async () =>
+      root.render(
+        <LiveOperationScreen
+          cash={10}
+          isPaused={false}
+          speed={1}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      ),
+    );
+
+    const plusBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '+1 Mio',
+    ) as HTMLButtonElement;
+    const scanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Scan Car ($35)'),
+    ) as HTMLButtonElement;
+    expect(plusBtn).toBeTruthy();
+    expect(scanBtn.disabled).toBe(true);
+
+    await act(async () => plusBtn.click());
+    expect(scanBtn.disabled).toBe(false);
+    expect(container.textContent).toContain('+$1,000,000 credits added');
+
+    // Controlled mode with onAddTestCredits callback
+    const spy = vi.fn();
+    await act(async () =>
+      root.render(
+        <LiveOperationScreen
+          cash={500}
+          isPaused={false}
+          speed={1}
+          onAddTestCredits={spy}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      ),
+    );
+
+    const controlledPlusBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '+1 Mio',
+    ) as HTMLButtonElement;
+    await act(async () => controlledPlusBtn.click());
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.unmount());
+    container.remove();
   });
 });

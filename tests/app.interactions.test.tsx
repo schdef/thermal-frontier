@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { createRoundSession } from '../src/game/session';
-import { saveSession } from '../src/game/storage';
+import { loadSession, saveSession } from '../src/game/storage';
 
 describe('playable round controls', () => {
   afterEach(() => {
@@ -24,6 +24,7 @@ describe('playable round controls', () => {
 
     await act(async () => startBtn.click());
     expect(container.textContent).toContain('Land Auction');
+    expect(container.textContent).toContain('1 Parcel per Company · All 4 Operators Get Land');
     expect(container.textContent).toContain('Caelum');
     expect(container.textContent).toContain('Vanguard');
     expect(container.textContent).toContain('Helios');
@@ -32,7 +33,7 @@ describe('playable round controls', () => {
     container.remove();
   });
 
-  it('keeps survey controls locked until the player wins a parcel', async () => {
+  it('keeps Live Ops locked until the player wins a parcel', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -41,7 +42,7 @@ describe('playable round controls', () => {
 
     expect(
       Array.from(container.querySelectorAll('button')).some((button) =>
-        button.textContent?.includes('Scan Area'),
+        button.textContent?.includes('Scan Car ($35)'),
       ),
     ).toBe(false);
     expect(container.textContent).toContain('Choose land before you build anything.');
@@ -69,7 +70,7 @@ describe('playable round controls', () => {
     container.remove();
   });
 
-  it('transitions to Surface Survey once the player wins a parcel auction', async () => {
+  it('enforces 1-parcel-per-company auction resolution and transitions to Live Operations', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -77,7 +78,7 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App initialPhase="auction" />));
 
-    // Place strong bid above rival max valuations ($760 beats all 3 rivals), then let 30s countdown resolve
+    // Place strong bid above rival max valuations, then let 60s countdown resolve
     for (let step = 0; step < 7; step += 1) {
       const incBtn = Array.from(container.querySelectorAll('button')).find((b) =>
         b.textContent?.includes('+$100'),
@@ -92,21 +93,40 @@ describe('playable round controls', () => {
     await act(async () => placeBid.click());
 
     await act(async () => {
-      vi.advanceTimersByTime(35_000);
+      vi.advanceTimersByTime(62_000);
     });
 
-    expect(container.textContent).toContain('Surface Survey');
+    // Post-win Auction screen stays visible showing all 4 secured badges, locked bidding, and Start Live Ops CTA
+    expect(container.textContent).toContain('Parcel secured');
+    expect(container.textContent).toContain('1-parcel limit reached — bidding on other parcels is locked.');
+    const startLiveOpsBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('All Operators Secured Land — Start Live Ops ▶'),
+    ) as HTMLButtonElement;
+    expect(startLiveOpsBtn).toBeTruthy();
+
+    await act(async () => startLiveOpsBtn.click());
+
+    expect(container.textContent).toContain('Live Geothermal Operations');
     expect(
       Array.from(container.querySelectorAll('button')).some((b) =>
-        b.textContent?.includes('Scan Area'),
+        b.textContent?.includes('Scan Car ($35)'),
       ),
     ).toBe(true);
+    expect(container.querySelector('.tf-live-world-svg')).toBeTruthy();
+
+    // Verify 1-parcel-per-company: player owns exactly 1 parcel and all 4 operators received distinct parcels
+    const saved = loadSession();
+    expect(saved).toBeTruthy();
+    expect(saved?.ownedParcelIds.length).toBe(1);
+    const assigned = Object.values(saved?.assignedParcelByCompany ?? {});
+    expect(assigned.length).toBe(4);
+    expect(new Set(assigned).size).toBe(4);
 
     await act(async () => root.unmount());
     container.remove();
   });
 
-  it('keeps surveys locked and offers Retry Auction when rivals win all parcels', async () => {
+  it('keeps Live Ops locked and offers Retry Auction when rivals win all parcels', async () => {
     vi.useFakeTimers();
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -114,13 +134,13 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App initialPhase="auction" />));
     await act(async () => {
-      vi.advanceTimersByTime(32_000);
+      vi.advanceTimersByTime(62_000);
     });
 
     expect(container.textContent).toContain('Retry Auction');
     expect(
       Array.from(container.querySelectorAll('button')).some((b) =>
-        b.textContent?.includes('Scan Area'),
+        b.textContent?.includes('Scan Car ($35)'),
       ),
     ).toBe(false);
 
@@ -128,8 +148,9 @@ describe('playable round controls', () => {
     container.remove();
   });
 
-  it('deploys Scan Car echo scan and upgrades drill speed in Drilling phase', async () => {
-    const base = createRoundSession(42, 1000, { initialPhase: 'drill' });
+  it('dispatches Scan Cars, spawns Transport, adjusts Turmoil Market Wheels (0->1->0 depot fallback), upgrades, and settles round', async () => {
+    vi.useFakeTimers();
+    const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
     const ownedId = base.parcels[0].id;
     saveSession({
       ...base,
@@ -144,23 +165,231 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App />));
 
-    const scanCarBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Scan Car ($35)'),
+    // 1. Deploy patrolling Scan Car ($35 -> $965)
+    const patrolBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Patrol',
     ) as HTMLButtonElement;
-    expect(scanCarBtn).toBeTruthy();
-
-    await act(async () => scanCarBtn.click());
+    expect(patrolBtn).toBeTruthy();
+    await act(async () => patrolBtn.click());
     expect(container.textContent).toContain('$965');
     expect(container.querySelector('.tf-surface-scan-car')).toBeTruthy();
 
-    const speedBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Speed Mk II ($80)'),
+    // 2. Upgrade Drill Speed Mk II ($80 -> $885)
+    const drillUpgradeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Drill Mk II ($80)'),
     ) as HTMLButtonElement;
-    expect(speedBtn).toBeTruthy();
-
-    await act(async () => speedBtn.click());
+    expect(drillUpgradeBtn).toBeTruthy();
+    await act(async () => drillUpgradeBtn.click());
     expect(container.textContent).toContain('$885');
-    expect(container.textContent).toContain('Speed Mk III ($160)');
+    expect(container.textContent).toContain('Drill Mk III ($160)');
+
+    // 3. Buy second Transport vehicle (🚚 + Transport ($75) -> $810)
+    const buyTransportBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('+ Transport ($75)'),
+    ) as HTMLButtonElement;
+    expect(buyTransportBtn).toBeTruthy();
+    await act(async () => buyTransportBtn.click());
+    expect(container.textContent).toContain('$810');
+    expect(container.querySelectorAll('.tf-surface-rover').length).toBe(2);
+    expect(container.textContent).toContain('🏠 Depot Fallback: 2');
+
+    // 4. Turmoil Market Wheel: West 0 -> 1 -> 0 updates Depot Fallback (2 -> 1 -> 2)
+    const incWestBtn = container.querySelector(
+      'button[aria-label="Increase West vehicles"]',
+    ) as HTMLButtonElement;
+    const decWestBtn = container.querySelector(
+      'button[aria-label="Decrease West vehicles"]',
+    ) as HTMLButtonElement;
+    expect(incWestBtn).toBeTruthy();
+    expect(decWestBtn).toBeTruthy();
+
+    await act(async () => incWestBtn.click());
+    expect(container.textContent).toContain('🏠 Depot Fallback: 1');
+    expect(
+      container.querySelector('[aria-label="West allocated vehicles"] .tf-wheel-drum-current')
+        ?.textContent,
+    ).toBe('1');
+
+    await act(async () => decWestBtn.click());
+    expect(container.textContent).toContain('🏠 Depot Fallback: 2');
+    expect(
+      container.querySelector('[aria-label="West allocated vehicles"] .tf-wheel-drum-current')
+        ?.textContent,
+    ).toBe('0');
+
+    // 5. Upgrade Rover Capacity ($95 -> $715) & Depot Capacity ($90 -> $625)
+    const roverUpBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Rover+ ($95)'),
+    ) as HTMLButtonElement;
+    await act(async () => roverUpBtn.click());
+    expect(container.textContent).toContain('$715');
+
+    const depotUpBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Depot+ ($90)'),
+    ) as HTMLButtonElement;
+    await act(async () => depotUpBtn.click());
+    expect(container.textContent).toContain('$625');
+    expect(container.textContent).toContain('0/900');
+
+    // 6. Switch dispatch policy to West
+    const westBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('← West'),
+    ) as HTMLButtonElement;
+    await act(async () => westBtn.click());
+    expect(westBtn.className).toContain('is-active');
+
+    // 7. Advance 20fps simulation loop and verify Scan Car completes an echo scan
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+
+    // 8. Finish Round -> settles into Round Report
+    const finishBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Finish ▶'),
+    ) as HTMLButtonElement;
+    await act(async () => finishBtn.click());
+    expect(container.textContent).toContain('Round Report');
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('supports slow live progressive drilling and mid-pipe branching via 20fps simulation ticks', async () => {
+    vi.useFakeTimers();
+    const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
+    const ownedId = base.parcels[0].id;
+    saveSession({
+      ...base,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+      wells: [
+        {
+          id: 'well-01',
+          name: 'W-01',
+          parcelId: ownedId,
+          path: [
+            { x: 50, y: 18 },
+            { x: 50, y: 78 },
+          ],
+          totalLength: 60,
+          maxDepth: 390,
+          cost: 80,
+          crossedLayers: ['ashstone', 'fracture', 'obsidian'],
+          intersectedFaults: [],
+          intersectedAquifers: [],
+          tappedReservoirIds: [],
+          flowContribution: 0,
+          wellheadTempC: 0,
+          status: 'drilling',
+          drillProgress01: 0,
+          drillDurationSeconds: 10,
+        },
+      ],
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App />));
+
+    // Mid-drilling: drill head visible, reservoir still hidden under fog-of-war
+    expect(container.querySelector('.tf-live-drilling-well')).toBeTruthy();
+    expect(container.querySelector('.tf-drill-head-vibrate')).toBeTruthy();
+
+    // Advance enough time at 3x speed for drilling to finish
+    const speed3Btn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '3x',
+    ) as HTMLButtonElement;
+    await act(async () => speed3Btn.click());
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+
+    expect(container.querySelector('.tf-live-drilling-well')).toBeNull();
+    expect(container.querySelector('.tf-well-path')).toBeTruthy();
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('keeps title, PhaseRail, New Game, Reset, and Ledger hidden in ☰ menu popover until clicked', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App initialPhase="auction" />));
+
+    const menuBtn = container.querySelector('button[aria-label="Menu"]') as HTMLButtonElement;
+    const popover = container.querySelector('.tf-hud-menu-popover') as HTMLElement;
+    expect(menuBtn).toBeTruthy();
+    expect(popover).toBeTruthy();
+
+    // Collapsed by default
+    expect(menuBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(popover.hasAttribute('hidden')).toBe(true);
+    expect(popover.className).not.toContain('is-open');
+
+    // Menu popover contains brand title, round, PhaseRail, Ledger, New Game, Reset
+    expect(popover.textContent).toContain('Thermal Frontier · Zephyr-7');
+    expect(popover.textContent).toContain('Round 01');
+    expect(popover.querySelector('.tf-phase-rail')).toBeTruthy();
+    expect(popover.textContent).toContain('Ledger');
+    expect(popover.textContent).toContain('New Game');
+    expect(popover.textContent).toContain('Reset');
+
+    // Open menu
+    await act(async () => menuBtn.click());
+    expect(menuBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(popover.hasAttribute('hidden')).toBe(false);
+    expect(popover.className).toContain('is-open');
+
+    // Click Ledger inside menu -> closes popover and updates notice
+    const ledgerBtn = popover.querySelector(
+      'button[aria-label="Open company ledger"]',
+    ) as HTMLButtonElement;
+    expect(ledgerBtn).toBeTruthy();
+    await act(async () => ledgerBtn.click());
+    expect(popover.hasAttribute('hidden')).toBe(true);
+    expect(popover.textContent).toContain('Ledger:');
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('+1 Mio button adds $1,000,000 credits in full App Live Ops flow without inflating sales', async () => {
+    const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
+    const ownedId = base.parcels[0].id;
+    saveSession({
+      ...base,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App />));
+
+    const plusBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '+1 Mio',
+    ) as HTMLButtonElement;
+    expect(plusBtn).toBeTruthy();
+    await act(async () => plusBtn.click());
+
+    expect(container.textContent).toContain('$1,001,000');
+    expect(loadSession()?.cash).toBe(1_001_000);
+
+    const finishBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Finish ▶'),
+    ) as HTMLButtonElement;
+    await act(async () => finishBtn.click());
+    expect(container.textContent).toContain('Round Report');
+    expect(container.textContent).toContain('Electricity revenue');
 
     await act(async () => root.unmount());
     container.remove();

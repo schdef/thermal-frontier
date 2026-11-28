@@ -14,20 +14,48 @@ export const PHASES: Array<{
   shortLabel: string;
   icon: string;
 }> = [
-  { id: 'planet', number: '01', label: 'Planet Select', shortLabel: 'Planet', icon: '🪐' },
-  { id: 'auction', number: '02', label: 'Choose land', shortLabel: 'Auction', icon: '🔨' },
-  { id: 'survey', number: '03', label: 'Surface Survey', shortLabel: 'Survey', icon: '🎯' },
-  { id: 'drill', number: '04', label: 'Drilling', shortLabel: 'Drill', icon: '🔩' },
-  { id: 'operate', number: '05', label: 'Production Setup', shortLabel: 'Plant', icon: '⚙' },
-  { id: 'settled', number: '06', label: 'Round Report', shortLabel: 'Report', icon: '🏁' },
+  { id: 'planet', number: '1', label: 'Planet', shortLabel: 'Planet', icon: '🪐' },
+  { id: 'auction', number: '2', label: 'Auction', shortLabel: 'Auction', icon: '🔨' },
+  { id: 'operate', number: '3', label: 'Live Ops', shortLabel: 'Live Ops', icon: '⚙' },
+  { id: 'settled', number: '4', label: 'Report', shortLabel: 'Report', icon: '🏁' },
 ];
 
+function normalizePhaseToStep(phase: RoundPhase): RoundPhase {
+  if (phase === 'planet') return 'planet';
+  if (phase === 'auction') return 'auction';
+  if (phase === 'report' || phase === 'settled') return 'settled';
+  return 'operate';
+}
+
 export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRailProps) {
-  const normalizedPhase: RoundPhase =
-    phase === 'production' ? 'operate' : phase === 'report' ? 'settled' : phase;
+  const normalizedPhase = normalizePhaseToStep(phase);
   const currentIndex = PHASES.findIndex((item) => item.id === normalizedPhase);
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>, target: RoundPhase, disabled: boolean) => {
+  const resolveTargetPhase = (itemId: RoundPhase): RoundPhase => {
+    if (itemId !== 'operate') return itemId;
+    if (!disabledPhases.includes('operate')) return 'operate';
+    if (!disabledPhases.includes('drill')) return 'drill';
+    if (!disabledPhases.includes('survey')) return 'survey';
+    return 'operate';
+  };
+
+  const isItemDisabled = (itemId: RoundPhase, isCurrent: boolean): boolean => {
+    if (isCurrent) return false;
+    if (itemId === 'operate') {
+      return (
+        disabledPhases.includes('operate') &&
+        disabledPhases.includes('drill') &&
+        disabledPhases.includes('survey')
+      );
+    }
+    return disabledPhases.includes(itemId);
+  };
+
+  const handleKeyDown = (
+    e: KeyboardEvent<HTMLDivElement>,
+    target: RoundPhase,
+    disabled: boolean,
+  ) => {
     if (!onSelectPhase || disabled) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
@@ -36,7 +64,10 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
   };
 
   return (
-    <nav className="tf-phase-rail" aria-label="Round progress">
+    <nav
+      className="tf-phase-rail"
+      aria-label="Round progress"
+    >
       {PHASES.map((item, index) => {
         const state =
           index < currentIndex
@@ -44,8 +75,9 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
             : index === currentIndex
               ? 'current'
               : 'upcoming';
-        const isDisabled = disabledPhases.includes(item.id);
+        const isDisabled = isItemDisabled(item.id, state === 'current');
         const clickable = Boolean(onSelectPhase) && !isDisabled;
+        const targetPhase = resolveTargetPhase(item.id);
 
         return (
           <div
@@ -57,8 +89,8 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
             aria-label={item.label}
             aria-current={state === 'current' ? 'step' : undefined}
             aria-disabled={isDisabled || undefined}
-            onClick={() => clickable && onSelectPhase?.(item.id)}
-            onKeyDown={(e) => handleKeyDown(e, item.id, isDisabled)}
+            onClick={() => clickable && onSelectPhase?.(targetPhase)}
+            onKeyDown={(e) => handleKeyDown(e, targetPhase, isDisabled)}
             role={clickable ? 'button' : undefined}
             tabIndex={clickable ? 0 : undefined}
           >

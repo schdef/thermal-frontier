@@ -29,6 +29,8 @@ export interface SettlementInput {
   wellsDrilled?: number;
   reservoirsTapped?: number;
   thermalExtractedTH?: number;
+  overflowTH?: number;
+  roverTripsCompleted?: number;
 }
 
 export interface SettlementResult extends RoundSettlement {
@@ -40,6 +42,9 @@ export interface SettlementResult extends RoundSettlement {
   avgOutputMW: number;
   peakOutputMW: number;
   utilizationPercent: number;
+  unsoldTH: number;
+  overflowTH: number;
+  roverTripsCompleted: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -134,6 +139,10 @@ export function settleRound(input: SettlementInput): SettlementResult {
       ? roundToOneDecimal(clamp((avgOutputMW / exportCapacityMW) * 100, 0, 100))
       : 0;
 
+  const unsoldTH = Math.max(0, input.unsoldTH);
+  const overflowTH = Math.max(0, input.overflowTH ?? 0);
+  const roverTripsCompleted = Math.max(0, Math.round(input.roverTripsCompleted ?? 0));
+
   return {
     totalCosts,
     constructionCost,
@@ -143,7 +152,10 @@ export function settleRound(input: SettlementInput): SettlementResult {
     roiPercent,
     depletionFraction,
     thermalExtractedTH: roundToOneDecimal(thermalExtractedTH),
-    unsoldValue: Math.max(0, input.unsoldTH) * Math.max(0, input.closingPrice),
+    unsoldTH: roundToOneDecimal(unsoldTH),
+    overflowTH: roundToOneDecimal(overflowTH),
+    roverTripsCompleted,
+    unsoldValue: unsoldTH * Math.max(0, input.closingPrice),
     costs: safeCosts,
     depletion,
     discoveredMineralsCount,
@@ -190,8 +202,9 @@ function computeDiscoveredMinerals(state: GameState, ownedParcels: Parcel[]): {
     }
   }
 
-  // Also count mineral deposits intersected or closely passed by drilled wells
+  // Also count mineral deposits intersected or closely passed by completed drilled wells
   for (const well of state.wells ?? []) {
+    if (well.status === 'planned' || well.status === 'drilling') continue;
     for (const mineral of allMinerals) {
       for (const pt of well.path) {
         if (Math.hypot(pt.x - mineral.position.x, pt.y - mineral.position.y) <= 10) {
@@ -254,6 +267,18 @@ function computeGroundStabilityScore(state: GameState, ownedParcels: Parcel[]): 
   return clamp(Math.round(baseStability - penalty), 0, 100);
 }
 
+function sumLedgerCost(state: GameState, categories: string[]): number {
+  const allowed = new Set(categories);
+  return (state.ledger ?? [])
+    .filter(
+      (entry) =>
+        entry.category !== 'grant' &&
+        entry.kind === 'cost' &&
+        allowed.has(entry.category as string),
+    )
+    .reduce((sum, entry) => sum + Math.max(0, entry.amount), 0);
+}
+
 /**
  * Compute an auditable RoundSettlement directly from real GameState metrics.
  */
@@ -262,6 +287,7 @@ export function settleGameState(state: GameState): SettlementResult {
 
   const tappedReservoirIds = new Set<string>();
   for (const well of state.wells ?? []) {
+    if (well.status === 'planned' || well.status === 'drilling') continue;
     for (const id of well.tappedReservoirIds ?? []) {
       tappedReservoirIds.add(id);
     }
@@ -291,8 +317,29 @@ export function settleGameState(state: GameState): SettlementResult {
   );
   const stabilityScore = computeGroundStabilityScore(state, ownedParcels);
 
-  const revenue = state.plant?.totalExportRevenue ?? state.salesRevenue;
-  const powerGeneratedMWh = state.plant?.totalExportedMWh ?? state.powerGeneratedMWh;
+  const rovers = state.plant?.rovers ?? state.rovers ?? [];
+  const roverRevenueTotal = rovers.reduce(
+    (sum, rover) => sum + Math.max(0, rover.totalRevenueEarned),
+    0,
+  );
+  const roverTripsCompleted = rovers.reduce(
+    (sum, rover) => sum + Math.max(0, rover.tripsCompleted),
+    0,
+  );
+  const inTransitCargoTH = rovers.reduce(
+    (sum, rover) => sum + Math.max(0, rover.cargoTH),
+    0,
+  );
+
+  const revenue = Math.max(
+    state.plant?.totalExportRevenue ?? 0,
+    state.salesRevenue ?? 0,
+    roverRevenueTotal,
+  );
+  const powerGeneratedMWh = Math.max(
+    state.plant?.totalExportedMWh ?? 0,
+    state.powerGeneratedMWh ?? 0,
+  );
   const elapsedOperatingSeconds = state.elapsedSeconds;
   const activeHours = elapsedOperatingSeconds > 0 ? elapsedOperatingSeconds / 3600 : 0;
   const avgOutputMW = activeHours > 0 ? powerGeneratedMWh / activeHours : 0;
@@ -303,32 +350,59 @@ export function settleGameState(state: GameState): SettlementResult {
     state.plantTelemetry?.powerMW ?? 0,
   );
 
+  const drilledWells = (state.wells ?? []).filter((w) => w.status !== 'planned');
   const wellsDrilled =
-    state.wells && state.wells.length > 0
-      ? state.wells.length
+    drilledWells.length > 0
+      ? drilledWells.length
       : state.drillPath && state.drillPath.length >= 2
         ? 1
         : 0;
 
-  const ledgerUpgradeTotal = (state.ledger ?? [])
-    .filter((entry) => entry.kind === 'cost' && entry.category === 'upgrades')
-    .reduce((sum, entry) => sum + entry.amount, 0);
-  const ledgerSurveyTotal = (state.ledger ?? [])
-    .filter((entry) => entry.kind === 'cost' && entry.category === 'survey')
-    .reduce((sum, entry) => sum + entry.amount, 0);
+  const echoScanCostTotal = (state.echoScans ?? []).reduce(
+    (sum, scan) => sum + Math.max(0, scan.cost),
+    0,
+  );
+  const ledgerLandTotal = sumLedgerCost(state, ['land']);
+  const ledgerSurveyTotal = sumLedgerCost(state, ['survey']);
+  const ledgerDrillingTotal = sumLedgerCost(state, ['drilling']);
+  const ledgerPipesTotal = sumLedgerCost(state, ['pipes']);
+  const ledgerUpgradeTotal = sumLedgerCost(state, ['upgrades', 'upgrade']);
+  const ledgerOperatingTotal = sumLedgerCost(state, ['operating']);
+
   const effectiveCosts: RoundCosts = {
-    ...state.costs,
+    land: Math.max(state.costs.land, ledgerLandTotal),
+    survey: Math.max(state.costs.survey, ledgerSurveyTotal, echoScanCostTotal),
+    drilling: Math.max(state.costs.drilling, ledgerDrillingTotal),
+    pipes: Math.max(state.costs.pipes, ledgerPipesTotal),
     upgrades: Math.max(state.costs.upgrades, ledgerUpgradeTotal),
-    survey: Math.max(state.costs.survey, ledgerSurveyTotal),
+    operating: Math.max(state.costs.operating, ledgerOperatingTotal),
   };
+
+  const wellheadBufferTH = Math.max(0, state.plant?.wellheadBufferTH ?? 0);
+  const depotTankTH = state.plant?.storageTankTH ?? state.storageTherm ?? 0;
+  const unsoldTH = Math.max(0, wellheadBufferTH + depotTankTH + inTransitCargoTH);
+  const overflowTH = Math.max(0, state.plant?.overflowTH ?? 0);
+
+  const markets = state.plant?.markets ?? state.markets;
+  const bestEnabledMarketPrice = markets
+    ? Math.max(
+        markets.west.enabled ? markets.west.currentPricePerMWh : 0,
+        markets.east.enabled ? markets.east.currentPricePerMWh : 0,
+      )
+    : 0;
+  const closingPrice = Math.max(
+    state.plant?.marketPricePerMWh ?? 0,
+    state.currentPrice ?? 0,
+    bestEnabledMarketPrice,
+  );
 
   return settleRound({
     revenue,
     costs: effectiveCosts,
     startingHeat,
     remainingHeat,
-    unsoldTH: state.plant?.storageTankTH ?? state.storageTherm ?? 0,
-    closingPrice: state.plant?.marketPricePerMWh ?? state.currentPrice ?? 0,
+    unsoldTH,
+    closingPrice,
     mineralsDepletedPercent: depletedPercent,
     discoveredMineralsCount: discoveredCount,
     totalMineralsCount: totalCount,
@@ -340,5 +414,7 @@ export function settleGameState(state: GameState): SettlementResult {
     elapsedOperatingSeconds,
     wellsDrilled,
     reservoirsTapped: tappedReservoirIds.size,
+    overflowTH,
+    roverTripsCompleted,
   });
 }

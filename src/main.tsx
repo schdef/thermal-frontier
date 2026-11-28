@@ -9,6 +9,7 @@ import './styles/auction.css';
 import './styles/survey.css';
 import './styles/drilling.css';
 import './styles/production.css';
+import './styles/live-ops.css';
 
 const rootElement = document.getElementById('root');
 

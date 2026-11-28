@@ -1,11 +1,19 @@
-import type { DrillSpeedTier, PlanetConfig, RivalCompanyTemplate } from './types';
+import type {
+  DepotUpgradeTier,
+  DrillSpeedTier,
+  MarketExchangeHub,
+  PlanetConfig,
+  RivalCompanyTemplate,
+  RoverUpgradeTier,
+} from './types';
 
 export const PARCEL_BIOMES = ['volcanic', 'ice', 'forest', 'crystal', 'desert', 'basalt'] as const;
 export type ParcelBiome = typeof PARCEL_BIOMES[number];
 
 export const DEPTH_MARKERS = [0, 250, 500] as const;
 export const MAX_DRILL_DEPTH_METERS = 500;
-export const BASE_DRILL_SPEED_UNITS_PER_SEC = 9.0;
+export const BASE_DRILL_SPEED_UNITS_PER_SEC = 3.6;
+export const LAVA_RISE_DURATION_SECONDS = 3.2;
 
 export const DRILL_UPGRADE_TIERS: readonly DrillSpeedTier[] = [
   {
@@ -38,6 +46,115 @@ export const DRILL_UPGRADE_TIERS: readonly DrillSpeedTier[] = [
   },
 ] as const;
 
+export const DEPOT_UPGRADE_TIERS: readonly DepotUpgradeTier[] = [
+  {
+    level: 1,
+    name: 'Thermal Silo Mk I',
+    storageCapacityTH: 500,
+    upgradeCost: 0,
+    description: 'Baseline 500 TH insulated surface depot',
+  },
+  {
+    level: 2,
+    name: 'Thermal Silo Mk II',
+    storageCapacityTH: 900,
+    upgradeCost: 90,
+    description: 'Pressurized dual-tank depot (900 TH cap)',
+  },
+  {
+    level: 3,
+    name: 'Thermal Silo Mk III',
+    storageCapacityTH: 1400,
+    upgradeCost: 170,
+    description: 'High-volume phase-change bank (1,400 TH cap)',
+  },
+  {
+    level: 4,
+    name: 'Thermal Silo Mk IV',
+    storageCapacityTH: 2200,
+    upgradeCost: 280,
+    description: 'Industrial mega-accumulator (2,200 TH cap)',
+  },
+] as const;
+
+export const ROVER_FLEET_COSTS = {
+  initialRovers: 1,
+  maxRovers: 6,
+  costByUnitNumber: {
+    1: 0,
+    2: 75,
+    3: 115,
+    4: 165,
+    5: 225,
+    6: 295,
+  } as Readonly<Record<number, number>>,
+} as const;
+
+export const ROVER_UPGRADE_TIERS: readonly RoverUpgradeTier[] = [
+  {
+    level: 1,
+    name: 'Rover Chassis Mk I',
+    capacityTH: 40,
+    speedUnitsPerSec: 16,
+    upgradeCost: 0,
+    description: 'Baseline cryo-insulated hauler (40 TH, 16 u/s)',
+  },
+  {
+    level: 2,
+    name: 'Rover Chassis Mk II',
+    capacityTH: 65,
+    speedUnitsPerSec: 21,
+    upgradeCost: 95,
+    description: 'Pressurized cargo bay & boosted drive (65 TH, 21 u/s)',
+  },
+  {
+    level: 3,
+    name: 'Rover Chassis Mk III',
+    capacityTH: 95,
+    speedUnitsPerSec: 27,
+    upgradeCost: 180,
+    description: 'Twin-cell magnetic suspension hauler (95 TH, 27 u/s)',
+  },
+  {
+    level: 4,
+    name: 'Rover Chassis Mk IV',
+    capacityTH: 140,
+    speedUnitsPerSec: 34,
+    upgradeCost: 290,
+    description: 'Quantum-cooled express convoy rig (140 TH, 34 u/s)',
+  },
+] as const;
+
+export const DUAL_MARKET_DEFAULTS: {
+  west: MarketExchangeHub;
+  east: MarketExchangeHub;
+} = {
+  west: {
+    side: 'west',
+    name: 'West Rim Exchange',
+    x: 6,
+    currentPricePerMWh: 105,
+    basePrice: 105,
+    amplitude: 45,
+    periodSeconds: 95,
+    phaseOffset: 0,
+    priceTrend: 'rising',
+    enabled: true,
+  },
+  east: {
+    side: 'east',
+    name: 'East Basin Exchange',
+    x: 94,
+    currentPricePerMWh: 140,
+    basePrice: 115,
+    amplitude: 55,
+    periodSeconds: 130,
+    phaseOffset: Math.PI * 0.85,
+    priceTrend: 'falling',
+    enabled: true,
+  },
+};
+
 export const SIMULATION_DEFAULTS = {
   parcelCount: 6,
   parcelWidth: 100,
@@ -48,7 +165,9 @@ export const SIMULATION_DEFAULTS = {
   auctionOpeningBid: 50,
   auctionMinimumIncrement: 10,
   auctionDefaultBidStep: 25,
-  auctionDurationSeconds: 30,
+  auctionDurationSeconds: 60,
+  rivalBidCooldownSeconds: 2.5,
+  maxParcelsPerCompany: 1,
   antiSnipeThresholdSeconds: 5,
   antiSnipeExtensionSeconds: 5,
   maxAuctionExtensions: 6,
@@ -58,12 +177,19 @@ export const SIMULATION_DEFAULTS = {
   roverScanCost: 30,
   echoScanCost: 35,
   echoScanRadiusX: 28,
+  scanCarDeployCost: 35,
+  maxScanCars: 3,
+  scanCarSpeedUnitsPerSec: 14,
+  scanCarCooldownSec: 6,
+  scanCarPulseDurationSec: 1.4,
+  depotX: 50,
   drillCostPerDistance: 1.5,
   starterDrillHardnessMultiplier: 1,
   aquiferPenaltyCost: 40,
   faultPenaltyCost: 60,
   wellHeadStartPoint: { x: 50, y: 18 },
   maxWaypointsPerWell: 10,
+  wellheadCapacityTH: 120,
   storageCapacityTH: 500,
   exchangerBaseEfficiency: 0.94,
   exportCapacityMW: 150,

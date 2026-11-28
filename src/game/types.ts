@@ -1,6 +1,8 @@
 import type {
   AuctionState,
+  BidderId,
   EchoScanRecord,
+  MarketExchangeHub,
   Parcel,
   PipeTypeId,
   PlanetConfig,
@@ -11,8 +13,10 @@ import type {
   ResourceDepletion,
   RoundSettlement,
   RoverScanResult,
+  ScanCarEntity,
   SurveyResult,
   SurveyScanRecord,
+  TransportRoverEntity,
   WellRecord,
 } from '../simulation';
 import type { PlanetInfo } from '../simulation/constants';
@@ -108,7 +112,8 @@ export type LedgerCategory =
   | 'pipes'
   | 'upgrades'
   | 'operating'
-  | 'sale';
+  | 'sale'
+  | 'grant';
 
 export interface LedgerEntry {
   kind: 'cost' | 'revenue';
@@ -135,6 +140,10 @@ export interface GameState {
   selectedParcelId: string | null;
   ownedParcelIds: string[];
   ownedParcelId?: string;
+  /** Parcels won/held per company (`BidderId`) for enforcing `maxParcelsPerCompany`. */
+  companyParcels?: Record<BidderId, string[]>;
+  /** Primary assigned parcel ID per company (`BidderId`). */
+  assignedParcelByCompany?: Record<BidderId, string>;
   surveys: SurveyScanRecord[];
   echoScans?: EchoScanRecord[];
   surveyResults: SurveyResult[];
@@ -143,6 +152,18 @@ export interface GameState {
   drillPath: Point[];
   drillSnapToLayer: boolean;
   drillSpeedLevel?: number;
+  scanCars?: ScanCarEntity[];
+  rovers?: TransportRoverEntity[];
+  markets?: {
+    west: MarketExchangeHub;
+    east: MarketExchangeHub;
+  };
+  marketAllocations?: {
+    west: number;
+    east: number;
+  };
+  depotLevel?: number;
+  roverCapacityLevel?: number;
   discoveredReservoirIds: string[];
   activeReservoir?: Reservoir;
   startingHeat: number;

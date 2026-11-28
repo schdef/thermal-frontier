@@ -1,43 +1,38 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LandAuctionScreen } from './components/LandAuctionScreen';
+import { LiveOperationScreen } from './components/LiveOperationScreen';
 import { NextActionCard } from './components/NextActionCard';
 import { PhaseRail } from './components/PhaseRail';
 import { PlanetSelectScreen } from './components/PlanetSelectScreen';
-import { ProductionSetupScreen } from './components/ProductionSetupScreen';
 import { ResourceBar } from './components/ResourceBar';
 import { RoundReportScreen } from './components/RoundReportScreen';
-import { SurfaceSurveyScreen } from './components/SurfaceSurveyScreen';
-import { TurmoilDrillingScreen } from './components/TurmoilDrillingScreen';
 import {
+  addTestCredits,
   advanceAuctionTime,
   advanceToNextRound,
+  buyTransportRover,
   completeSession,
   continueGame,
   createRoundSession,
-  deployEchoScanCar,
-  drillWell,
+  dispatchScanCar,
   launchPlanetSession,
-  performSurfaceScanAt,
-  proceedToSurvey,
+  proceedToOperations,
   purchaseDrillSpeedUpgrade,
-  purchaseSurvey,
   resetGame,
   retryAuction,
   selectParcel,
-  sellStoredTherm,
-  setExtractionRate,
+  setDispatchPolicy,
+  setMarketVehicleAllocation,
   setSimulationSpeed,
   settleSession,
-  startDrilling,
+  startLiveWellDrilling,
   startNewGame,
-  startNewWell,
-  startOperation,
   submitBid,
   tickSession,
   toggleDrillSnapToLayer,
-  toggleExportActive,
-  toggleReturnFluidLoop,
   toggleSimulationPause,
+  upgradeDepotCapacity,
+  upgradeRoverCapacity,
   withdrawFromAuction,
   type RoundPhase,
   type RoundSession,
@@ -50,13 +45,8 @@ import {
 } from './game/storage';
 import { getAvailableCash, getCommittedAmount } from './simulation/auction';
 import { SIMULATION_DEFAULTS } from './simulation/constants';
-import type { Point, RivalCompany } from './simulation/types';
-import { surveyFixture } from './ui/fixtures';
-import type {
-  Parcel as UiParcel,
-  ResourceValue,
-  SurveyTool,
-} from './ui/types';
+import type { RivalCompany } from './simulation/types';
+import type { Parcel as UiParcel, ResourceValue } from './ui/types';
 
 const money = (amount: number) =>
   amount < 0
@@ -77,6 +67,15 @@ function formatBidderLabel(
   return rival ? rival.name.split(' ')[0] : 'Rival';
 }
 
+function isLiveOpsPhase(phase: RoundPhase): boolean {
+  return (
+    phase === 'survey' ||
+    phase === 'drill' ||
+    phase === 'operate' ||
+    phase === 'production'
+  );
+}
+
 function App({ initialPhase }: AppProps) {
   const [hasSave, setHasSave] = useState<boolean>(() => hasSavedSession());
   const [session, setSession] = useState<RoundSession>(() => {
@@ -89,37 +88,66 @@ function App({ initialPhase }: AppProps) {
     });
   });
 
-  const [selectedSurveyId, setSelectedSurveyId] = useState<string>('surface');
+  const lastTickTimeRef = useRef<number>(Date.now());
 
-  // Deterministic 1s interval loop for live auction and unified production simulation
+  // 1s interval loop for Land Auction countdown
   useEffect(() => {
     if (session.isPaused || session.speed === 0) return undefined;
-    if (!['auction', 'operate', 'production'].includes(session.phase)) {
-      return undefined;
-    }
-    if (
-      (session.phase === 'operate' || session.phase === 'production') &&
-      (session.plant.operatingState === 'completed' ||
-        session.plant.operatingState === 'depleted')
-    ) {
-      return undefined;
-    }
+    if (session.phase !== 'auction') return undefined;
+    if (session.ownedParcelIds.length > 0) return undefined;
 
     const timer = window.setInterval(() => {
-      setSession((current) =>
-        current.phase === 'auction'
-          ? advanceAuctionTime(current, current.speed || 1)
-          : tickSession(current, 1),
-      );
+      setSession((current) => {
+        if (current.phase !== 'auction' || current.ownedParcelIds.length > 0) return current;
+        const next = advanceAuctionTime(current, current.speed || 1);
+        return next.phase === 'survey' ? { ...next, phase: 'auction' } : next;
+      });
     }, 1_000);
 
     return () => window.clearInterval(timer);
-  }, [
-    session.isPaused,
-    session.phase,
-    session.speed,
-    session.plant.operatingState,
-  ]);
+  }, [session.isPaused, session.phase, session.speed, session.ownedParcelIds.length]);
+
+  // Smooth 20fps (50ms) animation/simulation loop for Live Operations
+  useEffect(() => {
+    if (session.isPaused || session.speed === 0) return undefined;
+    if (!['drill', 'operate', 'production', 'survey'].includes(session.phase)) {
+      return undefined;
+    }
+    if (session.plant.operatingState === 'completed') {
+      return undefined;
+    }
+
+    lastTickTimeRef.current = Date.now();
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const elapsedSec = (now - lastTickTimeRef.current) / 1000;
+      lastTickTimeRef.current = now;
+      const dt = Math.min(0.1, Math.max(0.01, Number.isFinite(elapsedSec) ? elapsedSec : 0.05));
+
+      setSession((current) => {
+        if (
+          current.isPaused ||
+          current.speed === 0 ||
+          current.plant.operatingState === 'completed' ||
+          !isLiveOpsPhase(current.phase)
+        ) {
+          return current;
+        }
+        const active =
+          current.phase === 'survey' ? proceedToOperations(current) : current;
+        const stepped = tickSession(active, dt);
+        if (
+          stepped.plant.roundTimeRemainingSeconds <= 0 ||
+          stepped.plant.operatingState === 'completed'
+        ) {
+          return completeSession(stepped);
+        }
+        return stepped;
+      });
+    }, 50);
+
+    return () => window.clearInterval(timer);
+  }, [session.isPaused, session.phase, session.speed, session.plant.operatingState]);
 
   // Persist session changes
   useEffect(() => {
@@ -199,13 +227,13 @@ function App({ initialPhase }: AppProps) {
       },
       {
         label: 'Storage',
-        value: `${Math.round(session.storageTherm)} TH`,
+        value: `${Math.round(session.plant.storageTankTH ?? session.storageTherm)} TH`,
         tone: 'ember',
         icon: 'ϟ',
       },
       {
         label: 'Export',
-        value: `${Math.round(session.powerGeneratedMWh)} MWh`,
+        value: `${session.powerGeneratedMWh.toFixed(1)} MWh`,
         tone: 'ice',
         icon: '⚡',
       },
@@ -219,6 +247,7 @@ function App({ initialPhase }: AppProps) {
   }, [
     session.campaignRound,
     session.cash,
+    session.plant.storageTankTH,
     session.powerGeneratedMWh,
     session.storageTherm,
   ]);
@@ -230,22 +259,13 @@ function App({ initialPhase }: AppProps) {
 
   const disabledPhases = useMemo<RoundPhase[]>(() => {
     const disabled: RoundPhase[] = [];
-    const ownsParcel = session.ownedParcelIds.length > 0 || Boolean(session.ownedParcelId);
-    const hasActiveWell =
-      session.wells.some((w) => w.status === 'active') ||
-      session.discoveredReservoirIds.length > 0;
+    const ownsParcel =
+      session.ownedParcelIds.length > 0 || Boolean(session.ownedParcelId);
     if (!ownsParcel) {
       disabled.push('survey', 'drill', 'operate', 'settled');
-    } else if (!hasActiveWell) {
-      disabled.push('operate');
     }
     return disabled;
-  }, [
-    session.discoveredReservoirIds.length,
-    session.ownedParcelId,
-    session.ownedParcelIds.length,
-    session.wells,
-  ]);
+  }, [session.ownedParcelId, session.ownedParcelIds.length]);
 
   // Handlers
   const handleStartRound = (planetId?: string) => {
@@ -281,16 +301,6 @@ function App({ initialPhase }: AppProps) {
     setSession(resetGame(42, { initialPhase: 'planet' }));
   };
 
-  const handlePurchaseSurvey = (tool: SurveyTool, target?: Point) => {
-    const type =
-      tool.id === 'surface'
-        ? 'surface-scanner'
-        : tool.id === 'deep'
-          ? 'deep-probe'
-          : 'rover-scan';
-    setSession((current) => purchaseSurvey(current, type, target));
-  };
-
   const handleSelectPhase = (targetPhase: RoundPhase) => {
     if (disabledPhases.includes(targetPhase)) return;
     if (targetPhase === 'settled') {
@@ -299,12 +309,8 @@ function App({ initialPhase }: AppProps) {
       );
       return;
     }
-    if (targetPhase === 'drill' && session.drillPath.length === 0) {
-      setSession((curr) => ({
-        ...curr,
-        phase: 'drill',
-        drillPath: [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }],
-      }));
+    if (isLiveOpsPhase(targetPhase)) {
+      setSession((curr) => proceedToOperations(curr));
       return;
     }
     setSession((curr) => ({ ...curr, phase: targetPhase }));
@@ -406,164 +412,96 @@ function App({ initialPhase }: AppProps) {
           setSession((current) => selectParcel(current, parcel.id))
         }
         onBid={(parcel, customAmount) =>
-          setSession((current) =>
-            submitBid(current, customAmount ?? parcel.nextBid, parcel.id),
-          )
+          setSession((current) => {
+            const next = submitBid(current, customAmount ?? parcel.nextBid, parcel.id);
+            return next.phase === 'survey' ? { ...next, phase: 'auction' } : next;
+          })
         }
         onWithdraw={(parcel) =>
-          setSession((current) => withdrawFromAuction(current, parcel.id))
+          setSession((current) => {
+            const next = withdrawFromAuction(current, parcel.id);
+            return next.phase === 'survey' ? { ...next, phase: 'auction' } : next;
+          })
         }
         onProceedToSurvey={() =>
-          setSession((current) => proceedToSurvey(current))
+          setSession((current) => proceedToOperations(current))
+        }
+        onProceedToOperations={() =>
+          setSession((current) => proceedToOperations(current))
         }
       />
     );
-  } else if (session.phase === 'survey') {
-    const parcelScans = session.surveys.filter(
-      (s) => s.parcelId === activeParcel.id,
-    );
-    workspace = (
-      <SurfaceSurveyScreen
-        cash={session.cash}
-        tools={surveyFixture}
-        selectedToolId={selectedSurveyId}
-        isAvailable={
-          session.phase === 'survey' && session.ownedParcelIds.length > 0
-        }
-        roverScans={session.roverScans}
-        parcel={activeParcel}
-        scans={parcelScans}
-        surveyResults={session.surveyResults}
-        scanCost={SIMULATION_DEFAULTS.roverScanCost}
-        scanRadius={SIMULATION_DEFAULTS.roverScanRadius}
-        onSelectTool={(tool) => setSelectedSurveyId(tool.id)}
-        onPurchase={handlePurchaseSurvey}
-        onScanAt={(target) =>
-          setSession((current) =>
-            performSurfaceScanAt(current, target, activeParcel.id),
-          )
-        }
-        onProceedToDrilling={() =>
-          setSession((current) => startDrilling(current))
-        }
-      />
-    );
-  } else if (session.phase === 'drill') {
+  } else if (isLiveOpsPhase(session.phase)) {
     const parcelWells = session.wells.filter(
       (w) => w.parcelId === activeParcel.id,
     );
     const parcelScans = session.surveys.filter(
       (s) => s.parcelId === activeParcel.id,
     );
+    const parcelEchoScans = (session.echoScans ?? []).filter(
+      (scan) => scan.parcelId === activeParcel.id,
+    );
+
     workspace = (
-      <TurmoilDrillingScreen
+      <LiveOperationScreen
         cash={session.cash}
+        parcel={activeParcel}
+        planet={session.planet}
+        plant={session.plant}
+        telemetry={session.plantTelemetry}
+        wells={parcelWells}
+        discoveredReservoirIds={session.discoveredReservoirIds}
+        echoScans={parcelEchoScans}
+        surveyScans={parcelScans}
+        roverScans={session.roverScans}
+        drillSpeedLevel={session.drillSpeedLevel ?? 1}
+        drillUpgradeLevel={session.upgrades.drill}
+        snapEnabled={session.drillSnapToLayer}
+        isPaused={session.isPaused}
+        speed={session.speed === 0 ? 1 : session.speed}
         initialPath={
           session.drillPath.length > 0
             ? session.drillPath
             : [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }]
         }
-        snapToLayer={session.drillSnapToLayer}
-        snapEnabled={session.drillSnapToLayer}
-        parcel={activeParcel}
-        planet={session.planet}
-        wells={parcelWells}
-        discoveredReservoirIds={session.discoveredReservoirIds}
-        surveyScans={parcelScans}
-        roverScans={session.roverScans}
-        echoScans={(session.echoScans ?? []).filter(
-          (scan) => scan.parcelId === activeParcel.id,
-        )}
-        drillSpeedLevel={session.drillSpeedLevel ?? 1}
-        drillUpgradeLevel={session.upgrades.drill}
-        onToggleSnapToLayer={() =>
-          setSession((current) => toggleDrillSnapToLayer(current))
+        onDispatchScanCar={(targetX, patrol) =>
+          setSession((current) => dispatchScanCar(current, targetX, patrol))
         }
         onToggleSnap={() =>
           setSession((current) => toggleDrillSnapToLayer(current))
         }
-        onConfirmDrillPath={(points) =>
-          setSession((current) =>
-            drillWell(current, points, { proceedToOperate: false }),
-          )
-        }
-        onConfirmWell={(well) =>
-          setSession((current) =>
-            drillWell(current, well.path, {
-              wellName: well.name,
-              proceedToOperate: false,
-            }),
-          )
-        }
-        onDeployEchoScanCar={(scanX) =>
-          setSession((current) => deployEchoScanCar(current, scanX))
+        onStartDrilling={(points) =>
+          setSession((current) => startLiveWellDrilling(current, points))
         }
         onUpgradeDrillSpeed={() =>
           setSession((current) => purchaseDrillSpeedUpgrade(current))
         }
-        onDrillingComplete={() =>
-          setSession((current) =>
-            startOperation({ ...current, phase: 'operate' }),
-          )
+        onSetDispatchPolicy={(policy) =>
+          setSession((current) => setDispatchPolicy(current, policy))
         }
-        onProceedToProduction={() =>
-          setSession((current) =>
-            startOperation({ ...current, phase: 'operate' }),
-          )
+        onSetMarketVehicleAllocation={(side, count) =>
+          setSession((current) => setMarketVehicleAllocation(current, side, count))
         }
-      />
-    );
-  } else if (session.phase === 'operate' || session.phase === 'production') {
-    const discoveredReservoirs = activeParcel.reservoirs.filter((r) =>
-      session.discoveredReservoirIds.includes(r.id),
-    );
-    const activeWellFlow =
-      session.plant.wellFlow ||
-      session.wells
-        .filter((w) => w.status === 'active')
-        .reduce((sum, w) => sum + w.flowContribution, 0) ||
-      6;
-    workspace = (
-      <ProductionSetupScreen
-        cash={session.cash}
-        storedTherm={session.storageTherm}
-        storageCapacity={session.storageCapacity}
-        telemetry={session.plantTelemetry}
-        currentPrice={session.currentPrice}
-        isPaused={session.isPaused}
-        speed={session.speed === 0 ? 1 : session.speed}
-        returnLoopActive={session.returnFluidLoopActive}
-        plant={session.plant}
-        wells={session.wells}
-        reservoirs={discoveredReservoirs}
-        extractionRate={activeWellFlow}
+        onBuyRover={() =>
+          setSession((current) => buyTransportRover(current))
+        }
+        onUpgradeRover={() =>
+          setSession((current) => upgradeRoverCapacity(current))
+        }
+        onUpgradeDepot={() =>
+          setSession((current) => upgradeDepotCapacity(current))
+        }
+        onAddTestCredits={() =>
+          setSession((current) => addTestCredits(current))
+        }
         onTogglePause={() =>
           setSession((current) => toggleSimulationPause(current))
         }
         onSetSpeed={(nextSpeed) =>
           setSession((current) => setSimulationSpeed(current, nextSpeed))
         }
-        onSetExtractionRate={(rate) =>
-          setSession((current) => setExtractionRate(current, rate))
-        }
-        onToggleReturnLoop={() =>
-          setSession((current) => toggleReturnFluidLoop(current))
-        }
-        onTogglePipe={(pipe) => {
-          if (pipe === 'return') {
-            setSession((current) => toggleReturnFluidLoop(current));
-          } else if (pipe === 'export') {
-            setSession((current) => toggleExportActive(current));
-          }
-        }}
-        onExportToMarket={() =>
-          setSession((current) => sellStoredTherm(current))
-        }
-        onSettleRound={() =>
+        onFinishRound={() =>
           setSession((current) => completeSession(current))
-        }
-        onDrillAnotherWell={() =>
-          setSession((current) => startNewWell(current))
         }
       />
     );
@@ -607,6 +545,10 @@ function App({ initialPhase }: AppProps) {
       <div className="tf-shell-top">
         <ResourceBar
           resources={resources}
+          menuTitle={`Thermal Frontier · ${session.planet.name}`}
+          roundLabel={`0${session.campaignRound}`}
+          notice={session.notice}
+          onNewGame={handleNewGame}
           centerSlot={
             <PhaseRail
               phase={session.phase}
@@ -616,33 +558,21 @@ function App({ initialPhase }: AppProps) {
           }
           actions={
             <>
-              {allAuctionsEndedWithoutParcel && (
-                <button
-                  type="button"
-                  className="tf-btn tf-btn--cta"
-                  style={{ padding: '4px 10px', fontSize: 11 }}
-                  onClick={() => setSession((curr) => retryAuction(curr))}
-                >
-                  Retry Auction
-                </button>
-              )}
               {session.phase !== 'planet' && (
                 <button
                   type="button"
-                  className="tf-btn tf-btn--quiet"
-                  style={{ padding: '4px 9px', fontSize: 11 }}
+                  className="tf-btn tf-btn--quiet tf-menu-action-btn"
                   onClick={() =>
                     setSession((curr) => ({ ...curr, phase: 'planet' }))
                   }
                   title="Planet Orbit"
                 >
-                  🪐
+                  🪐 Planet Orbit
                 </button>
               )}
               <button
                 type="button"
-                className="tf-btn tf-btn--quiet"
-                style={{ padding: '4px 9px', fontSize: 11 }}
+                className="tf-btn tf-btn--quiet tf-menu-action-btn"
                 onClick={handleResetGame}
               >
                 Reset
@@ -656,6 +586,23 @@ function App({ initialPhase }: AppProps) {
             }))
           }
         />
+        {allAuctionsEndedWithoutParcel && (
+          <button
+            type="button"
+            className="tf-btn tf-btn--cta"
+            style={{
+              position: 'fixed',
+              top: 42,
+              right: 12,
+              zIndex: 45,
+              padding: '5px 12px',
+              fontSize: 11,
+            }}
+            onClick={() => setSession((curr) => retryAuction(curr))}
+          >
+            Retry Auction
+          </button>
+        )}
         <NextActionCard phase={session.phase} notice={session.notice} />
       </div>
 

@@ -12,6 +12,7 @@ import {
   purchaseSurvey,
   selectParcel,
   setAuctionBidStep,
+  setMarketVehicleAllocation,
   startDrilling,
   startRoverScan,
   submitBid,
@@ -208,6 +209,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(telemetry.temperatureC).toBeGreaterThan(200);
     expect(telemetry.powerMW).toBeGreaterThan(50);
 
+    session = setMarketVehicleAllocation(session, 'east', 1);
     session = advanceOperation(session, 10, 1);
     expect(session.powerGeneratedMWh).toBeGreaterThan(0);
     expect(session.salesRevenue).toBeGreaterThan(0);

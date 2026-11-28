@@ -4,6 +4,7 @@ import {
   calculateRivalValuation,
   createAuction,
   createAuctionSet,
+  finalizeCompanyParcelAssignments,
   getAvailableCash,
   getCommittedAmount,
   placeBid,
@@ -25,10 +26,17 @@ describe('live ascending multi-parcel auctions', () => {
     for (const parcel of parcels) {
       const state = auctions[parcel.id];
       expect(state.status).toBe('open');
+      expect(state.timeRemainingSeconds).toBe(SIMULATION_DEFAULTS.auctionDurationSeconds);
+      expect(state.timeRemainingSeconds).toBe(60);
       expect(state.rivals).toHaveLength(3);
       expect(state.rivals?.map((r) => r.name)).toEqual(RIVAL_COMPANIES.map((c) => c.name));
       expect(state.activeBidders).toEqual(['player', 'rival-1', 'rival-2', 'rival-3']);
       expect(state.rivalBudgets).toEqual([620, 760, 540]);
+      expect(state.rivalCooldowns).toEqual({
+        'rival-1': 0,
+        'rival-2': 0,
+        'rival-3': 0,
+      });
       expect(state.committedByBidder).toEqual({
         player: 0,
         'rival-1': 0,
@@ -260,5 +268,148 @@ describe('live ascending multi-parcel auctions', () => {
     expect(timerState.status).toBe('ended');
     expect(timerState.winnerId).toBe('player');
     expect(timerState.finalPrice).toBe(200);
+  });
+
+  it('enforces rivalBidCooldownSeconds (2.5s) in advanceAuction while remaining deterministic', () => {
+    const parcel = generateCaldera7Parcels(77)[0];
+    // Single rival with large valuation so we can observe cooldown gating cleanly
+    let state = createAuction(parcel, {
+      playerCash: 1_000,
+      rivalBudgets: [900],
+      rivals: [RIVAL_COMPANIES[1]],
+      seed: 77,
+    });
+
+    // Advance in 1s ticks until the rival places its first bid
+    let bidCountAfterFirst = 0;
+    for (let step = 0; step < 20; step += 1) {
+      state = advanceAuction(state, 1, 77);
+      if ((state.bidHistory?.length ?? 0) > 0) {
+        bidCountAfterFirst = state.bidHistory!.length;
+        break;
+      }
+    }
+    expect(bidCountAfterFirst).toBe(1);
+    const rivalId = RIVAL_COMPANIES[1].id;
+    expect(state.rivalCooldowns?.[rivalId]).toBe(SIMULATION_DEFAULTS.rivalBidCooldownSeconds);
+    expect(state.lastBidAtRemainingSeconds).toBe(state.timeRemainingSeconds);
+
+    // Outbid the rival as player so the rival would want to counter-bid
+    state = placeBid(state, 'player', state.nextMinimumBid);
+    const countAfterPlayerBid = state.bidHistory!.length;
+
+    // Tick 1s -> cooldown drops from 2.5 to 1.5; rival MUST NOT bid while cooldown > 0
+    state = advanceAuction(state, 1, 77);
+    expect(state.rivalCooldowns?.[rivalId]).toBeCloseTo(1.5, 5);
+    expect(state.bidHistory).toHaveLength(countAfterPlayerBid);
+
+    // Tick 1s -> cooldown drops from 1.5 to 0.5; rival STILL MUST NOT bid
+    state = advanceAuction(state, 1, 77);
+    expect(state.rivalCooldowns?.[rivalId]).toBeCloseTo(0.5, 5);
+    expect(state.bidHistory).toHaveLength(countAfterPlayerBid);
+
+    // Tick 0.5s -> cooldown reaches 0; now rival can consider bidding again
+    state = advanceAuction(state, 0.5, 77);
+    expect(state.rivalCooldowns?.[rivalId]).toBeGreaterThanOrEqual(0);
+    // Continue a few ticks to confirm rival actually resumes bidding once cooldown <= 0
+    for (let step = 0; step < 10; step += 1) {
+      if (state.highBidder === rivalId) break;
+      state = advanceAuction(state, 1, 77);
+    }
+    expect(state.highBidder).toBe(rivalId);
+    expect(state.bidHistory!.length).toBeGreaterThan(countAfterPlayerBid);
+  });
+
+  it('enforces 1-parcel-per-company in placeBidInAuctionSet, tickAuctions, and withdrawBidFromAuctionSet', () => {
+    const parcels = generateCaldera7Parcels(21);
+    let auctions = createAuctionSet(parcels, { playerCash: 1_000, seed: 21 });
+    const [p1, p2, p3] = parcels.map((p) => p.id);
+
+    // Player leads on p1 and p2
+    auctions = placeBidInAuctionSet(auctions, p1, 'player', 100);
+    auctions = placeBidInAuctionSet(auctions, p2, 'player', 100);
+    expect(auctions[p1].highBidder).toBe('player');
+    expect(auctions[p2].highBidder).toBe('player');
+    expect(getCommittedAmount(auctions, 'player')).toBe(200);
+
+    // Withdraw all 3 rivals from p1 so player immediately wins p1 via withdrawBidFromAuctionSet
+    auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-1');
+    auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-2');
+    auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-3');
+
+    expect(auctions[p1].status).toBe('ended');
+    expect(auctions[p1].winnerId).toBe('player');
+    expect(auctions[p1].finalPrice).toBe(100);
+
+    // Player is automatically withdrawn from p2 & p3, and p2's leading bid is refunded
+    expect(auctions[p2].withdrawnBidders).toContain('player');
+    expect(auctions[p2].activeBidders).not.toContain('player');
+    expect(auctions[p2].highBidder).toBeNull();
+    expect(auctions[p2].committedByBidder?.player).toBe(0);
+    expect(auctions[p3].withdrawnBidders).toContain('player');
+    expect(getCommittedAmount(auctions, 'player')).toBe(100);
+    expect(getAvailableCash(auctions, 1_000, 'player')).toBe(900);
+
+    // New bid from player on p3 is rejected because player already won 1 parcel
+    const rejected = placeBidInAuctionSet(auctions, p3, 'player', auctions[p3].nextMinimumBid);
+    expect(rejected).toBe(auctions);
+
+    // Running tickAuctions until all parcels settle never gives any company > 1 parcel
+    for (let step = 0; step < 80; step += 1) {
+      auctions = tickAuctions(auctions, 1, 21);
+      if (Object.values(auctions).every((a) => a.status === 'ended')) break;
+    }
+
+    const winCounts: Record<string, number> = {};
+    for (const auc of Object.values(auctions)) {
+      if (auc.winnerId) {
+        winCounts[auc.winnerId] = (winCounts[auc.winnerId] ?? 0) + 1;
+      }
+    }
+    for (const count of Object.values(winCounts)) {
+      expect(count).toBeLessThanOrEqual(SIMULATION_DEFAULTS.maxParcelsPerCompany);
+    }
+  });
+
+  it('finalizeCompanyParcelAssignments gives player and all 3 rivals 1 parcel each and closes surplus parcels', () => {
+    const parcels = generateCaldera7Parcels(55);
+    let auctions = createAuctionSet(parcels, { playerCash: 1_000, seed: 55 });
+    const p1 = parcels[0].id;
+
+    // Player bids on p1 and wins p1 cleanly
+    auctions = placeBidInAuctionSet(auctions, p1, 'player', 120);
+    auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-1');
+    auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-2');
+    auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-3');
+    expect(auctions[p1].status).toBe('ended');
+    expect(auctions[p1].winnerId).toBe('player');
+
+    // Finalize immediately once player wins 1 parcel
+    const finalizedA = finalizeCompanyParcelAssignments(auctions, parcels, 55);
+    const finalizedB = finalizeCompanyParcelAssignments(auctions, parcels, 55);
+    expect(finalizedA).toEqual(finalizedB);
+
+    const winners: string[] = [];
+    const unassigned: string[] = [];
+    for (const parcel of parcels) {
+      const state = finalizedA[parcel.id];
+      expect(state.status).toBe('ended');
+      if (state.winnerId) {
+        winners.push(state.winnerId);
+        expect(state.finalPrice).toBe(state.currentBid);
+      } else {
+        unassigned.push(parcel.id);
+        expect(state.winnerId).toBeNull();
+        expect(state.finalPrice).toBeNull();
+      }
+    }
+
+    // All 4 companies (player + 3 rivals) finish with 1 parcel each; 2 surplus parcels unassigned
+    expect(winners).toHaveLength(4);
+    expect(winners).toEqual(expect.arrayContaining(['player', 'rival-1', 'rival-2', 'rival-3']));
+    expect(new Set(winners).size).toBe(4);
+    expect(unassigned).toHaveLength(2);
+    expect(finalizedA[p1].assignedParcelByCompany?.player).toBe(p1);
+    expect(Object.keys(finalizedA[p1].assignedParcelByCompany ?? {})).toHaveLength(4);
   });
 });

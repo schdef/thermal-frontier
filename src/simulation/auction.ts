@@ -254,8 +254,10 @@ export function createAuction(parcel: Parcel, options: CreateAuctionOptions): Au
 
   const activeBidders: BidderId[] = ['player', ...rivals.map((r) => r.id)];
   const committedByBidder: Record<BidderId, number> = { player: 0 };
+  const rivalCooldowns: Record<string, number> = {};
   for (const rival of rivals) {
     committedByBidder[rival.id] = 0;
+    rivalCooldowns[rival.id] = 0;
   }
 
   return {
@@ -271,6 +273,8 @@ export function createAuction(parcel: Parcel, options: CreateAuctionOptions): Au
     timeRemainingSeconds: durationSeconds,
     extensionCount: 0,
     antiSnipeExtensionSeconds,
+    rivalCooldowns,
+    assignedParcelByCompany: {},
     activeBidders,
     withdrawnBidders: [],
     playerBudget: Math.max(0, options.playerCash),
@@ -430,6 +434,7 @@ export function placeBid(state: AuctionState, bidder: BidderId, amount: number):
     timeRemainingSeconds: nextTimeRemaining,
     extensionCount: nextExtensionCount,
     lastBidTimeRemaining: state.timeRemainingSeconds,
+    lastBidAtRemainingSeconds: nextTimeRemaining,
     playerBudget: nextPlayerBudget,
     rivalBudgets: nextRivalBudgets,
     rivals: syncRivalObjects(state.rivals, nextRivalBudgets),
@@ -474,24 +479,32 @@ export function advanceAuction(
   const dt = Math.max(0, elapsedSeconds);
   const remaining = Math.max(0, state.timeRemainingSeconds - dt);
 
+  const rivalIds =
+    state.rivals && state.rivals.length > 0
+      ? state.rivals.map((r) => r.id)
+      : state.rivalBudgets.map((_, index) => `rival-${index + 1}`);
+
+  const rivalCooldowns: Record<string, number> = {
+    ...(state.rivalCooldowns ?? {}),
+  };
+  for (const rivalId of rivalIds) {
+    rivalCooldowns[rivalId] = Math.max(0, (rivalCooldowns[rivalId] ?? 0) - dt);
+  }
+
   let next: AuctionState = {
     ...state,
     timeRemainingSeconds: remaining,
+    rivalCooldowns,
   };
 
   if (remaining === 0) {
     return settleAuction(next);
   }
 
-  const rivalIds =
-    next.rivals && next.rivals.length > 0
-      ? next.rivals.map((r) => r.id)
-      : next.rivalBudgets.map((_, index) => `rival-${index + 1}`);
-
   const tickSignature = `${next.parcelId}:${Math.round(remaining * 10)}:${next.currentBid}:${next.bidHistory?.length ?? 0}:${next.rivalMaxBids.join(',')}`;
   const rng = seededRandom(deriveParcelSeed(seed, tickSignature, 31));
 
-  // Deterministic Fisher-Yates shuffle so rival turn order varies fairly per tick
+  // Deterministic Fisher-Yates shuffle (Mulberry32) so rival turn order varies fairly per tick
   const evalOrder = [...rivalIds];
   for (let i = evalOrder.length - 1; i > 0; i -= 1) {
     const j = Math.floor(rng() * (i + 1));
@@ -502,6 +515,13 @@ export function advanceAuction(
     if (next.status !== 'open') break;
     if (!next.activeBidders.includes(bidder)) continue;
     if (next.highBidder === bidder) continue;
+    if (
+      next.assignedParcelByCompany?.[bidder] &&
+      next.assignedParcelByCompany[bidder] !== next.parcelId
+    ) {
+      next = withdrawBid(next, bidder);
+      continue;
+    }
 
     const index = getRivalIndex(next, bidder);
     if (index === -1) continue;
@@ -512,6 +532,10 @@ export function advanceAuction(
 
     if (next.nextMinimumBid > maxAllowed) {
       next = withdrawBid(next, bidder);
+      continue;
+    }
+
+    if ((rivalCooldowns[bidder] ?? 0) > 0) {
       continue;
     }
 
@@ -539,14 +563,51 @@ export function advanceAuction(
         ? Math.min(maxAllowed, next.nextMinimumBid + next.minimumIncrement)
         : next.nextMinimumBid;
 
-    next = placeBid(next, bidder, jumpBid);
+    const afterBid = placeBid(next, bidder, jumpBid);
+    if (afterBid !== next) {
+      rivalCooldowns[bidder] = SIMULATION_DEFAULTS.rivalBidCooldownSeconds;
+      next = {
+        ...afterBid,
+        rivalCooldowns: { ...rivalCooldowns },
+      };
+    }
   }
 
-  if (next.timeRemainingSeconds <= 0 && next.status === 'open') {
+  if (
+    next.status === 'open' &&
+    (next.timeRemainingSeconds <= 0 ||
+      (next.activeBidders.length === 1 &&
+        next.highBidder !== null &&
+        next.activeBidders[0] === next.highBidder))
+  ) {
     next = settleAuction(next);
   }
 
   return next;
+}
+
+function getWonParcelCountByBidder(auctions: Record<string, AuctionState>): Record<BidderId, number> {
+  const counts: Record<BidderId, number> = {};
+  for (const state of Object.values(auctions)) {
+    if (state.status !== 'ended') continue;
+    const winner = state.winnerId ?? state.highBidder ?? null;
+    if (winner) {
+      counts[winner] = (counts[winner] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+function getAssignedParcelMap(auctions: Record<string, AuctionState>): Record<BidderId, string> {
+  const assigned: Record<BidderId, string> = {};
+  for (const [parcelId, state] of Object.entries(auctions)) {
+    if (state.status !== 'ended') continue;
+    const winner = state.winnerId ?? state.highBidder ?? null;
+    if (winner && !assigned[winner]) {
+      assigned[winner] = state.parcelId || parcelId;
+    }
+  }
+  return assigned;
 }
 
 function syncBudgetsAcrossAuctions(
@@ -554,6 +615,7 @@ function syncBudgetsAcrossAuctions(
   playerBudget: number,
   rivalBudgets: number[],
 ): Record<string, AuctionState> {
+  const assignedParcelByCompany = getAssignedParcelMap(auctions);
   const synced: Record<string, AuctionState> = {};
   for (const [id, state] of Object.entries(auctions)) {
     synced[id] = {
@@ -561,9 +623,146 @@ function syncBudgetsAcrossAuctions(
       playerBudget,
       rivalBudgets: [...rivalBudgets],
       rivals: syncRivalObjects(state.rivals, rivalBudgets),
+      assignedParcelByCompany: { ...assignedParcelByCompany },
     };
   }
   return synced;
+}
+
+function refundBidderCommitmentOnState(
+  state: AuctionState,
+  bidder: BidderId,
+): AuctionState {
+  const committed = state.committedByBidder?.[bidder] ?? 0;
+  const committedByBidder = { ...(state.committedByBidder ?? {}), [bidder]: 0 };
+  let playerBudget = state.playerBudget;
+  const rivalBudgets = [...state.rivalBudgets];
+
+  if (committed > 0) {
+    if (bidder === 'player') {
+      playerBudget += committed;
+    } else {
+      const idx = getRivalIndex(state, bidder);
+      if (idx !== -1) {
+        rivalBudgets[idx] = (rivalBudgets[idx] ?? 0) + committed;
+      }
+    }
+  }
+
+  return {
+    ...state,
+    committedByBidder,
+    playerBudget,
+    rivalBudgets,
+    rivals: syncRivalObjects(state.rivals, rivalBudgets),
+  };
+}
+
+function forceWithdrawWinnerFromOpenAuction(
+  state: AuctionState,
+  winner: BidderId,
+): AuctionState {
+  if (state.status !== 'open') return state;
+  if (state.highBidder !== winner) {
+    return withdrawBid(state, winner);
+  }
+
+  const refunded = refundBidderCommitmentOnState(state, winner);
+  const activeBidders = refunded.activeBidders.filter((id) => id !== winner);
+  const withdrawnBidders = refunded.withdrawnBidders.includes(winner)
+    ? refunded.withdrawnBidders
+    : [...refunded.withdrawnBidders, winner];
+
+  const reset: AuctionState = {
+    ...refunded,
+    currentBid: refunded.openingBid,
+    highBidder: null,
+    nextMinimumBid: refunded.openingBid + refunded.minimumIncrement,
+    activeBidders,
+    withdrawnBidders,
+  };
+
+  return activeBidders.length === 0 ? settleAuction(reset) : reset;
+}
+
+function withdrawWinnersFromOtherOpenAuctions(
+  auctions: Record<string, AuctionState>,
+  initialWinner: BidderId,
+  wonParcelId: string,
+): Record<string, AuctionState> {
+  let working: Record<string, AuctionState> = { ...auctions };
+  const wonParcelByWinner = getAssignedParcelMap(working);
+  if (!wonParcelByWinner[initialWinner]) {
+    wonParcelByWinner[initialWinner] = wonParcelId;
+  }
+
+  const queue: Array<{ winner: BidderId; parcelId: string }> = [
+    { winner: initialWinner, parcelId: wonParcelId },
+  ];
+  const processedWinners = new Set<BidderId>();
+
+  while (queue.length > 0) {
+    const item = queue.shift()!;
+    if (processedWinners.has(item.winner)) continue;
+    processedWinners.add(item.winner);
+
+    for (const otherId of Object.keys(working)) {
+      if (otherId === item.parcelId) continue;
+      const otherState = working[otherId];
+      if (!otherState || otherState.status !== 'open') continue;
+
+      let updatedOther = forceWithdrawWinnerFromOpenAuction(otherState, item.winner);
+      if (updatedOther === otherState) continue;
+
+      if (updatedOther.status === 'ended') {
+        const cascadedWinner = updatedOther.winnerId ?? updatedOther.highBidder ?? null;
+        if (cascadedWinner) {
+          const existingWonParcel = wonParcelByWinner[cascadedWinner];
+          if (existingWonParcel && existingWonParcel !== otherId) {
+            // Cascaded winner already owns a parcel: strip them from otherState too
+            const withoutItemWinner = forceWithdrawWinnerFromOpenAuction(otherState, item.winner);
+            updatedOther =
+              withoutItemWinner.status === 'open'
+                ? forceWithdrawWinnerFromOpenAuction(withoutItemWinner, cascadedWinner)
+                : {
+                    ...refundBidderCommitmentOnState(withoutItemWinner, cascadedWinner),
+                    highBidder: null,
+                    winnerId: null,
+                    finalPrice: null,
+                    activeBidders: withoutItemWinner.activeBidders.filter(
+                      (id) => id !== cascadedWinner,
+                    ),
+                    withdrawnBidders: withoutItemWinner.withdrawnBidders.includes(cascadedWinner)
+                      ? withoutItemWinner.withdrawnBidders
+                      : [...withoutItemWinner.withdrawnBidders, cascadedWinner],
+                  };
+          } else {
+            wonParcelByWinner[cascadedWinner] = otherId;
+            if (!processedWinners.has(cascadedWinner)) {
+              queue.push({ winner: cascadedWinner, parcelId: otherId });
+            }
+          }
+        }
+      }
+
+      working[otherId] = updatedOther;
+      if (
+        updatedOther.playerBudget !== otherState.playerBudget ||
+        updatedOther.rivalBudgets.some((b, i) => b !== otherState.rivalBudgets[i])
+      ) {
+        working = syncBudgetsAcrossAuctions(
+          working,
+          updatedOther.playerBudget,
+          updatedOther.rivalBudgets,
+        );
+      }
+    }
+  }
+
+  const refState = working[wonParcelId] ?? Object.values(working)[0];
+  return refState
+    ? syncBudgetsAcrossAuctions(working, refState.playerBudget, refState.rivalBudgets)
+    : working;
 }
 
 export function placeBidInAuctionSet(
@@ -574,6 +773,11 @@ export function placeBidInAuctionSet(
 ): Record<string, AuctionState> {
   const target = auctions[parcelId];
   if (!target) return auctions;
+
+  const wonCounts = getWonParcelCountByBidder(auctions);
+  if ((wonCounts[bidder] ?? 0) >= SIMULATION_DEFAULTS.maxParcelsPerCompany) {
+    return auctions;
+  }
 
   const updated = placeBid(target, bidder, amount);
   if (updated === target) return auctions;
@@ -596,10 +800,20 @@ export function withdrawBidFromAuctionSet(
   const updated = withdrawBid(target, bidder);
   if (updated === target) return auctions;
 
-  return {
+  let working: Record<string, AuctionState> = {
     ...auctions,
     [parcelId]: updated,
   };
+
+  if (updated.status === 'ended') {
+    const winner = updated.winnerId ?? updated.highBidder ?? null;
+    if (winner) {
+      working = withdrawWinnersFromOtherOpenAuctions(working, winner, parcelId);
+    }
+  }
+
+  const refState = working[parcelId];
+  return syncBudgetsAcrossAuctions(working, refState.playerBudget, refState.rivalBudgets);
 }
 
 export function tickAuctions(
@@ -608,6 +822,7 @@ export function tickAuctions(
   seed = 42,
 ): Record<string, AuctionState> {
   let working: Record<string, AuctionState> = { ...auctions };
+  let changed = false;
 
   for (const parcelId of Object.keys(working)) {
     const current = working[parcelId];
@@ -616,6 +831,7 @@ export function tickAuctions(
     const updated = advanceAuction(current, elapsedSeconds, seed);
     if (updated === current) continue;
 
+    changed = true;
     working[parcelId] = updated;
     if (
       updated.playerBudget !== current.playerBudget ||
@@ -623,12 +839,214 @@ export function tickAuctions(
     ) {
       working = syncBudgetsAcrossAuctions(working, updated.playerBudget, updated.rivalBudgets);
     }
+
+    if (updated.status === 'ended') {
+      const winner = updated.winnerId ?? updated.highBidder ?? null;
+      if (winner) {
+        working = withdrawWinnersFromOtherOpenAuctions(working, winner, parcelId);
+      }
+    }
   }
 
-  return working;
+  if (!changed) return auctions;
+
+  const refState = Object.values(working)[0];
+  return refState
+    ? syncBudgetsAcrossAuctions(working, refState.playerBudget, refState.rivalBudgets)
+    : working;
 }
 
 export const tickAllAuctions = tickAuctions;
+
+/**
+ * Finalizes 1-parcel-per-company assignments across all parcels once the player
+ * wins 1 parcel or when settling the auction round. Each company (player + rivals)
+ * finishes with at most 1 parcel, and surplus remaining parcels are closed unassigned.
+ */
+export function finalizeCompanyParcelAssignments(
+  auctions: Record<string, AuctionState>,
+  parcels: Parcel[],
+  seed = 42,
+): Record<string, AuctionState> {
+  const auctionKeys = Object.keys(auctions);
+  if (auctionKeys.length === 0) return auctions;
+
+  const orderedParcelIds = [
+    ...parcels.map((p) => p.id).filter((id) => auctions[id] !== undefined),
+    ...auctionKeys.filter((id) => !parcels.some((p) => p.id === id)),
+  ];
+
+  const firstState = auctions[orderedParcelIds[0]];
+  const rivalIds: BidderId[] =
+    firstState.rivals && firstState.rivals.length > 0
+      ? firstState.rivals.map((r) => r.id)
+      : firstState.rivalBudgets.map((_, index) => `rival-${index + 1}`);
+
+  let working: Record<string, AuctionState> = {};
+  for (const id of orderedParcelIds) {
+    const st = auctions[id];
+    working[id] = {
+      ...st,
+      committedByBidder: { ...(st.committedByBidder ?? {}) },
+      rivalBudgets: [...st.rivalBudgets],
+      activeBidders: [...st.activeBidders],
+      withdrawnBidders: [...st.withdrawnBidders],
+    };
+  }
+
+  const assignedParcelByCompany: Record<BidderId, string> = {};
+  const claimedParcels = new Set<string>();
+
+  // 1. Preserve already-ended winners (up to 1 parcel per company)
+  for (const parcelId of orderedParcelIds) {
+    const st = working[parcelId];
+    if (st.status !== 'ended') continue;
+
+    const settled = settleAuction(st);
+    const winner = settled.winnerId ?? settled.highBidder ?? null;
+    if (winner && !assignedParcelByCompany[winner]) {
+      assignedParcelByCompany[winner] = parcelId;
+      claimedParcels.add(parcelId);
+      working[parcelId] = settled;
+    } else if (winner) {
+      const refunded = refundBidderCommitmentOnState(settled, winner);
+      working[parcelId] = {
+        ...refunded,
+        highBidder: null,
+        winnerId: null,
+        finalPrice: null,
+      };
+      working = syncBudgetsAcrossAuctions(
+        working,
+        refunded.playerBudget,
+        refunded.rivalBudgets,
+      );
+    } else {
+      working[parcelId] = {
+        ...settled,
+        highBidder: null,
+        winnerId: null,
+        finalPrice: null,
+      };
+    }
+  }
+
+  // Withdraw any already-ended winners from remaining open auctions
+  for (const [winner, parcelId] of Object.entries(assignedParcelByCompany)) {
+    working = withdrawWinnersFromOtherOpenAuctions(working, winner, parcelId);
+  }
+
+  // 2. If settling with open auctions where player or a rival is leading and hasn't won yet,
+  //    award their first leading open parcel cleanly.
+  const companiesToCheckLeading: BidderId[] = ['player', ...rivalIds];
+  for (const companyId of companiesToCheckLeading) {
+    if (assignedParcelByCompany[companyId]) continue;
+
+    const leadingParcelId = orderedParcelIds.find(
+      (pid) =>
+        !claimedParcels.has(pid) &&
+        working[pid].status === 'open' &&
+        working[pid].highBidder === companyId,
+    );
+    if (!leadingParcelId) continue;
+
+    const settled = settleAuction(working[leadingParcelId]);
+    working[leadingParcelId] = settled;
+    assignedParcelByCompany[companyId] = leadingParcelId;
+    claimedParcels.add(leadingParcelId);
+    working = withdrawWinnersFromOtherOpenAuctions(working, companyId, leadingParcelId);
+  }
+
+  // 3. Assign 1 remaining unclaimed parcel to each rival that has not won a parcel yet
+  for (const rivalId of rivalIds) {
+    if (assignedParcelByCompany[rivalId]) continue;
+
+    const openCandidates = orderedParcelIds.filter(
+      (pid) => !claimedParcels.has(pid) && working[pid].status === 'open',
+    );
+    const endedUnclaimedCandidates = orderedParcelIds.filter(
+      (pid) => !claimedParcels.has(pid) && working[pid].status === 'ended',
+    );
+    const candidatePool = openCandidates.length > 0 ? openCandidates : endedUnclaimedCandidates;
+    if (candidatePool.length === 0) break;
+
+    let bestParcelId = candidatePool[0];
+    let bestScore = -Infinity;
+    for (const pid of candidatePool) {
+      const candidateState = working[pid];
+      const rivalIdx = getRivalIndex(candidateState, rivalId);
+      const valuation = rivalIdx !== -1 ? (candidateState.rivalMaxBids[rivalIdx] ?? 0) : 0;
+      const tieRng = seededRandom(deriveParcelSeed(seed, `${rivalId}:${pid}`, 71));
+      const score = valuation + tieRng();
+      if (score > bestScore) {
+        bestScore = score;
+        bestParcelId = pid;
+      }
+    }
+
+    let targetState = working[bestParcelId];
+    // Refund any previous bidder commitment on this parcel (defensive)
+    for (const [bidder, committed] of Object.entries(targetState.committedByBidder ?? {})) {
+      if (bidder !== rivalId && committed > 0) {
+        targetState = refundBidderCommitmentOnState(targetState, bidder);
+      }
+    }
+
+    const finalPrice = targetState.currentBid;
+    const rivalIdx = getRivalIndex(targetState, rivalId);
+    const prevCommitted = targetState.committedByBidder?.[rivalId] ?? 0;
+    const delta = Math.max(0, finalPrice - prevCommitted);
+    const nextRivalBudgets = [...targetState.rivalBudgets];
+    if (rivalIdx !== -1) {
+      nextRivalBudgets[rivalIdx] = Math.max(0, (nextRivalBudgets[rivalIdx] ?? 0) - delta);
+    }
+
+    const nextCommitted = {
+      ...(targetState.committedByBidder ?? {}),
+      [rivalId]: finalPrice,
+    };
+
+    working[bestParcelId] = {
+      ...targetState,
+      status: 'ended',
+      highBidder: rivalId,
+      winnerId: rivalId,
+      finalPrice,
+      committedByBidder: nextCommitted,
+      rivalBudgets: nextRivalBudgets,
+      rivals: syncRivalObjects(targetState.rivals, nextRivalBudgets),
+    };
+    assignedParcelByCompany[rivalId] = bestParcelId;
+    claimedParcels.add(bestParcelId);
+    working = syncBudgetsAcrossAuctions(
+      working,
+      working[bestParcelId].playerBudget,
+      nextRivalBudgets,
+    );
+  }
+
+  // 4. Close any surplus remaining parcels cleanly as unassigned (winnerId: null)
+  for (const parcelId of orderedParcelIds) {
+    if (claimedParcels.has(parcelId)) continue;
+    let surplus = working[parcelId];
+    for (const [bidder, committed] of Object.entries(surplus.committedByBidder ?? {})) {
+      if (committed > 0) {
+        surplus = refundBidderCommitmentOnState(surplus, bidder);
+      }
+    }
+    working[parcelId] = {
+      ...surplus,
+      status: 'ended',
+      highBidder: null,
+      winnerId: null,
+      finalPrice: null,
+    };
+    working = syncBudgetsAcrossAuctions(working, surplus.playerBudget, surplus.rivalBudgets);
+  }
+
+  const refState = working[orderedParcelIds[0]];
+  return syncBudgetsAcrossAuctions(working, refState.playerBudget, refState.rivalBudgets);
+}
 
 export function getCommittedAmount(
   auctions: Record<string, AuctionState>,

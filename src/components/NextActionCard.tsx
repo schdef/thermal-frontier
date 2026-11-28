@@ -3,6 +3,7 @@ import type { RoundPhase } from '../game/session';
 export interface NextActionCardProps {
   phase: RoundPhase;
   notice: string;
+  visible?: boolean;
 }
 
 const actionCopy: Record<RoundPhase, { eyebrow: string; title: string; body: string; cue: string }> = {
@@ -56,12 +57,13 @@ const actionCopy: Record<RoundPhase, { eyebrow: string; title: string; body: str
   },
 };
 
-export function NextActionCard({ phase, notice }: NextActionCardProps) {
+export function NextActionCard({ phase, notice, visible = false }: NextActionCardProps) {
   const copy = actionCopy[phase];
   return (
     <section
-      className="tf-next-action"
+      className={`tf-next-action ${visible ? 'is-visible' : 'is-hidden'}`}
       aria-labelledby="next-action-title"
+      aria-hidden={!visible || undefined}
       title={copy.body}
     >
       <div className="tf-next-action__marker" aria-hidden="true">

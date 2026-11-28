@@ -1,4 +1,10 @@
-import { SIMULATION_DEFAULTS } from './constants';
+import { DUAL_MARKET_DEFAULTS, SIMULATION_DEFAULTS } from './constants';
+import type {
+  DispatchPolicy,
+  MarketExchangeHub,
+  MarketExchangeSide,
+  MarketPriceTrend,
+} from './types';
 
 export const DEFAULT_MARKET_PRICE_PER_MWH = 120;
 
@@ -36,6 +42,89 @@ export function getMarketPricePerMWh(
     SIMULATION_DEFAULTS.marketMaximumPrice,
     Math.max(SIMULATION_DEFAULTS.marketMinimumPrice, configured),
   );
+}
+
+/** Return a fresh mutable clone of the default West/East exchange hubs. */
+export function cloneDualMarketDefaults(): {
+  west: MarketExchangeHub;
+  east: MarketExchangeHub;
+} {
+  return {
+    west: { ...DUAL_MARKET_DEFAULTS.west },
+    east: { ...DUAL_MARKET_DEFAULTS.east },
+  };
+}
+
+/** Evaluate a single market exchange hub's smooth oscillating price and trend at `elapsedSeconds`. */
+export function evaluateHubMarket(
+  hub: MarketExchangeHub,
+  elapsedSeconds: number,
+): MarketExchangeHub {
+  if (!hub.enabled) {
+    return {
+      ...hub,
+      priceTrend: 'steady',
+    };
+  }
+
+  const t = Math.max(0, Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0);
+  const period = Math.max(1, hub.periodSeconds);
+  const angularFrequency = (Math.PI * 2) / period;
+  const phase = t * angularFrequency + hub.phaseOffset;
+
+  const rawPrice = hub.basePrice + Math.sin(phase) * hub.amplitude;
+  const clampedPrice = Math.min(
+    SIMULATION_DEFAULTS.marketMaximumPrice,
+    Math.max(SIMULATION_DEFAULTS.marketMinimumPrice, rawPrice),
+  );
+  const currentPricePerMWh = Math.round(clampedPrice * 10) / 10;
+
+  const slope = hub.amplitude * angularFrequency * Math.cos(phase);
+  const priceTrend: MarketPriceTrend =
+    slope > 0.2 ? 'rising' : slope < -0.2 ? 'falling' : 'steady';
+
+  return {
+    ...hub,
+    currentPricePerMWh,
+    priceTrend,
+  };
+}
+
+/**
+ * Evaluate both West Rim Exchange and East Basin Exchange prices and trends
+ * deterministically at `elapsedSeconds` using `DUAL_MARKET_DEFAULTS` as fallback.
+ */
+export function evaluateDualMarkets(
+  elapsedSeconds: number,
+  prevMarkets?: { west?: MarketExchangeHub; east?: MarketExchangeHub },
+): { west: MarketExchangeHub; east: MarketExchangeHub } {
+  const westHub = prevMarkets?.west ?? DUAL_MARKET_DEFAULTS.west;
+  const eastHub = prevMarkets?.east ?? DUAL_MARKET_DEFAULTS.east;
+
+  return {
+    west: evaluateHubMarket(westHub, elapsedSeconds),
+    east: evaluateHubMarket(eastHub, elapsedSeconds),
+  };
+}
+
+/** Choose which exchange hub a rover should target under the active dispatch policy. */
+export function selectTargetMarketSide(
+  markets: { west: MarketExchangeHub; east: MarketExchangeHub },
+  dispatchPolicy: DispatchPolicy,
+): MarketExchangeSide {
+  if (dispatchPolicy === 'west' && markets.west.enabled) {
+    return 'west';
+  }
+  if (dispatchPolicy === 'east' && markets.east.enabled) {
+    return 'east';
+  }
+  if (markets.west.enabled && !markets.east.enabled) {
+    return 'west';
+  }
+  if (markets.east.enabled && !markets.west.enabled) {
+    return 'east';
+  }
+  return markets.west.currentPricePerMWh > markets.east.currentPricePerMWh ? 'west' : 'east';
 }
 
 export function calculateThermMarketValue(therm: number, currentPrice: number): number {

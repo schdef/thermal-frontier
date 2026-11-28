@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { addTestCredits as addTestCreditsFromIndex } from '../../src/game';
 import {
+  addTestCredits,
   advanceAuctionTime,
   advanceOperation,
   completeSession,
@@ -7,7 +9,9 @@ import {
   continueGame,
   createRoundSession,
   deployEchoScanCar,
+  dispatchScanCar,
   performSurfaceScanAt,
+  proceedToOperations,
   proceedToSurvey,
   purchaseDrillSpeedUpgrade,
   purchaseSurvey,
@@ -15,10 +19,13 @@ import {
   retryAuction,
   selectParcel,
   sellStoredTherm,
+  setMarketVehicleAllocation,
   settleSession,
+  startLiveWellDrilling,
   startNewGame,
   startOperation,
   submitBid,
+  tickSession,
 } from '../../src/game/session';
 
 describe('playable round session', () => {
@@ -52,9 +59,21 @@ describe('playable round session', () => {
     };
     session = submitBid(session, session.auction.currentBid);
     expect(session.phase).toBe('survey');
-    expect(session.ownedParcelIds).toContain(session.parcels[0].id);
+    expect(session.ownedParcelIds).toEqual([session.parcels[0].id]);
+    expect(session.ownedParcelId).toBe(session.parcels[0].id);
     expect(session.costs.land).toBe(60);
     expect(session.ledger.some((e) => e.category === 'land' && e.amount === 60)).toBe(true);
+
+    // 1-parcel-per-company: all 4 operators received 1 distinct parcel, surplus closed
+    expect(Object.keys(session.assignedParcelByCompany ?? {})).toHaveLength(4);
+    expect(session.assignedParcelByCompany?.player).toBe(session.parcels[0].id);
+    expect(session.companyParcels?.player).toEqual([session.parcels[0].id]);
+    expect(Object.values(session.auctions).every((a) => a.status === 'ended')).toBe(true);
+
+    // Guard against bidding again once 1 parcel is already owned (even if still in auction phase)
+    const blockedBid = submitBid({ ...session, phase: 'auction' }, 100, session.parcels[1].id);
+    expect(blockedBid.notice).toBe('You already secured your parcel for this round.');
+    expect(blockedBid.cash).toBe(session.cash);
 
     const scanned = performSurfaceScanAt(session, { x: 40, y: 40 });
     expect(scanned.costs.survey).toBe(30);
@@ -67,7 +86,7 @@ describe('playable round session', () => {
 
   it('handles all 6 auctions closing without a player win and allows retrying', () => {
     let session = createRoundSession(42, 1_000);
-    session = advanceAuctionTime(session, 35);
+    session = advanceAuctionTime(session, 65);
     expect(session.phase).toBe('auction');
     expect(session.ownedParcelIds).toHaveLength(0);
     expect(session.notice).toContain('Retry');
@@ -90,6 +109,7 @@ describe('playable round session', () => {
     session = confirmDrillPath(session, path);
     expect(session.phase).toBe('operate');
 
+    session = setMarketVehicleAllocation(session, 'west', 1);
     session = startOperation(session);
     const operated = advanceOperation(session, 60, 1);
     expect(operated.remainingHeat).toBeLessThan(operated.startingHeat);
@@ -164,5 +184,117 @@ describe('playable round session', () => {
     expect(settled.costs.survey).toBe(35);
     expect(settled.costs.upgrades).toBe(500);
     expect(settled.totalCosts).toBe(535);
+  });
+
+  it('dispatches live scan cars, runs progressive live & branched drilling, and enters unified operations', () => {
+    let session = createRoundSession(42, 3_000);
+    const parcel = session.parcels[0];
+    const blockedOps = proceedToOperations(session);
+    expect(blockedOps.phase).toBe('auction');
+
+    session = {
+      ...session,
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+      phase: 'survey',
+    };
+    session = proceedToOperations(session);
+    expect(session.phase).toBe('operate');
+    expect(session.plant.operatingState).toBe('running');
+
+    // Dispatch first Scan Car to primary reservoir X -> costs $35, drives & scans via tickSession
+    const res1 = parcel.reservoirs[0];
+    session = dispatchScanCar(session, res1.center.x, false);
+    expect(session.plant.scanCars).toHaveLength(1);
+    expect(session.costs.survey).toBe(35);
+    expect(session.ledger.at(-1)?.category).toBe('survey');
+
+    // Advance enough ticks for car to arrive & finish sonar pulse -> appends EchoScanRecord and goes idle
+    for (let i = 0; i < 40; i++) {
+      session = tickSession(session, 0.25);
+    }
+    expect((session.echoScans ?? []).length).toBeGreaterThanOrEqual(1);
+    expect(session.plant.scanCars[0].totalScansDone).toBeGreaterThanOrEqual(1);
+
+    // Retargeting idle scan car is free, and patrol mode sets patrolling
+    const cashBeforeRetarget = session.cash;
+    session = dispatchScanCar(session, 25, true);
+    expect(session.cash).toBe(cashBeforeRetarget);
+    expect(session.plant.scanCars).toHaveLength(1);
+    expect(session.plant.scanCars[0].state).toBe('patrolling');
+
+    // Start live drilling well toward primary reservoir
+    session = startLiveWellDrilling(session, [
+      { x: res1.center.x, y: 18 },
+      { x: res1.center.x, y: res1.center.y },
+    ]);
+    expect(session.wells).toHaveLength(1);
+    expect(session.wells[0].status).toBe('drilling');
+    expect(session.wells[0].drillProgress01).toBe(0);
+    expect(session.costs.drilling).toBeGreaterThan(0);
+
+    // Tick until live well finishes drilling
+    for (let i = 0; i < 120 && session.wells[0].status === 'drilling'; i++) {
+      session = tickSession(session, 0.25);
+    }
+    expect(session.wells[0].status).toBe('active');
+    expect(session.wells[0].drillProgress01).toBe(1);
+    expect(session.discoveredReservoirIds).toContain(res1.id);
+
+    // Start a mid-pipe branched live well off well-01
+    const midY = Math.round((18 + res1.center.y) / 2);
+    const res2 = parcel.reservoirs[1] ?? { ...res1, center: { x: Math.min(90, res1.center.x + 15), y: 70 } };
+    session = startLiveWellDrilling(session, [
+      { x: res1.center.x + 1, y: midY },
+      { x: res2.center.x, y: res2.center.y },
+    ]);
+    expect(session.wells).toHaveLength(2);
+    expect(session.wells[1].status).toBe('drilling');
+    expect(session.wells[1].parentWellId).toBe(session.wells[0].id);
+    expect(session.wells[1].branchFromPoint).toBeDefined();
+  });
+
+  it('adds +$1,000,000 testing credits via addTestCredits without inflating sales revenue or profit', () => {
+    expect(addTestCreditsFromIndex).toBe(addTestCredits);
+
+    const base = createRoundSession(42, 1_000);
+    const granted = addTestCredits(base);
+
+    expect(granted.cash).toBe(1_001_000);
+    expect(granted.startingCash).toBe(1_001_000);
+    expect(granted.salesRevenue).toBe(0);
+    expect(granted.notice).toBe('Testing grant: +$1,000,000 credits added.');
+    expect(granted.auction.playerBudget).toBe(1_001_000);
+
+    const grantEntries = granted.ledger.filter((e) => e.category === 'grant');
+    expect(grantEntries).toHaveLength(1);
+    expect(grantEntries[0].kind).toBe('revenue');
+    expect(grantEntries[0].amount).toBe(1_000_000);
+    expect(grantEntries[0].balanceAfter).toBe(1_001_000);
+
+    const settled = settleSession(granted);
+    expect(settled.revenue).toBe(0);
+    expect(settled.totalCosts).toBe(0);
+    expect(settled.profit).toBe(0);
+
+    // Even if a grant ledger entry exists alongside real costs/sales, settlement ignores 'grant'
+    const withRealSurvey = purchaseSurvey(
+      {
+        ...granted,
+        phase: 'survey',
+        ownedParcelId: granted.parcels[0].id,
+        ownedParcelIds: [granted.parcels[0].id],
+      },
+      'surface-scanner',
+    );
+    const settledAfterCost = settleSession(withRealSurvey);
+    expect(settledAfterCost.revenue).toBe(0);
+    expect(settledAfterCost.totalCosts).toBe(40);
+    expect(settledAfterCost.profit).toBe(-40);
+
+    // Non-positive or non-finite amounts are ignored
+    expect(addTestCredits(granted, 0)).toBe(granted);
+    expect(addTestCredits(granted, -500)).toBe(granted);
+    expect(addTestCredits(granted, Number.NaN)).toBe(granted);
   });
 });

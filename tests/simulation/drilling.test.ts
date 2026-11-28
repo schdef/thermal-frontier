@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   addWaypoint,
+  advanceWellDrilling,
+  advanceWellLavaFill,
   calculateDrillDurationSeconds,
   checkAquiferCollisions,
   checkFaultCollisions,
   checkMineralCollisions,
   checkReservoirCollisions,
   clearWaypoints,
+  createLiveWellOrder,
   depthFromMeters,
   depthInMeters,
   detectCrossedLayers,
@@ -15,6 +18,9 @@ import {
   executeWellDrilling,
   getDrillHeadStateAtProgress,
   getDrillSpeedTier,
+  getFullWellPathWithParent,
+  getLavaFillPolylinePoints,
+  getRevealedWellHeadState,
   performUndergroundEchoScan,
   segmentIntersectsCircle,
   segmentIntersectsEllipse,
@@ -25,6 +31,7 @@ import {
   undoWaypoint,
   validateDrillingPath,
 } from '../../src/simulation/drilling';
+import { LAVA_RISE_DURATION_SECONDS } from '../../src/simulation/constants';
 import { generateCaldera7Parcels } from '../../src/simulation/generation';
 import type { Parcel } from '../../src/simulation/types';
 
@@ -457,5 +464,320 @@ describe('manual drilling & segment-aware geometry', () => {
     expect(endState.position).toEqual({ x: 60, y: 80 });
     expect(endState.currentLayerName).toBe('obsidian');
     expect(endState.completedPoints).toEqual(path);
+  });
+
+  it('supports mid-pipe branching from completed parent wells while rejecting disconnected mid-rock starts', () => {
+    const parcel = makeDeterministicTestParcel();
+
+    const trunkWell = executeWellDrilling(
+      'well-trunk',
+      'Trunk Well',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 80 },
+      ],
+      parcel,
+    );
+    expect(trunkWell.status).toBe('active');
+
+    // Start near (60, 58) within 4 units -> snaps to (60, 58) on trunkWell and taps res-secondary (clearing fault-critical at y=50)
+    const branchValidation = validateDrillingPath(
+      [
+        { x: 57.5, y: 58 },
+        { x: 25, y: 65 },
+      ],
+      parcel,
+      { parentWells: [trunkWell] },
+    );
+    expect(branchValidation.valid).toBe(true);
+    expect(branchValidation.parentWellId).toBe('well-trunk');
+    expect(branchValidation.branchFromPoint).toEqual({ x: 60, y: 58 });
+
+    // Start far from trunkWell (> 4 units) in mid-rock -> rejected
+    const disconnectedBranch = validateDrillingPath(
+      [
+        { x: 50, y: 58 },
+        { x: 25, y: 65 },
+      ],
+      parcel,
+      { parentWells: [trunkWell] },
+    );
+    expect(disconnectedBranch.valid).toBe(false);
+    expect(disconnectedBranch.reasons.some((r) => r.toLowerCase().includes('surface'))).toBe(true);
+
+    // Execute branch well -> records parentWellId, branchFromPoint, snapped path[0], and lower cost than full surface well
+    const branchWell = executeWellDrilling(
+      'well-branch',
+      'Lateral Branch',
+      [
+        { x: 58, y: 58 },
+        { x: 25, y: 65 },
+      ],
+      parcel,
+      { parentWells: [trunkWell] },
+    );
+    expect(branchWell.status).toBe('active');
+    expect(branchWell.parentWellId).toBe('well-trunk');
+    expect(branchWell.branchFromPoint).toEqual({ x: 60, y: 58 });
+    expect(branchWell.path[0]).toEqual({ x: 60, y: 58 });
+    expect(branchWell.tappedReservoirIds).toEqual(['res-secondary']);
+  });
+
+  it('runs live drilling orders smoothly over time, supports branching & fault blocking, and exposes DrillHeadState', () => {
+    const parcel = makeDeterministicTestParcel();
+
+    const trunkWell = executeWellDrilling(
+      'well-trunk',
+      'Trunk Well',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 80 },
+      ],
+      parcel,
+    );
+
+    const liveOrder = createLiveWellOrder(
+      'well-live-1',
+      'Live Primary',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 75 },
+      ],
+      parcel,
+      { drillSpeedLevel: 1 },
+    );
+    expect(liveOrder.status).toBe('drilling');
+    expect(liveOrder.drillProgress01).toBe(0);
+    expect(liveOrder.drillDurationSeconds).toBeGreaterThan(10);
+    expect(liveOrder.tappedReservoirIds).toEqual([]);
+    expect(liveOrder.flowContribution).toBe(0);
+
+    // Mid-way step: still drilling, drill head tracks partial borehole
+    const midWell = advanceWellDrilling(liveOrder, parcel, 5, 1);
+    expect(midWell.status).toBe('drilling');
+    expect(midWell.drillProgress01).toBeGreaterThan(0);
+    expect(midWell.drillProgress01).toBeLessThan(1);
+
+    const headState = getRevealedWellHeadState(midWell, parcel);
+    expect(headState.progress01).toBeCloseTo(midWell.drillProgress01 ?? 0, 4);
+    expect(headState.position.y).toBeGreaterThan(18);
+    expect(headState.position.y).toBeLessThan(75);
+
+    // Finish drilling at upgraded speed Mk IV
+    const doneWell = advanceWellDrilling(midWell, parcel, 20, 4);
+    expect(doneWell.status).toBe('active');
+    expect(doneWell.drillProgress01).toBe(1);
+    expect(doneWell.lavaFillProgress01).toBe(0);
+    expect(doneWell.tappedReservoirIds).toEqual(['res-primary']);
+    expect(doneWell.flowContribution).toBe(12);
+
+    // Live branched well finalizes properly to active
+    const liveBranch = createLiveWellOrder(
+      'well-live-branch',
+      'Live Branch',
+      [
+        { x: 59, y: 58 },
+        { x: 25, y: 65 },
+      ],
+      parcel,
+      { parentWells: [trunkWell], drillSpeedLevel: 2 },
+    );
+    expect(liveBranch.status).toBe('drilling');
+    expect(liveBranch.lavaFillProgress01).toBe(0);
+    expect(liveBranch.parentWellId).toBe('well-trunk');
+    expect(liveBranch.branchFromPoint).toEqual({ x: 60, y: 58 });
+
+    const doneBranch = advanceWellDrilling(liveBranch, parcel, 60, 2);
+    expect(doneBranch.status).toBe('active');
+    expect(doneBranch.lavaFillProgress01).toBe(0);
+    expect(doneBranch.parentWellId).toBe('well-trunk');
+    expect(doneBranch.tappedReservoirIds).toEqual(['res-secondary']);
+
+    // Live order hitting critical fault starts drilling and finalizes to 'blocked'
+    const faultOrder = createLiveWellOrder(
+      'well-live-fault',
+      'Faulted Live',
+      [
+        { x: 48, y: 18 },
+        { x: 48, y: 75 },
+      ],
+      parcel,
+    );
+    expect(faultOrder.status).toBe('drilling');
+    expect(faultOrder.lavaFillProgress01).toBe(0);
+    const blockedDone = advanceWellDrilling(faultOrder, parcel, 120, 1);
+    expect(blockedDone.status).toBe('blocked');
+    expect(blockedDone.drillProgress01).toBe(1);
+    expect(blockedDone.lavaFillProgress01).toBe(0);
+    expect(blockedDone.flowContribution).toBe(0);
+  });
+
+  it('tracks lavaFillProgress01 across executeWellDrilling, createLiveWellOrder, advanceWellDrilling, and advanceWellLavaFill', () => {
+    const parcel = makeDeterministicTestParcel();
+
+    // executeWellDrilling preserves backward-compatible lavaFillProgress01 (1 for active, 0 for dry/blocked)
+    const instantActive = executeWellDrilling(
+      'well-inst-active',
+      'Instant Active',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 75 },
+      ],
+      parcel,
+    );
+    expect(instantActive.status).toBe('active');
+    expect(instantActive.lavaFillProgress01).toBe(1);
+
+    const instantDry = executeWellDrilling(
+      'well-inst-dry',
+      'Instant Dry',
+      [
+        { x: 90, y: 18 },
+        { x: 90, y: 80 },
+      ],
+      parcel,
+    );
+    expect(instantDry.status).toBe('dry');
+    expect(instantDry.lavaFillProgress01).toBe(0);
+
+    const instantBlocked = executeWellDrilling(
+      'well-inst-blocked',
+      'Instant Blocked',
+      [
+        { x: 48, y: 18 },
+        { x: 48, y: 75 },
+      ],
+      parcel,
+    );
+    expect(instantBlocked.status).toBe('blocked');
+    expect(instantBlocked.lavaFillProgress01).toBe(0);
+
+    // Live well starts with lavaFillProgress01: 0, completes drilling still at 0, then rises via advanceWellLavaFill
+    const live = createLiveWellOrder(
+      'well-lava-rise',
+      'Rising Lava Well',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 75 },
+      ],
+      parcel,
+    );
+    expect(live.lavaFillProgress01).toBe(0);
+
+    // Advancing lava fill while still drilling is a no-op
+    expect(advanceWellLavaFill(live, 1.0)).toBe(live);
+
+    const completed = advanceWellDrilling(live, parcel, 60, 1);
+    expect(completed.status).toBe('active');
+    expect(completed.lavaFillProgress01).toBe(0);
+
+    const halfFilled = advanceWellLavaFill(completed, LAVA_RISE_DURATION_SECONDS / 2);
+    expect(halfFilled.lavaFillProgress01).toBeCloseTo(0.5, 5);
+
+    const fullFilled = advanceWellLavaFill(halfFilled, LAVA_RISE_DURATION_SECONDS);
+    expect(fullFilled.lavaFillProgress01).toBe(1);
+
+    // Already at 1 -> unchanged
+    expect(advanceWellLavaFill(fullFilled, 1.0)).toBe(fullFilled);
+    // Dry / blocked wells do not fill
+    expect(advanceWellLavaFill(instantDry, 2.0)).toBe(instantDry);
+    expect(advanceWellLavaFill(instantBlocked, 2.0)).toBe(instantBlocked);
+  });
+
+  it('traces parent-stem chains and slices bottom-to-top lava fill polylines', () => {
+    const parcel = makeDeterministicTestParcel();
+
+    const trunk = executeWellDrilling(
+      'well-trunk',
+      'Trunk',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 80 },
+      ],
+      parcel,
+    );
+    const branch1 = executeWellDrilling(
+      'well-branch-1',
+      'Branch 1',
+      [
+        { x: 59, y: 58 },
+        { x: 40, y: 60 },
+        { x: 25, y: 65 },
+      ],
+      parcel,
+      { parentWells: [trunk] },
+    );
+    const branch2 = executeWellDrilling(
+      'well-branch-2',
+      'Branch 2',
+      [
+        { x: 40, y: 60 },
+        { x: 30, y: 80 },
+      ],
+      parcel,
+      { parentWells: [trunk, branch1] },
+    );
+
+    const allWells = [trunk, branch1, branch2];
+
+    // Trunk returns its own path
+    expect(getFullWellPathWithParent(trunk, allWells)).toEqual([
+      { x: 60, y: 18 },
+      { x: 60, y: 80 },
+    ]);
+
+    // Single-hop branch splices at branchFromPoint (60, 58) without trunk's deeper tail (60, 80)
+    const fullBranch1 = getFullWellPathWithParent(branch1, allWells);
+    expect(fullBranch1).toEqual([
+      { x: 60, y: 18 },
+      { x: 60, y: 58 },
+      { x: 40, y: 60 },
+      { x: 25, y: 65 },
+    ]);
+
+    // Multi-hop grandchild traces trunk -> branch1 -> branch2
+    const fullBranch2 = getFullWellPathWithParent(branch2, allWells);
+    expect(fullBranch2).toEqual([
+      { x: 60, y: 18 },
+      { x: 60, y: 58 },
+      { x: 40, y: 60 },
+      { x: 30, y: 80 },
+    ]);
+
+    // Missing parent degrades gracefully to own path
+    expect(getFullWellPathWithParent(branch1, [])).toEqual(branch1.path);
+
+    // Bottom-to-top lava fill slicing on straight 2-point path
+    const straight = [
+      { x: 60, y: 18 },
+      { x: 60, y: 78 },
+    ];
+    expect(getLavaFillPolylinePoints(straight, 0)).toEqual([]);
+    expect(getLavaFillPolylinePoints(straight, 0.5)).toEqual([
+      { x: 60, y: 48 },
+      { x: 60, y: 78 },
+    ]);
+    expect(getLavaFillPolylinePoints(straight, 1)).toEqual(straight);
+
+    // Bottom-to-top lava fill slicing across spliced parent + branch polyline:
+    // Segment lengths: (60,18)->(60,58) = 40, (60,58)->(60,68) = 10, total = 50
+    const spliced = [
+      { x: 60, y: 18 },
+      { x: 60, y: 58 },
+      { x: 60, y: 68 },
+    ];
+    // At 10% (5 units from bottom tip): inside bottom branch only
+    expect(getLavaFillPolylinePoints(spliced, 0.1)).toEqual([
+      { x: 60, y: 63 },
+      { x: 60, y: 68 },
+    ]);
+    // At 50% (25 units from bottom tip): spans bottom branch (10u) + 15u up parent stem -> y=43
+    expect(getLavaFillPolylinePoints(spliced, 0.5)).toEqual([
+      { x: 60, y: 43 },
+      { x: 60, y: 58 },
+      { x: 60, y: 68 },
+    ]);
+    // At 100%: full spliced polyline from surface to bottom tip
+    expect(getLavaFillPolylinePoints(spliced, 1)).toEqual(spliced);
   });
 });

@@ -225,6 +225,12 @@ export interface AuctionState {
   extensionCount?: number;
   antiSnipeExtensionSeconds?: number;
   lastBidTimeRemaining?: number;
+  /** Remaining-seconds timestamp of the most recent bid (for pacing/cooldowns). */
+  lastBidAtRemainingSeconds?: number;
+  /** Per-rival remaining cooldown seconds before that rival can bid again on this parcel. */
+  rivalCooldowns?: Record<string, number>;
+  /** Tracks which parcel each company/bidder has already won/assigned (1-parcel-per-company rule). */
+  assignedParcelByCompany?: Record<BidderId, string>;
   activeBidders: BidderId[];
   withdrawnBidders: BidderId[];
   playerBudget: number;
@@ -288,6 +294,80 @@ export interface DrillSpeedTier {
   description: string;
 }
 
+export interface DepotUpgradeTier {
+  level: number;
+  name: string;
+  storageCapacityTH: number;
+  upgradeCost: number;
+  description: string;
+}
+
+export interface RoverUpgradeTier {
+  level: number;
+  name: string;
+  capacityTH: number;
+  speedUnitsPerSec: number;
+  upgradeCost: number;
+  description: string;
+}
+
+export type ScanCarState = 'driving' | 'scanning' | 'patrolling' | 'idle';
+
+/** Free-roaming or dispatchable surface seismic/echo scan car entity. */
+export interface ScanCarEntity {
+  id: string;
+  x: number;
+  targetX: number;
+  state: ScanCarState;
+  patrolDir: 1 | -1;
+  scanCooldownSec: number;
+  pulseProgress: number;
+  totalScansDone: number;
+}
+
+export type MarketExchangeSide = 'west' | 'east';
+
+export type MarketPriceTrend = 'rising' | 'falling' | 'steady';
+
+export interface MarketExchangeHub {
+  side: MarketExchangeSide;
+  name: string;
+  x: number;
+  currentPricePerMWh: number;
+  basePrice: number;
+  amplitude: number;
+  periodSeconds: number;
+  phaseOffset: number;
+  priceTrend: MarketPriceTrend;
+  enabled: boolean;
+}
+
+export type TransportRoverDuty = 'west' | 'east' | 'depot';
+
+export type TransportRoverState =
+  | 'idle'
+  | 'to_wellhead'
+  | 'to_depot_load'
+  | 'outbound'
+  | 'to_depot_store'
+  | 'returning';
+
+export interface TransportRoverEntity {
+  id: string;
+  name: string;
+  x: number;
+  targetSide: MarketExchangeSide;
+  duty?: TransportRoverDuty;
+  state: TransportRoverState;
+  cargoTH: number;
+  capacityTH: number;
+  speedUnitsPerSec: number;
+  tripsCompleted: number;
+  totalRevenueEarned: number;
+}
+
+export type DispatchPolicy = 'auto' | 'west' | 'east' | 'hold';
+
 export interface DrillHeadState {
   position: Point;
   angleDeg: number;
@@ -312,6 +392,16 @@ export interface WellRecord {
   flowContribution: number;
   wellheadTempC: number;
   status: WellStatus;
+  /** Parent well ID when branching off an existing borehole. */
+  parentWellId?: string;
+  /** Branch takeoff coordinates along the parent well path. */
+  branchFromPoint?: Point;
+  /** Live drilling progress in [0, 1] (`1` when finished). */
+  drillProgress01?: number;
+  /** Total expected drilling duration in seconds at the active drill speed. */
+  drillDurationSeconds?: number;
+  /** Bottom-to-top lava pipe fill progress in [0, 1] (`1` = flowing out at surface exit hole). */
+  lavaFillProgress01?: number;
 }
 
 export interface PathValidationResult {
@@ -347,7 +437,7 @@ export interface PlantTelemetry {
 
 export type PlantOperatingState = 'idle' | 'running' | 'paused' | 'depleted' | 'completed';
 
-/** Unified closed-loop production chain: well -> hot pipe -> exchanger -> tank -> export + return loop. */
+/** Unified closed-loop production chain: well -> hot pipe -> exchanger -> depot -> transport rovers -> dual markets + return loop. */
 export interface PlantChainState {
   wellFlow: number;
   hotPipe: {
@@ -370,7 +460,8 @@ export interface PlantChainState {
   storageCapacityTH: number;
   exportCapacityMW: number;
   exportRateMW: number;
-  exportActive: boolean;
+  /** Legacy instant-export flag kept optional for backward compatibility; rover dispatch defaults to `dispatchPolicy: 'auto'`. */
+  exportActive?: boolean;
   marketPricePerMWh: number;
   totalExportedMWh: number;
   totalExportRevenue: number;
@@ -384,6 +475,24 @@ export interface PlantChainState {
   operatingState: PlantOperatingState;
   roundTimeRemainingSeconds: number;
   roundDurationSeconds: number;
+  depotLevel: number;
+  roverCapacityLevel: number;
+  dispatchPolicy: DispatchPolicy;
+  markets: {
+    west: MarketExchangeHub;
+    east: MarketExchangeHub;
+  };
+  rovers: TransportRoverEntity[];
+  scanCars: ScanCarEntity[];
+  depotX: number;
+  wellheadBufferTH: number;
+  wellheadCapacityTH: number;
+  wellheadX: number;
+  marketAllocations: {
+    west: number;
+    east: number;
+  };
+  overflowTH: number;
 }
 
 export interface ProductionSnapshot {

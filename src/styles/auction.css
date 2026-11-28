@@ -1,9 +1,12 @@
 /* ==========================================================================
-   SCREEN 2: LAND AUCTION (2x3 Isometric Parcels + Live Bidding + 3 Rivals)
+   SCREEN 2: LAND AUCTION (2x3 Isometric Parcels + Live Bidding + 4 Operators)
    Zero-scroll 100dvh layout for 1280x800 desktop & 390x844 mobile portrait
    ========================================================================== */
 
 .tf-auction-screen {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: clamp(6px, 1.1dvh, 12px) clamp(8px, 1.5vw, 16px);
   gap: clamp(6px, 1dvh, 10px);
 }
@@ -13,11 +16,14 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
   padding: 5px 12px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid var(--tf-border);
   background: rgba(15, 33, 58, 0.92);
   min-height: 40px;
+  overflow: hidden;
 }
 
 .tf-auction-header-left {
@@ -71,6 +77,17 @@
   flex-shrink: 0;
 }
 
+.tf-auction-rule-pill {
+  padding: 3px 8px;
+  border-radius: var(--tf-radius-pill);
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
 .tf-snipe-pill {
   padding: 3px 8px;
   border-radius: var(--tf-radius-pill);
@@ -87,7 +104,7 @@
   min-height: 0;
   min-width: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.75fr) minmax(270px, 320px);
+  grid-template-columns: minmax(0, 1.75fr) minmax(270px, 330px);
   gap: clamp(8px, 1.2vw, 14px);
   overflow: hidden;
 }
@@ -134,7 +151,8 @@
   border-color: var(--tf-positive);
 }
 
-.tf-isometric-parcel-card.is-closed:not(.is-won) {
+.tf-isometric-parcel-card.is-closed:not(.is-won),
+.tf-isometric-parcel-card.is-bid-locked:not(.is-won) {
   opacity: 0.78;
 }
 
@@ -165,6 +183,9 @@
   text-transform: uppercase;
   background: rgba(56, 189, 248, 0.14);
   color: var(--tf-return);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tf-parcel-status-tag.is-player {
@@ -305,10 +326,10 @@
   text-overflow: ellipsis;
 }
 
-/* 3 Rival Companies Strip */
+/* 4 Operators Strip (You + 3 Rival Companies) */
 .tf-rivals-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
 }
 
@@ -318,13 +339,18 @@
   border: 1px solid var(--tf-border);
   background: rgba(8, 20, 38, 0.72);
   display: grid;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 
 .tf-rival-chip.is-leading {
   border-color: var(--rival-color, var(--tf-thermal));
   background: rgba(22, 45, 78, 0.95);
+}
+
+.tf-rival-chip.is-secured {
+  border-color: var(--rival-color, var(--tf-positive));
+  background: rgba(16, 40, 62, 0.92);
 }
 
 .tf-rival-chip.is-dropped {
@@ -353,9 +379,28 @@
 
 .tf-rival-meta {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 4px;
   font-size: 9px;
   color: var(--tf-text-muted);
+}
+
+.tf-operator-parcel-badge {
+  padding: 1px 5px;
+  border-radius: var(--tf-radius-pill);
+  background: rgba(249, 115, 22, 0.22);
+  border: 1px solid var(--rival-color, var(--tf-thermal));
+  color: #fed7aa;
+  font-size: 8.5px;
+  font-weight: 900;
+  white-space: nowrap;
+}
+
+.tf-operator-parcel-badge.is-player {
+  background: rgba(34, 197, 94, 0.24);
+  border-color: var(--tf-positive-bright);
+  color: #bbf7d0;
 }
 
 /* Bid Values & Steppers */
@@ -519,14 +564,15 @@
 
 .tf-btn-proceed-survey {
   width: 100%;
-  padding: 9px 14px;
+  padding: 9px 12px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid var(--tf-positive-bright);
   background: linear-gradient(180deg, var(--tf-positive) 0%, #16a34a 100%);
   color: #ffffff;
-  font-size: 13px;
+  font-size: 11.5px;
   font-weight: 900;
   cursor: pointer;
+  line-height: 1.2;
 }
 
 .tf-auction-status-box {
@@ -574,30 +620,63 @@
    -------------------------------------------------------------------------- */
 
 @media (max-width: 768px) {
+  .tf-auction-screen {
+    padding: 4px 6px;
+    gap: 5px;
+    overflow-x: hidden;
+  }
+
   .tf-auction-header {
-    padding: 4px 10px;
-    min-height: 36px;
+    padding: 4px 8px;
+    min-height: 34px;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .tf-auction-header-right {
+    min-width: 0;
+    gap: 4px;
+  }
+
+  .tf-auction-header-right .tf-pill {
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+
+  .tf-auction-header-right .tf-pill--cash small {
+    display: none;
   }
 
   .tf-auction-title-wrap span {
     display: none;
   }
 
+  .tf-auction-rule-pill {
+    display: none;
+  }
+
   .tf-auction-main-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) auto;
-    gap: 6px;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tf-parcels-grid-2x3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-rows: repeat(3, minmax(0, 1fr));
-    gap: 5px;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tf-isometric-parcel-card {
-    padding: 5px 6px;
+    padding: 4px 6px;
     gap: 2px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tf-parcel-card-title {
@@ -614,8 +693,10 @@
   }
 
   .tf-bidding-panel {
-    padding: 7px 9px;
-    gap: 5px;
+    padding: 6px 8px;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tf-bid-panel-header,
@@ -625,15 +706,53 @@
   }
 
   .tf-rivals-strip {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 3px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tf-rival-chip {
-    padding: 3px 5px;
+    padding: 2px 3px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .tf-rival-chip-top {
+    font-size: 9px;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .tf-rival-meta {
+    font-size: 8px;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .tf-rival-meta strong {
+    flex-shrink: 0;
+  }
+
+  .tf-operator-parcel-badge {
+    font-size: 7.5px;
+    padding: 0 2px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tf-bid-display-cards,
+  .tf-bid-actions-stack,
+  .tf-bid-btn-row {
+    min-width: 0;
+    max-width: 100%;
   }
 
   .tf-bid-display-box {
     padding: 4px 7px;
+    min-width: 0;
   }
 
   .tf-bid-box-val strong,
@@ -643,8 +762,16 @@
 
   .tf-btn-place-bid,
   .tf-btn-quick-bid {
-    padding: 7px 8px;
+    padding: 6px 8px;
     font-size: 11px;
+    min-width: 0;
+  }
+
+  .tf-btn-proceed-survey {
+    padding: 7px 10px;
+    font-size: 10.5px;
+    white-space: normal;
+    text-align: center;
   }
 
   .tf-bottom-trophy-banner {

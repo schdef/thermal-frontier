@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { generateCaldera7Parcels } from '../../src/simulation/generation';
+import { ZEPHYR_7_CONFIG } from '../../src/simulation/constants';
+import { generateCaldera7Parcels, generatePlanetParcels } from '../../src/simulation/generation';
 import {
   computePlantTelemetry,
   deriveReservoirTemperature,
   produceFromReservoir,
 } from '../../src/simulation/reservoir';
 import type { Reservoir } from '../../src/simulation/types';
+import { createInitialPlantChainState, updateSimulation } from '../../src/simulation/update';
+import type { GameState } from '../../src/game/types';
 
 describe('finite reservoirs & deterministic temperature curve', () => {
   it('consumes thermal inventory and lowers output as the reservoir depletes', () => {
@@ -79,5 +82,254 @@ describe('finite reservoirs & deterministic temperature curve', () => {
 
     expect(capped.fluidFlow).toBe(4);
     expect(capped.thermalOutput).toBeLessThan(uncapped.thermalOutput);
+  });
+
+  it('drains residual Thermal Depot inventory via rovers once tapped reservoirs deplete', () => {
+    const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
+    const parcel = parcels[0];
+    const tinyReservoir: Reservoir = {
+      ...parcel.reservoirs[0],
+      initialHeat: 8,
+      remainingHeat: 8,
+    };
+    const updatedParcels = parcels.map((p, idx) =>
+      idx === 0 ? { ...p, reservoirs: [tinyReservoir, p.reservoirs[1]] } : p,
+    );
+    const plant = createInitialPlantChainState({
+      pipeType: 'insulated',
+      networkLength: 20,
+      marketAllocations: { west: 0, east: 1 },
+    });
+
+    const state: GameState = {
+      schemaVersion: 2,
+      seed: 42,
+      planetId: ZEPHYR_7_CONFIG.id,
+      planet: ZEPHYR_7_CONFIG,
+      phase: 'operate',
+      cash: 500,
+      startingCash: 1000,
+      ledger: [],
+      parcels: updatedParcels,
+      auctions: {},
+      auction: {
+        parcelId: parcel.id,
+        status: 'ended',
+        openingBid: 50,
+        minimumIncrement: 10,
+        currentBid: 200,
+        highBidder: 'player',
+        nextMinimumBid: 210,
+        timeRemainingSeconds: 0,
+        activeBidders: ['player'],
+        withdrawnBidders: [],
+        playerBudget: 800,
+        rivalBudgets: [600, 700, 500],
+        rivalMaxBids: [400, 450, 350],
+      },
+      selectedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+      ownedParcelId: parcel.id,
+      surveys: [],
+      surveyResults: [],
+      roverScans: [],
+      wells: [
+        {
+          id: 'well-tiny',
+          name: 'Well Tiny',
+          parcelId: parcel.id,
+          path: [{ x: 50, y: 18 }, tinyReservoir.center],
+          totalLength: 60,
+          maxDepth: 350,
+          cost: 120,
+          crossedLayers: ['ashstone'],
+          intersectedFaults: [],
+          intersectedAquifers: [],
+          tappedReservoirIds: [tinyReservoir.id],
+          flowContribution: tinyReservoir.flowPotential,
+          wellheadTempC: tinyReservoir.temperature,
+          status: 'active',
+        },
+      ],
+      drillPath: [{ x: 50, y: 18 }, tinyReservoir.center],
+      drillSnapToLayer: false,
+      discoveredReservoirIds: [tinyReservoir.id],
+      activeReservoir: tinyReservoir,
+      startingHeat: 8,
+      remainingHeat: 8,
+      plant,
+      plantTelemetry: {
+        temperatureC: tinyReservoir.temperature,
+        powerMW: 0,
+        heatExchangerEfficiency: 0.94,
+        storageTankLevelTH: 0,
+        storageTankCapacityTH: 500,
+        exportRateMW: 0,
+        gridExportPrice: plant.marketPricePerMWh,
+        returnFluidLoopFlow: 0,
+        returnFluidTemperature: 25,
+        closedLoopPressureBar: 60,
+        totalEnergyExportedMWh: 0,
+      },
+      resourceDepletion: {
+        thermalDepletionPercent: 0,
+        thermalRemainingPercent: 100,
+        mineralsDepletionPercent: 0,
+        stableGroundDepletionPercent: 0,
+        stableGroundRemainingPercent: 100,
+      },
+      storageTherm: 0,
+      storageCapacity: 500,
+      pipeType: 'insulated',
+      networkLength: 20,
+      pipeFlow: 0,
+      pipeHeatLoss: 0,
+      pipeOutletTemperature: 0,
+      upgrades: { drill: 0, pipes: 0, exchanger: 0 },
+      returnFluidLoopActive: true,
+      lastOutput: 0,
+      speed: 1,
+      isPaused: false,
+      elapsedSeconds: 0,
+      roundDurationSeconds: 240,
+      currentPrice: plant.marketPricePerMWh,
+      salesRevenue: 0,
+      costs: { land: 200, survey: 30, drilling: 120, pipes: 20, upgrades: 0, operating: 0 },
+      powerGeneratedMWh: 0,
+      campaignRound: 1,
+      totalCampaignProfit: 0,
+      careerRevenue: 0,
+      roundHistory: [],
+      notice: '',
+    };
+
+    // Residual inventory is drained from both exit hole and depot once reservoir depletes
+    const afterDrain = updateSimulation(15, state);
+    expect(afterDrain.remainingHeat).toBe(0);
+    expect(afterDrain.plant.wellheadBufferTH).toBe(0);
+    expect(afterDrain.plant.storageTankTH).toBe(0);
+    expect(afterDrain.plant.rovers[0].tripsCompleted).toBeGreaterThanOrEqual(1);
+    expect(afterDrain.salesRevenue).toBeGreaterThan(0);
+    expect(afterDrain.plant.operatingState).toBe('depleted');
+  });
+
+  it('gates reservoir extraction until bottom-to-top lavaFillProgress01 reaches 1', () => {
+    const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
+    const parcel = parcels[0];
+    const reservoir = parcel.reservoirs[0];
+    const plant = createInitialPlantChainState({ pipeType: 'insulated', networkLength: 20 });
+
+    const state: GameState = {
+      schemaVersion: 2,
+      seed: 42,
+      planetId: ZEPHYR_7_CONFIG.id,
+      planet: ZEPHYR_7_CONFIG,
+      phase: 'operate',
+      cash: 500,
+      startingCash: 1000,
+      ledger: [],
+      parcels,
+      auctions: {},
+      auction: {
+        parcelId: parcel.id,
+        status: 'ended',
+        openingBid: 50,
+        minimumIncrement: 10,
+        currentBid: 200,
+        highBidder: 'player',
+        nextMinimumBid: 210,
+        timeRemainingSeconds: 0,
+        activeBidders: ['player'],
+        withdrawnBidders: [],
+        playerBudget: 800,
+        rivalBudgets: [600, 700, 500],
+        rivalMaxBids: [400, 450, 350],
+      },
+      selectedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+      ownedParcelId: parcel.id,
+      surveys: [],
+      surveyResults: [],
+      roverScans: [],
+      wells: [
+        {
+          id: 'well-rising',
+          name: 'Well Rising',
+          parcelId: parcel.id,
+          path: [{ x: 25, y: 18 }, reservoir.center],
+          totalLength: 60,
+          maxDepth: 350,
+          cost: 120,
+          crossedLayers: ['ashstone'],
+          intersectedFaults: [],
+          intersectedAquifers: [],
+          tappedReservoirIds: [reservoir.id],
+          flowContribution: reservoir.flowPotential,
+          wellheadTempC: reservoir.temperature,
+          status: 'active',
+          lavaFillProgress01: 0,
+        },
+      ],
+      drillPath: [{ x: 50, y: 18 }, reservoir.center],
+      drillSnapToLayer: false,
+      discoveredReservoirIds: [reservoir.id],
+      activeReservoir: reservoir,
+      startingHeat: reservoir.initialHeat,
+      remainingHeat: reservoir.remainingHeat,
+      plant,
+      plantTelemetry: {
+        temperatureC: reservoir.temperature,
+        powerMW: 0,
+        heatExchangerEfficiency: 0.94,
+        storageTankLevelTH: 0,
+        storageTankCapacityTH: 500,
+        exportRateMW: 0,
+        gridExportPrice: plant.marketPricePerMWh,
+        returnFluidLoopFlow: 0,
+        returnFluidTemperature: 25,
+        closedLoopPressureBar: 60,
+        totalEnergyExportedMWh: 0,
+      },
+      resourceDepletion: {
+        thermalDepletionPercent: 0,
+        thermalRemainingPercent: 100,
+        mineralsDepletionPercent: 0,
+        stableGroundDepletionPercent: 0,
+        stableGroundRemainingPercent: 100,
+      },
+      storageTherm: 0,
+      storageCapacity: 500,
+      pipeType: 'insulated',
+      networkLength: 20,
+      pipeFlow: 0,
+      pipeHeatLoss: 0,
+      pipeOutletTemperature: 0,
+      upgrades: { drill: 0, pipes: 0, exchanger: 0 },
+      returnFluidLoopActive: true,
+      lastOutput: 0,
+      speed: 1,
+      isPaused: false,
+      elapsedSeconds: 0,
+      roundDurationSeconds: 240,
+      currentPrice: plant.marketPricePerMWh,
+      salesRevenue: 0,
+      costs: { land: 200, survey: 30, drilling: 120, pipes: 20, upgrades: 0, operating: 0 },
+      powerGeneratedMWh: 0,
+      campaignRound: 1,
+      totalCampaignProfit: 0,
+      careerRevenue: 0,
+      roundHistory: [],
+      notice: '',
+    };
+
+    const rising = updateSimulation(2.0, state);
+    expect(rising.wells[0].lavaFillProgress01).toBeLessThan(1);
+    expect(rising.remainingHeat).toBe(reservoir.remainingHeat);
+    expect(rising.plant.wellheadBufferTH).toBe(0);
+
+    const surfaced = updateSimulation(2.0, rising);
+    expect(surfaced.wells[0].lavaFillProgress01).toBe(1);
+    expect(surfaced.remainingHeat).toBeLessThan(reservoir.remainingHeat);
+    expect(surfaced.plant.wellheadBufferTH).toBeGreaterThan(0);
   });
 });

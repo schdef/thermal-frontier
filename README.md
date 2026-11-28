@@ -2,7 +2,7 @@
 
 **Dig. Harness. Prosper.**
 
-Thermal Frontier is a playful, sci-fi geothermal energy management and subterranean exploration game built with React, TypeScript, and Vite. Players prospect alien worlds—starting on **Zephyr-7**—through a 6-stage loop: **Planet Introduction → Land Auction → Surface Survey → Manual Drilling → Geothermal Production → Round Report**.
+Thermal Frontier is a playful, sci-fi geothermal energy management and subterranean exploration game built with React, TypeScript, and Vite. Players prospect alien worlds—starting on **Zephyr-7**—through a unified *Turmoil*-style **4-stage loop**: **Planet Intro → Land Auction → Live Operations → Round Report**.
 
 ---
 
@@ -13,34 +13,33 @@ thermal-frontier-repo/
 ├── index.html                  # App entry HTML & viewport/theme configuration
 ├── package.json                # Dependencies and npm scripts
 ├── src/
-│   ├── App.tsx                 # Top-level game shell, HUD, and 6-stage screen router
+│   ├── App.tsx                 # Top-level game shell, HUD, 20fps live-ops sim loop, and 4-stage router
 │   ├── main.tsx                # Stylesheet imports and React root mount
 │   ├── simulation/             # Pure, deterministic TypeScript simulation engine
-│   │   ├── constants.ts        # Central balancing config, planet configs, rival profiles
-│   │   ├── types.ts            # Shared simulation contracts (PlanetConfig, Parcel, WellRecord, PlantChainState, etc.)
+│   │   ├── constants.ts        # Central balancing config (drill/depot/rover tiers, dual markets, planets)
+│   │   ├── types.ts            # Shared simulation contracts (WellRecord, ScanCarEntity, TransportRoverEntity, MarketExchangeHub, PlantChainState)
 │   │   ├── planets.ts          # Planet registry helpers (listPlanets, getPlanetConfig, isPlanetPlayable)
 │   │   ├── random.ts           # Deterministic Mulberry32 PRNG
 │   │   ├── generation.ts       # Seeded 6-parcel generation (layers, reservoirs, faults, minerals, 2D surface clues)
 │   │   ├── auction.ts          # 6-parcel ascending auction, 3 rival AI companies, escrow & anti-sniping
 │   │   ├── survey.ts           # 2D top-down surface scanning (never leaks hidden reservoirs)
-│   │   ├── drilling.ts         # Segment-aware path validation, Snap-to-Layer, cost estimation, multi-well execution
+│   │   ├── drilling.ts         # Progressive live drilling, mid-pipe branching, Snap-to-Layer, echo scans
 │   │   ├── reservoir.ts        # Analytical finite thermal extraction & non-compounding temperature decline
 │   │   ├── pipes.ts            # Geothermal circulation network (hot pipe, exchanger, return-fluid loop)
-│   │   ├── market.ts           # Electricity export pricing & MWh/revenue math
-│   │   ├── update.ts           # Frame-rate-independent updateSimulation(deltaTime, state) loop
+│   │   ├── market.ts           # Dual oscillating West/East market hub pricing & MWh/revenue math
+│   │   ├── update.ts           # Sub-stepped updateSimulation(deltaTime, state) driving live drilling, scan cars, depot & rovers
 │   │   ├── settlement.ts       # Real auditable round financial, resource depletion, & ROI settlement
 │   │   └── index.ts            # Public simulation barrel exports
 │   ├── game/                   # Session state reducer & browser persistence
 │   │   ├── types.ts            # GameState, LedgerEntry, SaveSlotInfo, schema version contracts
-│   │   ├── session.ts          # Phase transitions, escrow/ledger accounting, campaign progression
-│   │   ├── storage.ts          # SaveSystem (localStorage persistence, v1→v2 migration, New/Continue/Reset)
+│   │   ├── session.ts          # Phase transitions, live scan-car/drill/depot/rover actions, ledger & campaign progression
+│   │   ├── storage.ts          # SaveSystem (localStorage persistence, v1/partial-v2 migration, New/Continue/Reset)
 │   │   └── index.ts
 │   ├── components/             # Zero-scroll 100dvh React UI screens & compact HUD widgets
 │   │   ├── PlanetSelectScreen.tsx
 │   │   ├── LandAuctionScreen.tsx / AuctionBoard.tsx
-│   │   ├── SurfaceSurveyScreen.tsx / SurveyPanel.tsx
-│   │   ├── TurmoilDrillingScreen.tsx
-│   │   ├── ProductionSetupScreen.tsx / EquipmentPanel.tsx / MarketStoragePanel.tsx
+│   │   ├── LiveOperationScreen.tsx   # Unified 2D living-world SVG + Turmoil-style bottom action dock
+│   │   ├── SurfaceSurveyScreen.tsx / TurmoilDrillingScreen.tsx / ProductionSetupScreen.tsx (legacy compatible)
 │   │   ├── RoundReportScreen.tsx
 │   │   └── ResourceBar.tsx / PhaseRail.tsx / OperatingControls.tsx / NextActionCard.tsx
 │   └── styles/                 # Modular CSS tokens, zero-scroll shell, and per-screen responsive styles
@@ -48,12 +47,13 @@ thermal-frontier-repo/
 │       ├── shell.css
 │       ├── planet-report.css
 │       ├── auction.css
+│       ├── live-ops.css
 │       ├── survey.css
 │       ├── drilling.css
 │       └── production.css
 └── tests/
     ├── simulation/             # Deterministic unit tests for every simulation module
-    ├── game/                   # Session reducer, campaign progression, ops loop, and SaveSystem tests
+    ├── game/                   # Session reducer, campaign progression, live-ops loop, and SaveSystem tests
     └── *.test.tsx              # UI screen & app integration tests
 ```
 
@@ -102,29 +102,26 @@ npm run build
 - **Escrow & Validation**: `committedByBidder` tracks active bids across all 6 lots so outbid funds are immediately returned to available cash and only winning bidders pay `finalPrice` on close.
 - **Anti-Sniping**: Valid bids placed at or below `antiSnipeThresholdSeconds` (`5s`) extend the parcel clock by `antiSnipeExtensionSeconds` (`5s`), up to `maxAuctionExtensions` (`6`) times.
 
-### 4. 2D Surface Survey (`src/simulation/survey.ts`)
-- `performSurfaceScan` scans a circular radius (`roverScanRadius = 22`) in `0..100` top-down coordinates for `$30` per ping, revealing nearby thermal hotspots, mineral deposits, fault markers, stable ground zones, approximate thermal bands, and cumulative coverage `%`.
-- Hidden underground reservoirs remain strictly concealed until intersected by drilling.
+### 4. Unified Live Operations (`src/components/LiveOperationScreen.tsx`, `src/simulation/drilling.ts`, `market.ts`, `update.ts`)
+Once a parcel is won in auction, `proceedToOperations` opens the unified *Turmoil*-style **Live Operations** view where surface scouting, directional drilling, thermal storage, and market hauling happen simultaneously on one living 2D cross-section:
 
-### 5. Multi-Well Manual Drilling (`src/simulation/drilling.ts`)
-- Interactive mouse and touch pointer-event path drawing from the surface rig down through geological strata (`0–500m`).
-- **Snap to Layer** (`snapDrillPoint` / `snapToLayer`) toggles snapping waypoints to strata boundaries vs. freeform directional steering.
-- **Validation & Cost**: `validateDrillingPath` checks surface entry, parcel bounds, minimum segment/turn angles (`>= 30°`), blocking critical faults, and cash affordability. `estimateDrillCost` prices segment lengths weighted by crossed rock hardness (`GEOLOGY_HARDNESS`), depth surcharge, turn bends, and aquifer/fault penalties.
-- **Multi-Well Execution**: `executeWellDrilling` creates `WellRecord` entries (`'active' | 'dry' | 'blocked'`) so players can drill multiple wells per parcel (e.g., to recover from a dry hole or tap a second reservoir).
+- **Free-Roaming Surface Scan Cars**:
+  - `dispatchScanCar(session, targetX, patrol?)` deploys up to `maxScanCars = 3` surface rovers (`$35` deploy cost, free retargeting for idle/patrolling cars) that drive along the surface or sweep in continuous **Patrol** mode.
+  - Each sweep emits expanding sonar pulses and records approximate `EchoPing[]` halos (`thermal`, `mineral`, `fault`) via `performUndergroundEchoScan` without exposing exact hidden reservoir coordinates.
+- **Slower Progressive & Branching Drilling**:
+  - Interactive pointer/touch plotting from the surface rig **or mid-pipe branching** snapped (`<= 4` units via `findBranchSnapTarget`) onto any completed parent borehole (`parentWellId`, `branchFromPoint`).
+  - `createLiveWellOrder` and `advanceWellDrilling` animate the rotating/vibrating drill bit (`getRevealedWellHeadState` / `getDrillHeadStateAtProgress`) at `BASE_DRILL_SPEED_UNITS_PER_SEC = 3.6` modulated by crossed rock hardness (`GEOLOGY_HARDNESS`) and **Mk I–IV Drill Speed Upgrades** (`1.0x`, `1.7x`, `2.6x`, `3.8x`).
+  - Snap-to-Layer, turn-angle validation (`>= 30°`), critical fault blocking, and aquifer/fault surcharges remain enforced.
+- **Thermal Depot, Transport Rovers & Dual Dynamic Market Exchanges**:
+  - Active wells feed thermal output through the hot pipe and heat exchanger into the central **Thermal Depot Silo** (`x = 50`, `DEPOT_UPGRADE_TIERS` Mk I `500 TH` → Mk IV `2,200 TH`, tracking `overflowTH` if full—never instant auto-sold).
+  - **Transport Rovers** (`ROVER_FLEET_COSTS` up to `4` haulers; `ROVER_UPGRADE_TIERS` Mk I–IV capacity & speed) load thermal canisters at the depot and drive back and forth along the surface road under the active `DispatchPolicy` (`'auto' | 'west' | 'east' | 'hold'`).
+  - **Dual Dynamic Markets** (`evaluateDualMarkets`): **West Rim Exchange** (`x = 6`) and **East Basin Exchange** (`x = 94`) oscillate independently with live `$/MWh` pricing and `rising` / `falling` / `steady` trend indicators, creating real-time arbitrage decisions.
+  - `updateSimulation(deltaTime, state)` sub-steps at `<= 0.25s` for deterministic, frame-rate-independent execution across speed multipliers (`0 | 1 | 2 | 3`) and pause/resume.
 
-### 6. Geothermal Circulation & `updateSimulation` (`src/simulation/update.ts`, `reservoir.ts`, `pipes.ts`, `market.ts`)
-- Models the complete closed-loop chain:
-  **Production Well(s) → Orange Hot-Fluid Pipe → Heat Exchanger → Thermal Storage Tank → Yellow Electricity Export + Blue Return-Fluid Reinjection Pipe**.
-- `updateSimulation(deltaTime, state)` is deterministic and frame-rate independent:
-  - Respects `isPaused` and simulation speed multipliers (`0 | 1 | 2 | 3`).
-  - Uses analytical integration (`produceFromReservoir`) and non-compounding `deriveReservoirTemperature` so depletion cools reservoirs consistently regardless of tick step size.
-  - Throttles continuous flow (`0.15x`) and exchanger efficiency (`0.65x`) if the blue return-fluid pipe is disconnected.
-  - Buffers excess thermal units up to `storageCapacityTH`, exports electricity up to `exportCapacityMW` at `marketPricePerMWh`, accrues operating costs, counts down `roundTimeRemainingSeconds` (`240s`), and handles finite depletion / round-end states.
-
-### 7. Round Report, Credits Ledger & SaveSystem (`src/simulation/settlement.ts`, `src/game/session.ts`, `src/game/storage.ts`)
+### 5. Round Report, Credits Ledger & SaveSystem (`src/simulation/settlement.ts`, `src/game/session.ts`, `src/game/storage.ts`)
 - Every credit inflow/outflow (`land`, `survey`, `drilling`, `pipes`, `upgrades`, `operating`, `sale`) is recorded in `state.ledger`.
-- `settleGameState` / `settleRound` computes real profit, ROI %, thermal extraction & depletion %, discovered minerals %, ground stability score, average/peak MW, exported MWh, and utilization % with zero hardcoded placeholders.
-- `SaveSystem` (`saveSession`, `loadSession`, `hasSavedSession`, `getSaveSlotInfo`, `clearSavedSession`) persists `GameState` (`schemaVersion = 2`) in `localStorage` with v1 migration and supports **New Game**, **Continue**, and **Reset Game**.
+- `settleGameState` / `settleRound` computes real profit, ROI %, thermal extraction & depletion %, discovered minerals %, ground stability score, rover trip totals, unsold/overflow TH, and exported MWh with zero hardcoded placeholders.
+- `SaveSystem` (`saveSession`, `loadSession`, `hasSavedSession`, `getSaveSlotInfo`, `clearSavedSession`) persists `GameState` (`schemaVersion = 2`) in `localStorage` with migration for `v1` and partial `v2` saves, supporting **New Game**, **Continue**, and **Reset Game**.
 
 ---
 
@@ -134,31 +131,31 @@ npm run build
 | --- | --- | --- |
 | `parcelCount` | `6` | Parcels auctioned per round |
 | `startingBudget` | `$1,000` | Default starting capital on Zephyr-7 |
-| `roundDurationSeconds` | `240` | Production round duration (4 minutes) |
+| `roundDurationSeconds` | `240` | Live operation round duration (4 minutes) |
 | `auctionOpeningBid` / `auctionMinimumIncrement` | `$50` / `$10` | Starting lot price and min raise |
 | `auctionDurationSeconds` | `30` | Base countdown per parcel auction |
 | `antiSnipeThresholdSeconds` / `Extension` | `5s` / `+5s` (max `6`) | Late-bid extension rules |
 | `rivalCount` | `3` | AI competitor companies per auction |
-| `roverScanCost` / `roverScanRadius` | `$30` / `22` | 2D surface scan cost and radius |
+| `scanCarDeployCost` / `maxScanCars` / `scanCarSpeedUnitsPerSec` | `$35` / `3` / `14 u/s` | Live surface Scan Car fleet & speed |
+| `BASE_DRILL_SPEED_UNITS_PER_SEC` | `3.6 u/s` | Baseline Mk I drill rate (`DRILL_UPGRADE_TIERS`: `1.0x / 1.7x / 2.6x / 3.8x`) |
 | `drillCostPerDistance` | `1.5` | Base cost multiplier per unit distance × rock hardness |
 | `aquiferPenaltyCost` / `faultPenaltyCost` | `$40` / `$60` | Subsurface hazard sealing/drilling surcharges |
-| `storageCapacityTH` | `500 TH` | Thermal buffer capacity |
+| `DEPOT_UPGRADE_TIERS` | `500 → 2,200 TH` | Thermal Depot capacity tiers (Mk I `$0`, Mk II `$90`, Mk III `$170`, Mk IV `$280`) |
+| `ROVER_FLEET_COSTS` | `1–4` rovers | Commission additional haulers (`$0 / $85 / $135 / $195`) |
+| `ROVER_UPGRADE_TIERS` | `40 → 140 TH`, `16 → 34 u/s` | Transport rover chassis upgrades (`$0 / $95 / $180 / $290`) |
+| `DUAL_MARKET_DEFAULTS` | West `x=6` / East `x=94` | Independent oscillating exchange hubs (`West Rim` 95s cycle, `East Basin` 130s cycle) |
 | `exchangerBaseEfficiency` | `0.94` | Base heat exchanger conversion efficiency |
-| `exportCapacityMW` | `150 MW` | Grid export ceiling |
-| `DEFAULT_MARKET_PRICE_PER_MWH` | `$120 / MWh` | Stable MVP electricity export tariff (`market.ts`) |
 
 ---
 
-## Known Limitations (First Playable / MVP)
+## Known Limitations
 - **Single Playable Planet**: Only **Zephyr-7** is playable; **Frost-3** and **Magma-9** are previewed as locked planets.
-- **Stable Electricity Tariff**: Production defaults to a stable `$120/MWh` tariff (`DEFAULT_MARKET_PRICE_PER_MWH`) rather than live fluctuating grid tariffs.
 - **Local Persistence Only**: Progress is saved in browser `localStorage` (`thermal-frontier:round-session`) with no cloud sync or backend leaderboard.
-- **Single Active Wellhead Rig Visual**: While multiple `WellRecord` boreholes can be drilled and produce simultaneously, surface plant schematics aggregate well output into a unified wellhead view.
+- **Unified Surface Rig Visual**: While multiple surface and branched `WellRecord` boreholes drill and produce simultaneously, the surface derrick graphic represents the primary wellhead hub.
 
-## Phase 2 Roadmap
+## Roadmap
 - Unlock **Frost-3** (cryo-permafrost & lithium brines) and **Magma-9** (extreme seismic mantle plumes) with distinct gameplay modifiers.
-- Expanded R&D / Technology Tree (multi-tier drill rigs, directional stabilizers, automated cooling towers, and high-capacity thermal silos).
-- Dynamic time-of-day electricity market pricing (`marketPriceAt`) with strategic storage charge/discharge timing.
+- Mineral extraction side-contracts and automated cooling towers.
 - Narrative campaign milestones, corporate reputation contracts, and cross-round rival standings.
 
 ---

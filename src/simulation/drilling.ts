@@ -2,6 +2,7 @@ import {
   BASE_DRILL_SPEED_UNITS_PER_SEC,
   DRILL_UPGRADE_TIERS,
   GEOLOGY_HARDNESS,
+  LAVA_RISE_DURATION_SECONDS,
   MAX_DRILL_DEPTH_METERS,
   SIMULATION_DEFAULTS,
 } from './constants';
@@ -25,6 +26,7 @@ import type {
 } from './types';
 
 export const DEFAULT_SURFACE_MAX_Y = 22;
+export const DEFAULT_BRANCH_SNAP_TOLERANCE = 4;
 export const DEFAULT_MIN_TURN_ANGLE_DEG = 30;
 export const DEFAULT_MIN_SEGMENT_LENGTH = 0.5;
 export const DEFAULT_MIN_TOTAL_LENGTH = 3;
@@ -47,6 +49,7 @@ export interface DrillingOptions {
   gridStepX?: number;
   gridStepY?: number;
   surfaceMaxY?: number;
+  branchTolerance?: number;
   minTurnAngleDeg?: number;
   minSegmentLength?: number;
   minTotalLength?: number;
@@ -55,8 +58,10 @@ export interface DrillingOptions {
   availableCash?: number;
   mineralHitRadius?: number;
   drillUpgradeLevel?: number;
+  drillSpeedLevel?: number;
   allowSevereFault?: boolean;
   existingWells?: WellRecord[];
+  parentWells?: WellRecord[];
 }
 
 export interface DrillEstimate {
@@ -424,18 +429,72 @@ export function checkStableZoneCollisions(parcel: Parcel, path: Point[]): Stable
   });
 }
 
-export function resolveDrillingPath(
+export interface BranchSnapResult {
+  parentWellId: string;
+  branchFromPoint: Point;
+  distance: number;
+}
+
+/**
+ * Find the closest point along any completed/active parent well path within `tolerance` units.
+ */
+export function findBranchSnapTarget(
+  startPoint: Point,
+  parentWells: WellRecord[] | undefined,
+  tolerance = DEFAULT_BRANCH_SNAP_TOLERANCE,
+): BranchSnapResult | null {
+  if (!parentWells || parentWells.length === 0) return null;
+
+  let best: BranchSnapResult | null = null;
+  for (const well of parentWells) {
+    const isCompleted =
+      (well.status === 'active' || well.status === 'dry' || well.status === 'depleted') &&
+      (well.drillProgress01 === undefined || well.drillProgress01 >= 1);
+    if (!isCompleted || well.path.length < 2) continue;
+
+    for (let i = 1; i < well.path.length; i++) {
+      const a = well.path[i - 1];
+      const b = well.path[i];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      const t =
+        lenSq === 0
+          ? 0
+          : Math.max(0, Math.min(1, ((startPoint.x - a.x) * dx + (startPoint.y - a.y) * dy) / lenSq));
+      const proj = {
+        x: Math.round((a.x + t * dx) * 100) / 100,
+        y: Math.round((a.y + t * dy) * 100) / 100,
+      };
+      const dist = segmentDistance(startPoint, proj);
+      if (dist <= tolerance && (!best || dist < best.distance)) {
+        best = {
+          parentWellId: well.id,
+          branchFromPoint: proj,
+          distance: dist,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+function resolveDrillingPathWithBranch(
   parcel: Parcel,
   path: Point[],
   options?: DrillingOptions,
-): Point[] {
+): {
+  processedPath: Point[];
+  parentWellId?: string;
+  branchFromPoint?: Point;
+} {
   const snap = Boolean(options?.snapEnabled ?? options?.snapToLayer);
-  if (!snap) {
-    return path.map((pt) => ({ x: pt.x, y: pt.y }));
-  }
+  const surfaceMaxY = options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y;
+  const branchTolerance = options?.branchTolerance ?? DEFAULT_BRANCH_SNAP_TOLERANCE;
 
-  return path.map((pt, index) =>
-    index === 0
+  const basePath = path.map((pt, index) =>
+    index === 0 || !snap
       ? { x: pt.x, y: pt.y }
       : snapDrillPoint(parcel, pt, {
           snapEnabled: true,
@@ -444,6 +503,28 @@ export function resolveDrillingPath(
           gridStepY: options?.gridStepY,
         }),
   );
+
+  if (basePath.length > 0 && basePath[0].y > surfaceMaxY && options?.parentWells?.length) {
+    const branchTarget = findBranchSnapTarget(basePath[0], options.parentWells, branchTolerance);
+    if (branchTarget) {
+      basePath[0] = { ...branchTarget.branchFromPoint };
+      return {
+        processedPath: basePath,
+        parentWellId: branchTarget.parentWellId,
+        branchFromPoint: { ...branchTarget.branchFromPoint },
+      };
+    }
+  }
+
+  return { processedPath: basePath };
+}
+
+export function resolveDrillingPath(
+  parcel: Parcel,
+  path: Point[],
+  options?: DrillingOptions,
+): Point[] {
+  return resolveDrillingPathWithBranch(parcel, path, options).processedPath;
 }
 
 export function estimateDrillCost(
@@ -548,8 +629,13 @@ export function validateDrillingPath(
   points: Point[],
   parcel: Parcel,
   options?: DrillingOptions,
-): PathValidationResult & { warnings: string[] } {
+): PathValidationResult & {
+  warnings: string[];
+  parentWellId?: string;
+  branchFromPoint?: Point;
+} {
   const surfaceMaxY = options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y;
+  const branchTolerance = options?.branchTolerance ?? DEFAULT_BRANCH_SNAP_TOLERANCE;
   const minTurnAngleDeg = options?.minTurnAngleDeg ?? DEFAULT_MIN_TURN_ANGLE_DEG;
   const minSegmentLength = options?.minSegmentLength ?? DEFAULT_MIN_SEGMENT_LENGTH;
   const minTotalLength = options?.minTotalLength ?? DEFAULT_MIN_TOTAL_LENGTH;
@@ -598,8 +684,17 @@ export function validateDrillingPath(
     };
   }
 
-  const processedPath = resolveDrillingPath(parcel, points, options);
-  const estimate = estimateDrillCost(parcel, processedPath, options);
+  const { processedPath, parentWellId, branchFromPoint } = resolveDrillingPathWithBranch(
+    parcel,
+    points,
+    options,
+  );
+  const estimate = estimateDrillCost(parcel, processedPath, {
+    ...options,
+    snapEnabled: false,
+    snapToLayer: false,
+    parentWells: undefined,
+  });
 
   const outOfBounds = processedPath.some(
     (pt) =>
@@ -615,9 +710,10 @@ export function validateDrillingPath(
     );
   }
 
-  if (processedPath[0].y > surfaceMaxY) {
+  const isBranchedStart = Boolean(parentWellId && branchFromPoint);
+  if (processedPath[0].y > surfaceMaxY && !isBranchedStart) {
     reasons.push(
-      `Wellhead must start at the surface entry zone (y <= ${surfaceMaxY}, got ${processedPath[0].y.toFixed(1)}).`,
+      `Wellhead must start at the surface entry zone (y <= ${surfaceMaxY}, got ${processedPath[0].y.toFixed(1)}) or branch within ${branchTolerance} units of an existing borehole.`,
     );
   }
 
@@ -696,6 +792,7 @@ export function validateDrillingPath(
     crossedLayers: estimate.crossedLayers,
     intersectedFaults: estimate.faultCollisions,
     intersectedAquifers: estimate.aquiferCollisions,
+    ...(parentWellId ? { parentWellId, branchFromPoint } : {}),
   };
 }
 
@@ -737,28 +834,45 @@ export function drillPath(
   };
 }
 
-export function executeWellDrilling(
+function evaluateCompletedWellExecution(
   wellId: string,
   name: string,
-  points: Point[],
+  processedPath: Point[],
   parcel: Parcel,
   options?: DrillingOptions,
+  branchMeta?: { parentWellId?: string; branchFromPoint?: Point },
 ): WellExecutionResult {
-  const processedPath = resolveDrillingPath(parcel, points, options);
+  const drillSpeedLevel = options?.drillSpeedLevel ?? options?.drillUpgradeLevel ?? 1;
+  const drillDurationSeconds = calculateDrillDurationSeconds(
+    processedPath,
+    parcel,
+    drillSpeedLevel,
+  );
   const validation = validateDrillingPath(processedPath, parcel, {
     ...options,
     snapEnabled: false,
     snapToLayer: false,
+    surfaceMaxY: branchMeta?.parentWellId
+      ? Math.max(options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y, processedPath[0]?.y ?? 0)
+      : options?.surfaceMaxY,
+    parentWells: undefined,
   });
   const estimate = estimateDrillCost(parcel, processedPath, {
     ...options,
     snapEnabled: false,
     snapToLayer: false,
+    parentWells: undefined,
   });
 
   const intersectedFaultIds = estimate.faultCollisions.map((f) => f.id);
   const intersectedAquiferIds = estimate.aquiferCollisions.map((a) => a.id);
   const aquiferBreached = intersectedAquiferIds.length > 0;
+  const branchFields = branchMeta?.parentWellId
+    ? {
+        parentWellId: branchMeta.parentWellId,
+        branchFromPoint: branchMeta.branchFromPoint,
+      }
+    : {};
 
   if (!validation.valid) {
     const cost = validation.hitsBlockingFault ? estimate.cost : 0;
@@ -777,6 +891,10 @@ export function executeWellDrilling(
       flowContribution: 0,
       wellheadTempC: 0,
       status: 'blocked',
+      drillProgress01: 1,
+      drillDurationSeconds,
+      lavaFillProgress01: 0,
+      ...branchFields,
       discoveredMineralIds: [],
       discoveredMinerals: [],
       tappedReservoirs: [],
@@ -806,6 +924,10 @@ export function executeWellDrilling(
       flowContribution: 0,
       wellheadTempC: 0,
       status: 'dry',
+      drillProgress01: 1,
+      drillDurationSeconds,
+      lavaFillProgress01: 0,
+      ...branchFields,
       discoveredMineralIds,
       discoveredMinerals,
       tappedReservoirs: [],
@@ -840,12 +962,376 @@ export function executeWellDrilling(
     flowContribution: totalFlow,
     wellheadTempC,
     status,
+    drillProgress01: 1,
+    drillDurationSeconds,
+    lavaFillProgress01: status === 'active' ? 1 : 0,
+    ...branchFields,
     discoveredMineralIds,
     discoveredMinerals,
     tappedReservoirs,
     aquiferBreached,
     validation,
   };
+}
+
+export function executeWellDrilling(
+  wellId: string,
+  name: string,
+  points: Point[],
+  parcel: Parcel,
+  options?: DrillingOptions,
+): WellExecutionResult {
+  const { processedPath, parentWellId, branchFromPoint } = resolveDrillingPathWithBranch(
+    parcel,
+    points,
+    options,
+  );
+  const branchMeta = parentWellId
+    ? { parentWellId, branchFromPoint }
+    : undefined;
+  if (branchMeta) {
+    return evaluateCompletedWellExecution(wellId, name, processedPath, parcel, options, branchMeta);
+  }
+  return evaluateCompletedWellExecution(wellId, name, processedPath, parcel, options);
+}
+
+/**
+ * Create a live drilling well order (`status: 'drilling'`, `drillProgress01: 0`)
+ * with pre-evaluated path geometry, cost, and optional parent-well branching metadata.
+ */
+export function createLiveWellOrder(
+  wellId: string,
+  name: string,
+  points: Point[],
+  parcel: Parcel,
+  options?: DrillingOptions,
+): WellExecutionResult {
+  const { processedPath, parentWellId, branchFromPoint } = resolveDrillingPathWithBranch(
+    parcel,
+    points,
+    options,
+  );
+  const drillSpeedLevel = options?.drillSpeedLevel ?? options?.drillUpgradeLevel ?? 1;
+  const validation = validateDrillingPath(processedPath, parcel, {
+    ...options,
+    snapEnabled: false,
+    snapToLayer: false,
+    surfaceMaxY: parentWellId
+      ? Math.max(options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y, processedPath[0]?.y ?? 0)
+      : options?.surfaceMaxY,
+    parentWells: undefined,
+  });
+  const estimate = estimateDrillCost(parcel, processedPath, {
+    ...options,
+    snapEnabled: false,
+    snapToLayer: false,
+    parentWells: undefined,
+  });
+  const drillDurationSeconds = calculateDrillDurationSeconds(
+    processedPath,
+    parcel,
+    drillSpeedLevel,
+  );
+
+  const intersectedFaultIds = estimate.faultCollisions.map((f) => f.id);
+  const intersectedAquiferIds = estimate.aquiferCollisions.map((a) => a.id);
+  const aquiferBreached = intersectedAquiferIds.length > 0;
+  const branchFields = parentWellId ? { parentWellId, branchFromPoint } : {};
+
+  if (!validation.valid && !validation.hitsBlockingFault) {
+    return {
+      id: wellId,
+      name,
+      parcelId: parcel.id,
+      path: processedPath,
+      totalLength: estimate.distance,
+      maxDepth: estimate.maxDepthMeters,
+      cost: 0,
+      crossedLayers: estimate.crossedLayers,
+      intersectedFaults: intersectedFaultIds,
+      intersectedAquifers: intersectedAquiferIds,
+      tappedReservoirIds: [],
+      flowContribution: 0,
+      wellheadTempC: 0,
+      status: 'blocked',
+      drillProgress01: 0,
+      drillDurationSeconds: 0,
+      lavaFillProgress01: 0,
+      ...branchFields,
+      discoveredMineralIds: [],
+      discoveredMinerals: [],
+      tappedReservoirs: [],
+      aquiferBreached,
+      validation,
+    };
+  }
+
+  return {
+    id: wellId,
+    name,
+    parcelId: parcel.id,
+    path: processedPath,
+    totalLength: estimate.distance,
+    maxDepth: estimate.maxDepthMeters,
+    cost: estimate.cost,
+    crossedLayers: estimate.crossedLayers,
+    intersectedFaults: intersectedFaultIds,
+    intersectedAquifers: intersectedAquiferIds,
+    tappedReservoirIds: [],
+    flowContribution: 0,
+    wellheadTempC: 0,
+    status: 'drilling',
+    drillProgress01: 0,
+    drillDurationSeconds,
+    lavaFillProgress01: 0,
+    ...branchFields,
+    discoveredMineralIds: [],
+    discoveredMinerals: [],
+    tappedReservoirs: [],
+    aquiferBreached,
+    validation,
+  };
+}
+
+/**
+ * Advance a live drilling well by `dt` seconds using `BASE_DRILL_SPEED_UNITS_PER_SEC`,
+ * `drillSpeedLevel`, and crossed rock layer hardness. Finalizes to `'active' | 'dry' | 'blocked'`
+ * once `drillProgress01 >= 1`.
+ */
+export function advanceWellDrilling(
+  well: WellRecord,
+  parcel: Parcel,
+  dt: number,
+  drillSpeedLevel = 1,
+): WellRecord {
+  if (well.status !== 'drilling') {
+    return well;
+  }
+
+  const duration = Math.max(
+    0.1,
+    calculateDrillDurationSeconds(well.path, parcel, drillSpeedLevel),
+  );
+  const deltaProgress = dt > 0 && Number.isFinite(dt) ? dt / duration : 0;
+  const nextProgress = Math.min(1, Math.max(0, (well.drillProgress01 ?? 0) + deltaProgress));
+
+  if (nextProgress < 1) {
+    return {
+      ...well,
+      drillProgress01: nextProgress,
+      drillDurationSeconds: duration,
+      lavaFillProgress01: well.lavaFillProgress01 ?? 0,
+    };
+  }
+
+  const finalized = evaluateCompletedWellExecution(
+    well.id,
+    well.name,
+    well.path,
+    parcel,
+    { drillSpeedLevel },
+    well.parentWellId
+      ? { parentWellId: well.parentWellId, branchFromPoint: well.branchFromPoint }
+      : undefined,
+  );
+
+  return {
+    ...well,
+    ...finalized,
+    cost: well.cost > 0 ? well.cost : finalized.cost,
+    drillProgress01: 1,
+    drillDurationSeconds: duration,
+    lavaFillProgress01: 0,
+  };
+}
+
+/**
+ * Smoothly advance bottom-to-top lava fill progress `[0, 1]` for an active well.
+ */
+export function advanceWellLavaFill(
+  well: WellRecord,
+  dt: number,
+  riseDurationSeconds = LAVA_RISE_DURATION_SECONDS,
+): WellRecord {
+  if (well.status !== 'active') {
+    return well;
+  }
+
+  const current = Math.max(0, well.lavaFillProgress01 ?? 0);
+  if (current >= 1) {
+    return well;
+  }
+
+  const delta = dt > 0 && Number.isFinite(dt) ? dt : 0;
+  if (delta === 0) {
+    return well.lavaFillProgress01 === current
+      ? well
+      : { ...well, lavaFillProgress01: current };
+  }
+
+  const duration = Number.isFinite(riseDurationSeconds)
+    ? Math.max(1e-6, riseDurationSeconds)
+    : LAVA_RISE_DURATION_SECONDS;
+
+  return {
+    ...well,
+    lavaFillProgress01: Math.min(1, current + delta / duration),
+  };
+}
+
+function slicePathUpToBranchPoint(path: Point[], branchPoint: Point): Point[] {
+  if (path.length === 0) return [];
+  if (path.length === 1) return [{ x: path[0].x, y: path[0].y }];
+
+  let bestSegIdx = 1;
+  let minDist = Infinity;
+  for (let i = 1; i < path.length; i++) {
+    const dist = distanceToSegment(branchPoint, path[i - 1], path[i]);
+    if (dist < minDist) {
+      minDist = dist;
+      bestSegIdx = i;
+    }
+  }
+
+  const prefix = path.slice(0, bestSegIdx).map((pt) => ({ x: pt.x, y: pt.y }));
+  const last = prefix[prefix.length - 1];
+  if (!last || segmentDistance(last, branchPoint) > 1e-6) {
+    prefix.push({ x: branchPoint.x, y: branchPoint.y });
+  }
+  return prefix;
+}
+
+/**
+ * Trace any `parentWellId` chain up to the surface entry pad and splice at
+ * `branchFromPoint`, returning the continuous path from surface -> reservoir tip.
+ */
+export function getFullWellPathWithParent(
+  well: WellRecord,
+  allWells: WellRecord[],
+): Point[] {
+  if (!Array.isArray(well.path) || well.path.length === 0) {
+    return [];
+  }
+
+  const wellById = new Map<string, WellRecord>();
+  for (const candidate of allWells) {
+    wellById.set(candidate.id, candidate);
+  }
+
+  const chain: WellRecord[] = [well];
+  const visited = new Set<string>([well.id]);
+  let current = well;
+
+  while (current.parentWellId) {
+    if (visited.has(current.parentWellId)) break;
+    const parent = wellById.get(current.parentWellId);
+    if (!parent || !Array.isArray(parent.path) || parent.path.length === 0) break;
+    visited.add(parent.id);
+    chain.unshift(parent);
+    current = parent;
+  }
+
+  const combined: Point[] = [];
+  const appendPoint = (pt: Point) => {
+    const last = combined[combined.length - 1];
+    if (!last || segmentDistance(last, pt) > 1e-6) {
+      combined.push({ x: pt.x, y: pt.y });
+    }
+  };
+
+  for (let i = 0; i < chain.length - 1; i++) {
+    const parent = chain[i];
+    const child = chain[i + 1];
+    const branchPoint = child.branchFromPoint ?? child.path[0];
+    const stemPoints = branchPoint
+      ? slicePathUpToBranchPoint(parent.path, branchPoint)
+      : parent.path;
+    for (const pt of stemPoints) {
+      appendPoint(pt);
+    }
+  }
+
+  const leaf = chain[chain.length - 1];
+  for (const pt of leaf.path) {
+    appendPoint(pt);
+  }
+
+  return combined;
+}
+
+/**
+ * Slice `fullPath` from the bottom tip (`fullPath[last]`) upward toward the
+ * surface (`fullPath[0]`) proportional to `lavaFillProgress01` (`0..1`).
+ */
+export function getLavaFillPolylinePoints(
+  fullPath: Point[],
+  lavaFillProgress01: number,
+): Point[] {
+  const p = Math.max(0, Math.min(1, Number.isFinite(lavaFillProgress01) ? lavaFillProgress01 : 0));
+  if (!Array.isArray(fullPath) || fullPath.length === 0 || p <= 0) {
+    return [];
+  }
+  if (fullPath.length === 1 || p >= 1) {
+    return fullPath.map((pt) => ({ x: pt.x, y: pt.y }));
+  }
+
+  const segLengths: number[] = [];
+  let totalLength = 0;
+  for (let i = 1; i < fullPath.length; i++) {
+    const len = segmentDistance(fullPath[i - 1], fullPath[i]);
+    segLengths.push(len);
+    totalLength += len;
+  }
+
+  if (totalLength <= 1e-9) {
+    return fullPath.map((pt) => ({ x: pt.x, y: pt.y }));
+  }
+
+  const targetFillLength = totalLength * p;
+  let accumulated = 0;
+  const reversed: Point[] = [
+    { x: fullPath[fullPath.length - 1].x, y: fullPath[fullPath.length - 1].y },
+  ];
+
+  for (let i = segLengths.length - 1; i >= 0; i--) {
+    const segLen = segLengths[i];
+    const topEnd = fullPath[i];
+    const bottomEnd = fullPath[i + 1];
+
+    if (accumulated + segLen >= targetFillLength - 1e-9) {
+      const localDist = Math.max(0, Math.min(segLen, targetFillLength - accumulated));
+      const t = segLen > 1e-9 ? localDist / segLen : 1;
+      const frontPoint: Point =
+        t >= 1 - 1e-9
+          ? { x: topEnd.x, y: topEnd.y }
+          : {
+              x: bottomEnd.x + (topEnd.x - bottomEnd.x) * t,
+              y: bottomEnd.y + (topEnd.y - bottomEnd.y) * t,
+            };
+      if (segmentDistance(reversed[reversed.length - 1], frontPoint) > 1e-6) {
+        reversed.push(frontPoint);
+      }
+      break;
+    }
+
+    accumulated += segLen;
+    if (segmentDistance(reversed[reversed.length - 1], topEnd) > 1e-6) {
+      reversed.push({ x: topEnd.x, y: topEnd.y });
+    }
+  }
+
+  return reversed.reverse();
+}
+
+/**
+ * Return the live `DrillHeadState` at `well.drillProgress01` for real-time SVG drill-head rendering.
+ */
+export function getRevealedWellHeadState(well: WellRecord, parcel: Parcel): DrillHeadState {
+  const progress =
+    well.status === 'drilling'
+      ? well.drillProgress01 ?? 0
+      : well.drillProgress01 ?? 1;
+  return getDrillHeadStateAtProgress(well.path, parcel, progress);
 }
 
 export function summarizeParcelWells(wells: WellRecord[]): MultiWellSummary {

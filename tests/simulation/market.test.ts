@@ -1,21 +1,36 @@
 import { describe, expect, it } from 'vitest';
-import { ZEPHYR_7_CONFIG } from '../../src/simulation/constants';
+import {
+  DUAL_MARKET_DEFAULTS,
+  LAVA_RISE_DURATION_SECONDS,
+  ROVER_UPGRADE_TIERS,
+  SIMULATION_DEFAULTS,
+  ZEPHYR_7_CONFIG,
+} from '../../src/simulation/constants';
+import { createLiveWellOrder } from '../../src/simulation/drilling';
 import { generatePlanetParcels } from '../../src/simulation/generation';
 import {
   calculateElectricityExport,
   DEFAULT_MARKET_PRICE_PER_MWH,
+  evaluateDualMarkets,
   getMarketPricePerMWh,
   marketPriceAt,
+  selectTargetMarketSide,
 } from '../../src/simulation/market';
 import {
   createInitialPlantChainState,
+  createTransportRover,
   isDepletionStopCondition,
   isRoundEnded,
+  MW_PER_TH_PER_SEC,
+  reconcileRoverDuties,
   updateSimulation,
 } from '../../src/simulation/update';
 import type { GameState } from '../../src/game/types';
 
-function makeOperateState(overrides?: Partial<GameState>): GameState {
+function makeOperateState(
+  overrides?: Partial<GameState>,
+  plantOptions?: Parameters<typeof createInitialPlantChainState>[0],
+): GameState {
   const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
   const ownedParcel = parcels[0];
   const primaryRes = ownedParcel.reservoirs[0];
@@ -24,8 +39,8 @@ function makeOperateState(overrides?: Partial<GameState>): GameState {
     networkLength: 35,
     storageCapacityTH: 500,
     exportCapacityMW: 150,
-    marketPricePerMWh: 120,
     roundDurationSeconds: 240,
+    ...plantOptions,
   });
 
   return {
@@ -58,6 +73,7 @@ function makeOperateState(overrides?: Partial<GameState>): GameState {
     ownedParcelIds: [ownedParcel.id],
     ownedParcelId: ownedParcel.id,
     surveys: [],
+    echoScans: [],
     surveyResults: [],
     roverScans: [],
     wells: [
@@ -80,6 +96,7 @@ function makeOperateState(overrides?: Partial<GameState>): GameState {
     ],
     drillPath: [{ x: 50, y: 18 }, primaryRes.center],
     drillSnapToLayer: false,
+    drillSpeedLevel: 1,
     discoveredReservoirIds: [primaryRes.id],
     activeReservoir: primaryRes,
     startingHeat: primaryRes.initialHeat,
@@ -92,7 +109,7 @@ function makeOperateState(overrides?: Partial<GameState>): GameState {
       storageTankLevelTH: 0,
       storageTankCapacityTH: 500,
       exportRateMW: 0,
-      gridExportPrice: 120,
+      gridExportPrice: plant.marketPricePerMWh,
       returnFluidLoopFlow: 0,
       returnFluidTemperature: 25,
       closedLoopPressureBar: 60,
@@ -119,7 +136,7 @@ function makeOperateState(overrides?: Partial<GameState>): GameState {
     isPaused: false,
     elapsedSeconds: 0,
     roundDurationSeconds: 240,
-    currentPrice: 120,
+    currentPrice: plant.marketPricePerMWh,
     salesRevenue: 0,
     costs: { land: 200, survey: 30, drilling: 150, pipes: 40, upgrades: 0, operating: 0 },
     powerGeneratedMWh: 0,
@@ -132,27 +149,90 @@ function makeOperateState(overrides?: Partial<GameState>): GameState {
   };
 }
 
-describe('electricity market & unified updateSimulation', () => {
-  it('provides stable configurable marketPricePerMWh for MVP and deterministic dynamic curve', () => {
+describe('dual dynamic electricity markets, transport rovers, scan cars & unified updateSimulation', () => {
+  it('provides compatible legacy market helpers and oscillating dual market evaluation', () => {
     expect(getMarketPricePerMWh()).toBe(DEFAULT_MARKET_PRICE_PER_MWH);
     expect(getMarketPricePerMWh({ marketPricePerMWh: 145 })).toBe(145);
     expect(getMarketPricePerMWh({ marketPricePerMWh: 999 })).toBe(200);
 
     expect(marketPriceAt(30)).toBe(marketPriceAt(30));
     expect(marketPriceAt(30)).not.toBe(marketPriceAt(90));
-    for (const time of [0, 30, 120, 300, 600]) {
-      const price = marketPriceAt(time);
-      expect(price).toBeGreaterThan(0);
-      expect(price).toBeLessThanOrEqual(200);
-    }
 
     const exported = calculateElectricityExport(100, 3600, 120);
     expect(exported.mwhExported).toBeCloseTo(100, 8);
     expect(exported.revenue).toBeCloseTo(12_000, 8);
+
+    const t0 = evaluateDualMarkets(0);
+    expect(t0.west.name).toBe('West Rim Exchange');
+    expect(t0.east.name).toBe('East Basin Exchange');
+    expect(t0.west.currentPricePerMWh).toBe(DUAL_MARKET_DEFAULTS.west.currentPricePerMWh);
+    expect(t0.west.priceTrend).toBe('rising');
+    expect(t0.east.currentPricePerMWh).toBe(DUAL_MARKET_DEFAULTS.east.currentPricePerMWh);
+    expect(t0.east.priceTrend).toBe('falling');
+
+    const westPeakTime = DUAL_MARKET_DEFAULTS.west.periodSeconds / 4;
+    const atWestPeak = evaluateDualMarkets(westPeakTime, t0);
+    expect(atWestPeak.west.currentPricePerMWh).toBeCloseTo(
+      DUAL_MARKET_DEFAULTS.west.basePrice + DUAL_MARKET_DEFAULTS.west.amplitude,
+      1,
+    );
+    expect(atWestPeak.west.priceTrend).toBe('steady');
+
+    const westTroughTime = (DUAL_MARKET_DEFAULTS.west.periodSeconds * 3) / 4;
+    const atWestTrough = evaluateDualMarkets(westTroughTime, atWestPeak);
+    expect(atWestTrough.west.currentPricePerMWh).toBeCloseTo(
+      DUAL_MARKET_DEFAULTS.west.basePrice - DUAL_MARKET_DEFAULTS.west.amplitude,
+      1,
+    );
+
+    expect(selectTargetMarketSide(t0, 'auto')).toBe('east');
+    expect(selectTargetMarketSide(t0, 'west')).toBe('west');
+    expect(selectTargetMarketSide(atWestPeak, 'auto')).toBe('west');
+  });
+
+  it('initializes dual markets, exit hole buffer, depot, marketAllocations, initial depot rover, and scanCars', () => {
+    const plant = createInitialPlantChainState();
+    expect(plant.depotLevel).toBe(1);
+    expect(plant.roverCapacityLevel).toBe(1);
+    expect(plant.dispatchPolicy).toBe('auto');
+    expect(plant.depotX).toBe(50);
+    expect(plant.wellheadX).toBe(50);
+    expect(plant.wellheadBufferTH).toBe(0);
+    expect(plant.wellheadCapacityTH).toBe(120);
+    expect(plant.marketAllocations).toEqual({ west: 0, east: 0 });
+    expect(plant.overflowTH).toBe(0);
+    expect(plant.scanCars).toEqual([]);
+    expect(plant.markets.west.x).toBe(DUAL_MARKET_DEFAULTS.west.x);
+    expect(plant.markets.east.x).toBe(DUAL_MARKET_DEFAULTS.east.x);
+    expect(plant.rovers).toHaveLength(1);
+    expect(plant.rovers[0].x).toBe(50);
+    expect(plant.rovers[0].duty).toBe('depot');
+    expect(plant.rovers[0].state).toBe('idle');
+    expect(plant.rovers[0].capacityTH).toBe(ROVER_UPGRADE_TIERS[0].capacityTH);
+    expect(plant.rovers[0].speedUnitsPerSec).toBe(ROVER_UPGRADE_TIERS[0].speedUnitsPerSec);
+  });
+
+  it('reconciles vehicle wheel allocations into west, east, and depot fallback duties', () => {
+    const fleet = [
+      createTransportRover('rover-1', 'Hauler-1'),
+      createTransportRover('rover-2', 'Hauler-2'),
+      createTransportRover('rover-3', 'Hauler-3'),
+    ];
+
+    const split = reconcileRoverDuties(fleet, { west: 1, east: 1 });
+    expect(split.map((r) => r.duty)).toEqual(['west', 'east', 'depot']);
+    expect(split[0].targetSide).toBe('west');
+    expect(split[1].targetSide).toBe('east');
+
+    const allEast = reconcileRoverDuties(split, { west: 0, east: 2 });
+    expect(allEast.map((r) => r.duty)).toEqual(['east', 'east', 'depot']);
+
+    const zeroed = reconcileRoverDuties(allEast, { west: 0, east: 0 });
+    expect(zeroed.map((r) => r.duty)).toEqual(['depot', 'depot', 'depot']);
   });
 
   it('is frame-rate independent (1x30s matches 60x0.5s) and respects pause/speed', () => {
-    const initial = makeOperateState();
+    const initial = makeOperateState(undefined, { marketAllocations: { west: 1, east: 0 } });
 
     const paused = updateSimulation(10, { ...initial, isPaused: true });
     expect(paused.elapsedSeconds).toBe(0);
@@ -174,35 +254,253 @@ describe('electricity market & unified updateSimulation', () => {
     expect(stepped.salesRevenue).toBeCloseTo(single.salesRevenue, 6);
     expect(stepped.powerGeneratedMWh).toBeCloseTo(single.powerGeneratedMWh, 6);
     expect(stepped.costs.operating).toBeCloseTo(single.costs.operating, 6);
+    expect(stepped.plant.rovers[0].tripsCompleted).toBe(single.plant.rovers[0].tripsCompleted);
 
     const fast = updateSimulation(10, { ...initial, speed: 3 });
     expect(fast.elapsedSeconds).toBeCloseTo(30, 6);
     expect(fast.salesRevenue).toBeCloseTo(single.salesRevenue, 6);
   });
 
-  it('buffers excess thermal energy up to storageCapacityTH and caps export at exportCapacityMW', () => {
+  it('gates surface output on bottom-to-top lavaFillProgress01 and resolves wellheadX', () => {
+    const base = makeOperateState();
+    const wellAt24 = {
+      ...base.wells[0],
+      path: [{ x: 24, y: 18 }, base.wells[0].path[1]],
+      lavaFillProgress01: 0,
+    };
+    const risingState: GameState = {
+      ...base,
+      wells: [wellAt24],
+    };
+
+    // Halfway through lava rise: no thermal energy has reached the exit hole yet
+    const midRise = updateSimulation(LAVA_RISE_DURATION_SECONDS * 0.5, risingState);
+    expect(midRise.wells[0].lavaFillProgress01 ?? 0).toBeGreaterThan(0);
+    expect(midRise.wells[0].lavaFillProgress01 ?? 0).toBeLessThan(1);
+    expect(midRise.plant.wellheadX).toBe(24);
+    expect(midRise.plant.wellheadBufferTH).toBe(0);
+    expect(midRise.remainingHeat).toBe(risingState.remainingHeat);
+
+    // Once lava reaches 1.0, surface extraction begins into wellheadBufferTH
+    const flowing = updateSimulation(LAVA_RISE_DURATION_SECONDS, midRise);
+    expect(flowing.wells[0].lavaFillProgress01).toBe(1);
+    expect(flowing.plant.wellheadBufferTH).toBeGreaterThan(0);
+    expect(flowing.remainingHeat).toBeLessThan(risingState.remainingHeat);
+  });
+
+  it('routes 0-allocated vehicles as depot haulers (wellhead -> depot) and tracks wellhead overflowTH', () => {
+    const base = makeOperateState(undefined, {
+      pipeType: 'insulated',
+      networkLength: 35,
+      storageCapacityTH: 80,
+      wellheadCapacityTH: 120,
+      marketAllocations: { west: 0, east: 0 },
+    });
+    const wellAt20 = {
+      ...base.wells[0],
+      path: [{ x: 20, y: 18 }, base.wells[0].path[1]],
+    };
+    const initial: GameState = {
+      ...base,
+      wells: [wellAt20],
+      storageCapacity: 80,
+    };
+
+    // Step 2s: rover drives from depotX=50 -> wellheadX=20 ('to_wellhead') while wellhead fills
+    const enRoute = updateSimulation(1.0, initial);
+    expect(enRoute.plant.wellheadX).toBe(20);
+    expect(enRoute.plant.rovers[0].duty).toBe('depot');
+    expect(enRoute.plant.rovers[0].state).toBe('to_wellhead');
+
+    // Step 60s: depot fills up to cap (80), wellhead fills up to 120, excess spills to overflowTH, 0 sales
+    const buffered = updateSimulation(60, enRoute);
+    expect(buffered.plant.storageTankTH).toBeCloseTo(80, 4);
+    expect(buffered.plant.wellheadBufferTH).toBeCloseTo(120, 4);
+    expect(buffered.plant.overflowTH).toBeGreaterThan(0);
+    expect(buffered.plant.totalExportedMWh).toBe(0);
+    expect(buffered.salesRevenue).toBe(0);
+    expect(buffered.plant.rovers[0].tripsCompleted).toBe(0);
+
+    // Allocate 1 vehicle to West Rim Exchange -> vehicle hauls exit hole + depot to West Rim
+    const released = updateSimulation(15, {
+      ...buffered,
+      plant: { ...buffered.plant, marketAllocations: { west: 1, east: 0 } },
+    });
+
+    expect(released.plant.rovers[0].duty).toBe('west');
+    expect(released.plant.rovers[0].tripsCompleted).toBeGreaterThanOrEqual(1);
+    expect(released.plant.rovers[0].totalRevenueEarned).toBeGreaterThan(0);
+    expect(released.plant.totalExportedMWh).toBeGreaterThan(0);
+    expect(released.salesRevenue).toBeCloseTo(released.plant.totalExportRevenue, 6);
+    expect(released.plant.exportRateMW).toBeLessThanOrEqual(released.plant.exportCapacityMW + 0.1);
+  });
+
+  it('executes Exit-Hole-Primary + Depot-Topup routing for market-bound vehicles when wellheadX != depotX', () => {
+    const base = makeOperateState(undefined, {
+      marketAllocations: { west: 1, east: 0 },
+      depotX: 50,
+      wellheadX: 20,
+    });
+    const preloaded: GameState = {
+      ...base,
+      wells: [],
+      discoveredReservoirIds: [],
+      activeReservoir: undefined,
+      plant: {
+        ...base.plant,
+        wellheadX: 20,
+        depotX: 50,
+        wellheadBufferTH: 15,
+        storageTankTH: 35,
+        rovers: [
+          {
+            ...base.plant.rovers[0],
+            x: 20,
+            duty: 'west',
+            targetSide: 'west',
+            state: 'idle',
+            cargoTH: 0,
+            capacityTH: 40,
+            speedUnitsPerSec: 16,
+          },
+        ],
+      },
+      storageTherm: 35,
+    };
+
+    // 1) At wellheadX=20: loads 15 TH from wellheadBufferTH (< 40 cap), transitions to 'to_depot_load'
+    const afterWellheadLoad = updateSimulation(0.25, preloaded);
+    expect(afterWellheadLoad.plant.wellheadBufferTH).toBe(0);
+    expect(afterWellheadLoad.plant.rovers[0].cargoTH).toBe(15);
+    expect(afterWellheadLoad.plant.rovers[0].state).toBe('to_depot_load');
+
+    // 2) Drives 30 units (20 -> 50 at 16 u/s = 1.875s): arrives at depotX=50, tops up 25 TH -> outbound with 40 TH
+    const afterDepotTopup = updateSimulation(2.0, afterWellheadLoad);
+    expect(afterDepotTopup.plant.storageTankTH).toBe(10);
+    expect(afterDepotTopup.plant.rovers[0].cargoTH).toBe(40);
+    expect(afterDepotTopup.plant.rovers[0].state).toBe('outbound');
+
+    // 3) Drives from depotX=50 to markets.west.x=6 (44 units / 16 u/s = 2.75s): sells 40 TH and starts returning
+    const afterSale = updateSimulation(3.0, afterDepotTopup);
+    expect(afterSale.plant.rovers[0].tripsCompleted).toBe(1);
+    expect(afterSale.plant.rovers[0].cargoTH).toBe(0);
+    expect(afterSale.plant.rovers[0].state).toBe('returning');
+    expect(afterSale.salesRevenue).toBeGreaterThan(0);
+
+    // 4) Returns to wellheadX=20, picks up remaining 10 TH from depot, sells it, then parks idle at wellheadX=20
+    const drained = updateSimulation(10.0, afterSale);
+    expect(drained.plant.rovers[0].tripsCompleted).toBe(2);
+    expect(drained.plant.wellheadBufferTH).toBe(0);
+    expect(drained.plant.storageTankTH).toBe(0);
+    expect(drained.plant.rovers[0].state).toBe('idle');
+    expect(drained.plant.rovers[0].x).toBe(20);
+  });
+
+  it('verifies exact rover arrival unit conversion math ((cargoTH * MW_PER_TH_PER_SEC) / 3600)', () => {
     const initial = makeOperateState();
-    const bufferedState = updateSimulation(20, {
+    const cargoTH = 40;
+    const preloaded: GameState = {
       ...initial,
-      plant: { ...initial.plant, exportActive: false },
-    });
+      wells: [],
+      discoveredReservoirIds: [],
+      activeReservoir: undefined,
+      plant: {
+        ...initial.plant,
+        storageTankTH: cargoTH,
+        rovers: [
+          {
+            ...initial.plant.rovers[0],
+            x: 90,
+            targetSide: 'east',
+            state: 'outbound',
+            cargoTH,
+          },
+        ],
+      },
+      storageTherm: cargoTH,
+    };
 
-    expect(bufferedState.plant.storageTankTH).toBeGreaterThan(0);
-    expect(bufferedState.plant.storageTankTH).toBeLessThanOrEqual(bufferedState.plant.storageCapacityTH);
-    expect(bufferedState.plant.totalExportedMWh).toBe(0);
+    // Distance from x=90 to east.x=94 is 4 units; at 16 u/s, 0.25s arrives exactly
+    const arrived = updateSimulation(0.25, preloaded);
+    const expectedMWh = (cargoTH * MW_PER_TH_PER_SEC) / 3600;
+    const expectedPrice = arrived.plant.markets.east.currentPricePerMWh;
+    const expectedRevenue = expectedMWh * expectedPrice;
 
-    // Turning export back on discharges the buffer up to exportCapacityMW
-    const exporting = updateSimulation(10, {
-      ...bufferedState,
-      plant: { ...bufferedState.plant, exportActive: true },
+    expect(arrived.plant.rovers[0].tripsCompleted).toBe(1);
+    expect(arrived.plant.rovers[0].state).toBe('returning');
+    expect(arrived.plant.rovers[0].cargoTH).toBe(0);
+    expect(arrived.plant.totalExportedMWh).toBeCloseTo(expectedMWh, 8);
+    expect(arrived.salesRevenue).toBeCloseTo(expectedRevenue, 6);
+    expect(arrived.cash).toBeCloseTo(initial.cash + expectedRevenue, 6);
+  });
+
+  it('advances live drilling wells and free-roaming scan cars in updateSimulation', () => {
+    const base = makeOperateState({
+      wells: [],
+      discoveredReservoirIds: [],
+      activeReservoir: undefined,
     });
-    expect(exporting.plant.exportRateMW).toBeLessThanOrEqual(exporting.plant.exportCapacityMW + 0.1);
-    expect(exporting.plant.totalExportedMWh).toBeGreaterThan(0);
-    expect(exporting.salesRevenue).toBeGreaterThan(0);
+    const parcel = base.parcels[0];
+    const targetRes = parcel.reservoirs[0];
+    const liveWell = createLiveWellOrder(
+      'well-live',
+      'Live Borehole',
+      [{ x: targetRes.center.x, y: 18 }, targetRes.center],
+      parcel,
+      { drillSpeedLevel: 2 },
+    );
+    expect(liveWell.status).toBe('drilling');
+
+    const withEntities: GameState = {
+      ...base,
+      phase: 'drill',
+      drillSpeedLevel: 2,
+      wells: [liveWell],
+      scanCars: [
+        {
+          id: 'car-1',
+          x: 20,
+          targetX: 48,
+          state: 'driving',
+          patrolDir: 1,
+          scanCooldownSec: SIMULATION_DEFAULTS.scanCarCooldownSec,
+          pulseProgress: 0,
+          totalScansDone: 0,
+        },
+        {
+          id: 'car-patrol',
+          x: 60,
+          targetX: 94,
+          state: 'patrolling',
+          patrolDir: 1,
+          scanCooldownSec: 1.5,
+          pulseProgress: 0,
+          totalScansDone: 0,
+        },
+      ],
+    };
+
+    // Step partially to inspect in-progress drilling & scan car movement
+    const mid = updateSimulation(1.0, withEntities);
+    expect(mid.wells[0].status).toBe('drilling');
+    expect(mid.wells[0].drillProgress01).toBeGreaterThan(0);
+    expect(mid.wells[0].drillProgress01).toBeLessThan(1);
+    expect(mid.scanCars![0].x).toBeCloseTo(20 + SIMULATION_DEFAULTS.scanCarSpeedUnitsPerSec * 1.0, 2);
+
+    // Step long enough for drilling to finalize and both scan cars to complete echo scans
+    const finished = updateSimulation(20, mid);
+    expect(finished.wells[0].status).toBe('active');
+    expect(finished.wells[0].drillProgress01).toBe(1);
+    expect(finished.discoveredReservoirIds).toContain(targetRes.id);
+    expect(finished.scanCars![0].state).toBe('idle');
+    expect(finished.scanCars![0].totalScansDone).toBe(1);
+    expect(finished.scanCars![1].state).toBe('patrolling');
+    expect(finished.scanCars![1].totalScansDone).toBeGreaterThanOrEqual(1);
+    expect((finished.echoScans ?? []).length).toBeGreaterThanOrEqual(2);
   });
 
   it('flags reservoir depletion stop condition and round-end completion at 240s', () => {
-    const initial = makeOperateState();
+    const initial = makeOperateState(undefined, { marketAllocations: { west: 0, east: 1 } });
     const tinyReservoir = {
       ...initial.parcels[0].reservoirs[0],
       initialHeat: 20,
@@ -222,6 +520,9 @@ describe('electricity market & unified updateSimulation', () => {
     expect(isDepletionStopCondition(depleted)).toBe(true);
     expect(depleted.plant.operatingState).toBe('depleted');
     expect(depleted.remainingHeat).toBe(0);
+    expect(depleted.plant.wellheadBufferTH).toBe(0);
+    expect(depleted.plant.storageTankTH).toBe(0);
+    expect(depleted.salesRevenue).toBeGreaterThan(0);
 
     const ended = updateSimulation(240, initial);
     expect(isRoundEnded(ended)).toBe(true);

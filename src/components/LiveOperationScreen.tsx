@@ -1,0 +1,3013 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DEPOT_UPGRADE_TIERS,
+  DEPTH_MARKERS,
+  DRILL_UPGRADE_TIERS,
+  LAVA_RISE_DURATION_SECONDS,
+  MAX_DRILL_DEPTH_METERS,
+  ROVER_FLEET_COSTS,
+  ROVER_UPGRADE_TIERS,
+  SIMULATION_DEFAULTS,
+  ZEPHYR_7_CONFIG,
+  type PlanetInfo,
+} from '../simulation/constants';
+import {
+  DEFAULT_BRANCH_SNAP_TOLERANCE,
+  addWaypoint,
+  advanceWellDrilling,
+  advanceWellLavaFill,
+  clearWaypoints,
+  createLiveWellOrder,
+  depthFromMeters,
+  estimateDrillCost,
+  findBranchSnapTarget,
+  getDrillHeadStateAtProgress,
+  getDrillSpeedTier,
+  getFullWellPathWithParent,
+  getLavaFillPolylinePoints,
+  resolveDrillingPath,
+  segmentDistance,
+  snapDrillPoint,
+  undoWaypoint,
+  validateDrillingPath,
+  type BranchSnapResult,
+  type DrillingOptions,
+} from '../simulation/drilling';
+import { generateCaldera7Parcels } from '../simulation/generation';
+import { selectTargetMarketSide } from '../simulation/market';
+import type {
+  DispatchPolicy,
+  EchoPing,
+  EchoScanRecord,
+  GeologyLayer,
+  MarketExchangeHub,
+  MarketExchangeSide,
+  Parcel,
+  PlanetConfig,
+  PlantChainState,
+  PlantTelemetry,
+  Point,
+  RoverScanResult,
+  ScanCarEntity,
+  SurveyScanRecord,
+  TransportRoverDuty,
+  TransportRoverEntity,
+  WellRecord,
+} from '../simulation/types';
+import {
+  createInitialPlantChainState,
+  getDepotUpgradeTier,
+  getRoverUpgradeTier,
+} from '../simulation/update';
+
+export interface LiveOperationScreenProps {
+  cash: number;
+  parcel?: Parcel;
+  planet?: PlanetInfo | PlanetConfig;
+  plant?: PlantChainState;
+  telemetry?: PlantTelemetry;
+  wells?: WellRecord[];
+  discoveredReservoirIds?: string[];
+  echoScans?: EchoScanRecord[];
+  surveyScans?: SurveyScanRecord[];
+  roverScans?: RoverScanResult[];
+  drillSpeedLevel?: number;
+  drillUpgradeLevel?: number;
+  snapEnabled?: boolean;
+  isPaused: boolean;
+  speed: 1 | 2 | 3;
+  initialPath?: Point[];
+
+  onDispatchScanCar?: (targetX: number, patrol?: boolean) => void;
+  onToggleSnap?: () => void;
+  onStartDrilling?: (path: Point[]) => void;
+  onUpgradeDrillSpeed?: () => void;
+  onSetDispatchPolicy?: (policy: DispatchPolicy) => void;
+  onSetMarketVehicleAllocation?: (side: MarketExchangeSide, count: number) => void;
+  onBuyRover?: () => void;
+  onUpgradeRover?: () => void;
+  onUpgradeDepot?: () => void;
+  onAddTestCredits?: () => void;
+  onTogglePause: () => void;
+  onSetSpeed: (speed: 1 | 2 | 3) => void;
+  onFinishRound: () => void;
+}
+
+const SURFACE_Y = SIMULATION_DEFAULTS.wellHeadStartPoint.y;
+const VB_X = 0;
+const VB_Y = 0;
+const DEFAULT_VB_W = 180;
+const VB_H = 94;
+
+const PARCEL_MARGIN_X = 15;
+const WEST_EXCHANGE_WORLD_X = 7.5;
+const WORLD_SURFACE_Y = SURFACE_Y;
+const WORLD_BOTTOM_Y = 92;
+const SIM_SUBSURFACE_SPAN = 100 - SURFACE_Y;
+const WORLD_SUBSURFACE_SPAN = WORLD_BOTTOM_Y - WORLD_SURFACE_Y;
+
+export function simXToWorldX(simX: number, vbWidth = DEFAULT_VB_W): number {
+  const span = Math.max(20, vbWidth - PARCEL_MARGIN_X * 2);
+  return PARCEL_MARGIN_X + (simX / 100) * span;
+}
+
+export function worldXToSimX(worldX: number, vbWidth = DEFAULT_VB_W): number {
+  const span = Math.max(20, vbWidth - PARCEL_MARGIN_X * 2);
+  return ((worldX - PARCEL_MARGIN_X) / span) * 100;
+}
+
+export function simYToWorldY(simY: number): number {
+  if (simY <= SURFACE_Y) return simY;
+  return WORLD_SURFACE_Y + ((simY - SURFACE_Y) / SIM_SUBSURFACE_SPAN) * WORLD_SUBSURFACE_SPAN;
+}
+
+export function worldYToSimY(worldY: number): number {
+  if (worldY <= WORLD_SURFACE_Y) return worldY;
+  return SURFACE_Y + ((worldY - WORLD_SURFACE_Y) / WORLD_SUBSURFACE_SPAN) * SIM_SUBSURFACE_SPAN;
+}
+
+function simPointToWorld(pt: Point, vbWidth = DEFAULT_VB_W): Point {
+  return {
+    x: simXToWorldX(pt.x, vbWidth),
+    y: simYToWorldY(pt.y),
+  };
+}
+
+function roverSimXToWorldX(
+  simX: number,
+  vbWidth = DEFAULT_VB_W,
+  westSimX = 6,
+  eastSimX = 94,
+): number {
+  const eastExchangeWorldX = vbWidth - WEST_EXCHANGE_WORLD_X;
+  if (simX <= westSimX) return WEST_EXCHANGE_WORLD_X;
+  if (simX >= eastSimX) return eastExchangeWorldX;
+  const leftJoin = 15;
+  const rightJoin = 85;
+  if (simX < leftJoin) {
+    const t = (simX - westSimX) / Math.max(0.1, leftJoin - westSimX);
+    return (
+      WEST_EXCHANGE_WORLD_X +
+      t * (simXToWorldX(leftJoin, vbWidth) - WEST_EXCHANGE_WORLD_X)
+    );
+  }
+  if (simX > rightJoin) {
+    const t = (simX - rightJoin) / Math.max(0.1, eastSimX - rightJoin);
+    return (
+      simXToWorldX(rightJoin, vbWidth) +
+      t * (eastExchangeWorldX - simXToWorldX(rightJoin, vbWidth))
+    );
+  }
+  return simXToWorldX(simX, vbWidth);
+}
+
+const SURFACE_PADS = [
+  { id: 'pad-west', label: 'West Pad', x: 24 },
+  { id: 'pad-center', label: 'Center Pad', x: 50 },
+  { id: 'pad-east', label: 'East Pad', x: 76 },
+] as const;
+
+const DEFAULT_LAYER_COLORS: Record<string, string> = {
+  ashstone: '#5c4938',
+  fracture: '#3d3342',
+  obsidian: '#221c2b',
+  basalt: '#2f3542',
+  crystal: '#4b3f72',
+  granite: '#27303f',
+  sandstone: '#7c5d3f',
+  shale: '#3e4a59',
+  permafrost: '#3b5875',
+  insulating: '#2d3748',
+};
+
+const TIER_ACCENT_COLORS: Record<number, string> = {
+  1: '#94a3b8',
+  2: '#38bdf8',
+  3: '#f97316',
+  4: '#c084fc',
+};
+
+interface DragState {
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  isDragging: boolean;
+  startedAsBranch: boolean;
+}
+
+interface CashPopup {
+  id: string;
+  side: MarketExchangeSide;
+  label: string;
+}
+
+interface StageToast {
+  id: string;
+  tone: 'positive' | 'warning' | 'danger' | 'scan';
+  text: string;
+}
+
+function formatMMSS(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function clampPlotPoint(pt: Point): Point {
+  const maxY = Math.min(99, depthFromMeters(MAX_DRILL_DEPTH_METERS));
+  return {
+    x: Math.round(Math.max(4, Math.min(96, pt.x)) * 10) / 10,
+    y: Math.round(Math.max(SURFACE_Y, Math.min(maxY, pt.y)) * 10) / 10,
+  };
+}
+
+function clientToSvgWorldPoint(
+  svg: SVGSVGElement,
+  clientX: number,
+  clientY: number,
+  vbWidth = DEFAULT_VB_W,
+): Point {
+  const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+  if (ctm && typeof svg.createSVGPoint === 'function') {
+    const pt = svg.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    const transformed = pt.matrixTransform(ctm.inverse());
+    return { x: transformed.x, y: transformed.y };
+  }
+  const rect = svg.getBoundingClientRect();
+  const width = rect.width || vbWidth;
+  const height = rect.height || VB_H;
+  const scale = Math.min(width / vbWidth, height / VB_H);
+  const renderedW = vbWidth * scale;
+  const renderedH = VB_H * scale;
+  const offsetX = rect.left + (width - renderedW) / 2;
+  const offsetY = rect.top + (height - renderedH) / 2;
+  return {
+    x: ((clientX - offsetX) / (renderedW || 1)) * vbWidth + VB_X,
+    y: ((clientY - offsetY) / (renderedH || 1)) * VB_H + VB_Y,
+  };
+}
+
+function clientToSimPoint(
+  svg: SVGSVGElement,
+  clientX: number,
+  clientY: number,
+  vbWidth = DEFAULT_VB_W,
+): Point {
+  const world = clientToSvgWorldPoint(svg, clientX, clientY, vbWidth);
+  return {
+    x: worldXToSimX(world.x, vbWidth),
+    y: worldYToSimY(world.y),
+  };
+}
+
+function layerFillColor(layer: GeologyLayer): string {
+  return layer.color ?? DEFAULT_LAYER_COLORS[layer.type] ?? '#28384e';
+}
+
+function trendArrow(trend: MarketExchangeHub['priceTrend']): string {
+  if (trend === 'rising') return '↗';
+  if (trend === 'falling') return '↘';
+  return '→';
+}
+
+function trendColor(trend: MarketExchangeHub['priceTrend']): string {
+  if (trend === 'rising') return '#4ade80';
+  if (trend === 'falling') return '#f97316';
+  return '#94a3b8';
+}
+
+function dutyBadgeColor(duty: TransportRoverDuty | undefined): string {
+  if (duty === 'west') return '#38bdf8';
+  if (duty === 'east') return '#f59e0b';
+  return '#34d399';
+}
+
+export function LiveOperationScreen({
+  cash,
+  parcel,
+  planet,
+  plant,
+  telemetry,
+  wells,
+  discoveredReservoirIds = [],
+  echoScans = [],
+  surveyScans = [],
+  roverScans = [],
+  drillSpeedLevel,
+  drillUpgradeLevel = 0,
+  snapEnabled,
+  isPaused,
+  speed,
+  initialPath,
+  onDispatchScanCar,
+  onToggleSnap,
+  onStartDrilling,
+  onUpgradeDrillSpeed,
+  onSetDispatchPolicy,
+  onSetMarketVehicleAllocation,
+  onBuyRover,
+  onUpgradeRover,
+  onUpgradeDepot,
+  onAddTestCredits,
+  onTogglePause,
+  onSetSpeed,
+  onFinishRound,
+}: LiveOperationScreenProps) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const [vbWidth, setVbWidth] = useState<number>(DEFAULT_VB_W);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return undefined;
+
+    const updateWidth = (width: number, height: number) => {
+      if (width > 0 && height > 0) {
+        const nextWidth = Math.max(
+          110,
+          Math.round((VB_H * width) / Math.max(1, height)),
+        );
+        setVbWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
+    };
+
+    const rect = stage.getBoundingClientRect();
+    updateWidth(rect.width, rect.height);
+
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        updateWidth(entry.contentRect.width, entry.contentRect.height);
+      }
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, []);
+
+  const worldParcelLeft = PARCEL_MARGIN_X;
+  const worldParcelRight = vbWidth - PARCEL_MARGIN_X;
+  const worldParcelWidth = Math.max(20, worldParcelRight - worldParcelLeft);
+  const eastExchangeWorldX = vbWidth - WEST_EXCHANGE_WORLD_X;
+
+  const [localBonusCredits, setLocalBonusCredits] = useState(0);
+  const effectiveCash = onAddTestCredits ? cash : cash + localBonusCredits;
+  const fallbackParcel = useMemo(() => generateCaldera7Parcels(42)[0], []);
+  const activeParcel = parcel ?? fallbackParcel;
+
+  const fallbackPlant = useMemo(() => createInitialPlantChainState(), []);
+  const activePlant = plant ?? fallbackPlant;
+
+  const palette = useMemo(() => {
+    if (planet && 'palette' in planet && planet.palette) {
+      return planet.palette;
+    }
+    return ZEPHYR_7_CONFIG.palette;
+  }, [planet]);
+
+  const [localSnap, setLocalSnap] = useState(false);
+  const effectiveSnap = snapEnabled ?? localSnap;
+  const handleToggleSnap = () => {
+    if (onToggleSnap) {
+      onToggleSnap();
+    } else {
+      setLocalSnap((prev) => !prev);
+    }
+  };
+
+  const [localWells, setLocalWells] = useState<WellRecord[]>([]);
+  const allWells = wells ?? localWells;
+  const isWellsControlled = wells !== undefined || Boolean(onStartDrilling);
+
+  const [localDrillLevel, setLocalDrillLevel] = useState(1);
+  const effectiveDrillLevel = drillSpeedLevel ?? localDrillLevel;
+
+  const [localMarketAllocations, setLocalMarketAllocations] = useState<{
+    west: number;
+    east: number;
+  }>(() => ({
+    west: activePlant.marketAllocations?.west ?? 0,
+    east: activePlant.marketAllocations?.east ?? 0,
+  }));
+
+  const isAllocationControlled = Boolean(onSetMarketVehicleAllocation);
+  const totalVehicles = Math.max(0, activePlant.rovers.length);
+
+  const rawWestAllocation = isAllocationControlled
+    ? activePlant.marketAllocations?.west ?? 0
+    : localMarketAllocations.west;
+  const rawEastAllocation = isAllocationControlled
+    ? activePlant.marketAllocations?.east ?? 0
+    : localMarketAllocations.east;
+
+  const westAllocation = Math.max(0, Math.min(totalVehicles, Math.floor(rawWestAllocation)));
+  const eastAllocation = Math.max(
+    0,
+    Math.min(totalVehicles - westAllocation, Math.floor(rawEastAllocation)),
+  );
+  const depotFallbackCount = Math.max(0, totalVehicles - westAllocation - eastAllocation);
+
+  const handleSetMarketAllocation = (side: MarketExchangeSide, nextRawCount: number) => {
+    const clamped = Math.max(0, Math.min(totalVehicles, Math.round(nextRawCount)));
+    if (onSetMarketVehicleAllocation) {
+      onSetMarketVehicleAllocation(side, clamped);
+      return;
+    }
+    setLocalMarketAllocations((prev) => {
+      const currentOther = side === 'west' ? prev.east : prev.west;
+      const adjustedOther = Math.min(currentOther, Math.max(0, totalVehicles - clamped));
+      return side === 'west'
+        ? { west: clamped, east: adjustedOther }
+        : { west: adjustedOther, east: clamped };
+    });
+  };
+
+  const handleStepMarketAllocation = (side: MarketExchangeSide, delta: number) => {
+    const current = side === 'west' ? westAllocation : eastAllocation;
+    handleSetMarketAllocation(side, current + delta);
+  };
+
+  const handleWheelAllocation = (side: MarketExchangeSide, deltaY: number) => {
+    if (deltaY === 0) return;
+    handleStepMarketAllocation(side, deltaY < 0 ? 1 : -1);
+  };
+
+  const defaultStart = useMemo<Point[]>(() => {
+    if (initialPath && initialPath.length > 0) {
+      return initialPath.map((pt, i) =>
+        i === 0 ? { x: pt.x, y: Math.max(SURFACE_Y, pt.y) } : pt,
+      );
+    }
+    return [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }];
+  }, [initialPath]);
+
+  const [pathPoints, setPathPoints] = useState<Point[]>(defaultStart);
+  const [hoverPoint, setHoverPoint] = useState<Point | null>(null);
+  const [scanTargetMode, setScanTargetMode] = useState(false);
+  const [stageToast, setStageToast] = useState<StageToast | null>(null);
+  const [cashPopups, setCashPopups] = useState<CashPopup[]>([]);
+
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const prevTripsRef = useRef<Record<string, { trips: number; revenue: number }>>({});
+  const prevWellStatusRef = useRef<Record<string, string>>({});
+
+  // Smooth 60fps visual progress interpolation for drilling wells & rising lava between simulation ticks
+  const smoothDrillRef = useRef<Record<string, { progress: number; updatedAt: number }>>({});
+  const [visualProgressMap, setVisualProgressMap] = useState<Record<string, number>>({});
+  const smoothLavaRef = useRef<Record<string, { progress: number; updatedAt: number }>>({});
+  const [visualLavaMap, setVisualLavaMap] = useState<Record<string, number>>({});
+
+  const drillingWells = useMemo(
+    () => allWells.filter((w) => w.status === 'drilling'),
+    [allWells],
+  );
+
+  const lavaRisingWells = useMemo(
+    () =>
+      allWells.filter(
+        (w) => w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1,
+      ),
+    [allWells],
+  );
+
+  useEffect(() => {
+    const now = performance.now();
+    for (const well of drillingWells) {
+      const simProgress = well.drillProgress01 ?? 0;
+      const prev = smoothDrillRef.current[well.id];
+      if (!prev || Math.abs(simProgress - prev.progress) > 1e-4) {
+        smoothDrillRef.current[well.id] = { progress: simProgress, updatedAt: now };
+      }
+    }
+  }, [drillingWells]);
+
+  useEffect(() => {
+    const now = performance.now();
+    for (const well of lavaRisingWells) {
+      const simFill = well.lavaFillProgress01 ?? 0;
+      const prev = smoothLavaRef.current[well.id];
+      if (!prev || Math.abs(simFill - prev.progress) > 1e-4) {
+        smoothLavaRef.current[well.id] = { progress: simFill, updatedAt: now };
+      }
+    }
+  }, [lavaRisingWells]);
+
+  useEffect(() => {
+    if ((drillingWells.length === 0 && lavaRisingWells.length === 0) || isPaused) {
+      return undefined;
+    }
+
+    let rafId = 0;
+    const tickVisual = (now: number) => {
+      if (drillingWells.length > 0) {
+        const nextDrill: Record<string, number> = {};
+        for (const well of drillingWells) {
+          const simProgress = well.drillProgress01 ?? 0;
+          const entry = smoothDrillRef.current[well.id];
+          const duration = Math.max(0.5, well.drillDurationSeconds ?? 4);
+          if (!entry) {
+            nextDrill[well.id] = simProgress;
+          } else {
+            const dtSec = Math.max(0, (now - entry.updatedAt) / 1000);
+            const maxLead = Math.min(1, entry.progress + (1.05 * speed) / duration);
+            nextDrill[well.id] = Math.min(maxLead, entry.progress + (dtSec * speed) / duration);
+          }
+        }
+        setVisualProgressMap(nextDrill);
+      }
+
+      if (lavaRisingWells.length > 0) {
+        const nextLava: Record<string, number> = {};
+        for (const well of lavaRisingWells) {
+          const simFill = well.lavaFillProgress01 ?? 0;
+          const entry = smoothLavaRef.current[well.id];
+          if (!entry) {
+            nextLava[well.id] = simFill;
+          } else {
+            const dtSec = Math.max(0, (now - entry.updatedAt) / 1000);
+            const maxLead = Math.min(1, entry.progress + (1.05 * speed) / LAVA_RISE_DURATION_SECONDS);
+            nextLava[well.id] = Math.min(
+              maxLead,
+              entry.progress + (dtSec * speed) / LAVA_RISE_DURATION_SECONDS,
+            );
+          }
+        }
+        setVisualLavaMap(nextLava);
+      }
+
+      rafId = window.requestAnimationFrame(tickVisual);
+    };
+    rafId = window.requestAnimationFrame(tickVisual);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [drillingWells, lavaRisingWells, isPaused, speed]);
+
+  // Local drilling & lava-rise fallback timer when screen is rendered standalone without App session
+  useEffect(() => {
+    if (isWellsControlled || isPaused) return undefined;
+    const hasLocalWork = localWells.some(
+      (w) =>
+        w.status === 'drilling' ||
+        (w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1),
+    );
+    if (!hasLocalWork) return undefined;
+
+    const timer = window.setInterval(() => {
+      const dt = 0.25 * speed;
+      setLocalWells((prev) =>
+        prev.map((w) => {
+          if (w.status === 'drilling') {
+            return advanceWellDrilling(w, activeParcel, dt, effectiveDrillLevel);
+          }
+          if (w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1) {
+            return advanceWellLavaFill(w, dt, LAVA_RISE_DURATION_SECONDS);
+          }
+          return w;
+        }),
+      );
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isWellsControlled, isPaused, localWells, activeParcel, speed, effectiveDrillLevel]);
+
+  // Detect well completion notifications
+  useEffect(() => {
+    const prevMap = prevWellStatusRef.current;
+    for (const well of allWells) {
+      const prev = prevMap[well.id];
+      if (prev === 'drilling' && well.status !== 'drilling') {
+        if (well.status === 'active') {
+          setStageToast({
+            id: `well-done-${well.id}`,
+            tone: 'positive',
+            text: `${well.name} tapped thermal reservoir (+${well.flowContribution.toFixed(1)} TH/s) — lava rising to surface!`,
+          });
+        } else if (well.status === 'blocked') {
+          setStageToast({
+            id: `well-done-${well.id}`,
+            tone: 'danger',
+            text: `${well.name} blocked by fault — drill or branch around it.`,
+          });
+        } else {
+          setStageToast({
+            id: `well-done-${well.id}`,
+            tone: 'warning',
+            text: `${well.name} finished dry at ${Math.round(well.maxDepth)}m.`,
+          });
+        }
+      }
+      prevMap[well.id] = well.status;
+    }
+  }, [allWells]);
+
+  // Detect transport rover arrivals to pop +$ revenue badges over Exchanges
+  useEffect(() => {
+    const prevMap = prevTripsRef.current;
+    const spawned: CashPopup[] = [];
+
+    for (const rover of activePlant.rovers) {
+      const prev = prevMap[rover.id];
+      if (prev && rover.tripsCompleted > prev.trips) {
+        const delta = Math.max(1, Math.round(rover.totalRevenueEarned - prev.revenue));
+        spawned.push({
+          id: `${rover.id}-${rover.tripsCompleted}-${Date.now()}`,
+          side: rover.targetSide,
+          label: `+$${delta}`,
+        });
+      }
+      prevMap[rover.id] = {
+        trips: rover.tripsCompleted,
+        revenue: rover.totalRevenueEarned,
+      };
+    }
+
+    if (spawned.length > 0) {
+      setCashPopups((curr) => [...curr.slice(-6), ...spawned]);
+      const ids = new Set(spawned.map((s) => s.id));
+      const timer = window.setTimeout(() => {
+        setCashPopups((curr) => curr.filter((p) => !ids.has(p.id)));
+      }, 1700);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [activePlant.rovers]);
+
+  const completedWells = useMemo(
+    () =>
+      allWells.filter(
+        (w) =>
+          (w.status === 'active' || w.status === 'dry' || w.status === 'depleted') &&
+          (w.drillProgress01 === undefined || w.drillProgress01 >= 1),
+      ),
+    [allWells],
+  );
+
+  const drillOptions = useMemo<DrillingOptions>(
+    () => ({
+      snapEnabled: effectiveSnap,
+      snapToLayer: effectiveSnap,
+      availableCash: effectiveCash,
+      drillSpeedLevel: effectiveDrillLevel,
+      drillUpgradeLevel,
+      existingWells: allWells,
+      parentWells: completedWells,
+    }),
+    [effectiveSnap, effectiveCash, effectiveDrillLevel, drillUpgradeLevel, allWells, completedWells],
+  );
+
+  const resolvedPath = useMemo(
+    () => resolveDrillingPath(activeParcel, pathPoints, drillOptions),
+    [activeParcel, pathPoints, drillOptions],
+  );
+
+  const estimate = useMemo(
+    () =>
+      estimateDrillCost(activeParcel, resolvedPath, {
+        ...drillOptions,
+        snapEnabled: false,
+        snapToLayer: false,
+        parentWells: undefined,
+      }),
+    [activeParcel, resolvedPath, drillOptions],
+  );
+
+  const validation = useMemo(
+    () => validateDrillingPath(pathPoints, activeParcel, drillOptions),
+    [pathPoints, activeParcel, drillOptions],
+  );
+
+  // Branch snap target while hovering before plotting segment 2
+  const branchHoverTarget: BranchSnapResult | null = useMemo(() => {
+    if (!hoverPoint || pathPoints.length > 1 || scanTargetMode) return null;
+    if (hoverPoint.y <= SURFACE_Y + 2) return null;
+    return findBranchSnapTarget(hoverPoint, completedWells, DEFAULT_BRANCH_SNAP_TOLERANCE);
+  }, [hoverPoint, pathPoints.length, scanTargetMode, completedWells]);
+
+  const isBranchedStart = useMemo(() => {
+    if (pathPoints.length === 0) return false;
+    return (
+      pathPoints[0].y > SURFACE_Y + 2 ||
+      Boolean(validation.parentWellId && validation.branchFromPoint)
+    );
+  }, [pathPoints, validation.parentWellId, validation.branchFromPoint]);
+
+  // Fog-of-war: ONLY reveal formations intersected by completed wells or explicitly discovered
+  const revealedSets = useMemo(() => {
+    const reservoirIds = new Set<string>(discoveredReservoirIds);
+    const mineralIds = new Set<string>();
+    const aquiferIds = new Set<string>();
+    const faultIds = new Set<string>();
+
+    for (const well of allWells) {
+      if (well.status === 'drilling') continue;
+      for (const id of well.tappedReservoirIds) reservoirIds.add(id);
+      for (const id of well.intersectedAquifers) aquiferIds.add(id);
+      for (const id of well.intersectedFaults) faultIds.add(id);
+
+      const est = estimateDrillCost(activeParcel, well.path, { snapEnabled: false });
+      for (const m of est.mineralHits) mineralIds.add(m.id);
+    }
+
+    for (const fault of activeParcel.faults ?? []) {
+      if (fault.revealed) faultIds.add(fault.id);
+    }
+
+    return { reservoirIds, mineralIds, aquiferIds, faultIds };
+  }, [allWells, activeParcel, discoveredReservoirIds]);
+
+  const visibleEchoPings = useMemo<EchoPing[]>(() => {
+    const byId = new Map<string, EchoPing>();
+    for (const scan of echoScans) {
+      for (const ping of scan.pings) {
+        byId.set(ping.id, ping);
+      }
+    }
+    return Array.from(byId.values());
+  }, [echoScans]);
+
+  const surfaceClues = useMemo(() => {
+    const thermal: Array<{ id: string; x: number }> = [];
+    const minerals: Array<{ id: string; x: number }> = [];
+    const faults: Array<{ id: string; x: number }> = [];
+
+    for (const scan of surveyScans) {
+      for (const h of scan.revealedHotspots) thermal.push({ id: h.id, x: h.position.x });
+      for (const m of scan.revealedMinerals) {
+        minerals.push({ id: m.id, x: m.surfacePosition?.x ?? m.position.x });
+      }
+      for (const f of scan.revealedFaultHints) faults.push({ id: f.id, x: f.position.x });
+    }
+    for (const r of roverScans) {
+      for (const h of r.hotspotsFound) thermal.push({ id: h.id, x: h.position.x });
+      for (const m of r.mineralsFound) {
+        minerals.push({ id: m.id, x: m.surfacePosition?.x ?? m.position.x });
+      }
+      for (const f of r.faultHintsFound ?? []) faults.push({ id: f.id, x: f.position.x });
+    }
+
+    return { thermal, minerals, faults };
+  }, [surveyScans, roverScans]);
+
+  const snapBoundaries = useMemo(() => {
+    const set = new Set<number>();
+    for (const layer of activeParcel.layers) {
+      if (layer.top > SURFACE_Y && layer.top < 100) set.add(layer.top);
+      if (layer.bottom > SURFACE_Y && layer.bottom < 100) set.add(layer.bottom);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [activeParcel.layers]);
+
+  const depthTicks = useMemo(() => {
+    const set = new Set<number>([...DEPTH_MARKERS, 0, 250, MAX_DRILL_DEPTH_METERS]);
+    return Array.from(set)
+      .filter((m) => m <= MAX_DRILL_DEPTH_METERS)
+      .sort((a, b) => a - b);
+  }, []);
+
+  const getProcessedPlotPoint = (raw: Point): Point => {
+    const clamped = clampPlotPoint(raw);
+    if (!effectiveSnap) return clamped;
+    return snapDrillPoint(activeParcel, clamped, { snapEnabled: true });
+  };
+
+  const dispatchScanAt = (targetX: number, patrol = false) => {
+    const clampedX = Math.round(Math.max(4, Math.min(96, targetX)) * 10) / 10;
+    setScanTargetMode(false);
+    if (onDispatchScanCar) {
+      onDispatchScanCar(clampedX, patrol);
+    }
+    setStageToast({
+      id: `scan-sent-${Date.now()}`,
+      tone: 'scan',
+      text: patrol
+        ? `Scan Car patrolling sector surface!`
+        : `Scan Car dispatched to X=${Math.round(clampedX)}`,
+    });
+  };
+
+  // SVG Pointer Handlers (Drilling + Branching + Scan Car Surface Click)
+  const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const raw = clientToSimPoint(svg, e.clientX, e.clientY, vbWidth);
+
+    if (scanTargetMode) {
+      dispatchScanAt(raw.x, false);
+      return;
+    }
+
+    try {
+      svg.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore in test environments
+    }
+
+    let startedAsBranch = false;
+    if (pathPoints.length <= 1 && raw.y > SURFACE_Y + 2) {
+      const branchTarget = findBranchSnapTarget(
+        raw,
+        completedWells,
+        DEFAULT_BRANCH_SNAP_TOLERANCE,
+      );
+      if (branchTarget) {
+        startedAsBranch = true;
+        setPathPoints([{ ...branchTarget.branchFromPoint }]);
+      }
+    }
+
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      isDragging: false,
+      startedAsBranch,
+    };
+
+    setHoverPoint(getProcessedPlotPoint(raw));
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return;
+
+    const raw = clientToSimPoint(svg, e.clientX, e.clientY, vbWidth);
+    const processed = getProcessedPlotPoint(raw);
+    setHoverPoint(processed);
+
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || scanTargetMode) return;
+
+    const screenDist = Math.hypot(
+      e.clientX - drag.startClientX,
+      e.clientY - drag.startClientY,
+    );
+    if (!drag.isDragging && screenDist > 8) {
+      drag.isDragging = true;
+    }
+
+    if (drag.isDragging) {
+      setPathPoints((prev) => {
+        if (prev.length >= SIMULATION_DEFAULTS.maxWaypointsPerWell) return prev;
+        const last = prev[prev.length - 1];
+        if (!last || segmentDistance(last, processed) < 8) return prev;
+
+        if (prev.length >= 2) {
+          const prevPrev = prev[prev.length - 2];
+          const v1x = last.x - prevPrev.x;
+          const v1y = last.y - prevPrev.y;
+          const v2x = processed.x - last.x;
+          const v2y = processed.y - last.y;
+          const len1 = Math.hypot(v1x, v1y);
+          const len2 = Math.hypot(v2x, v2y);
+          if (len1 > 1e-4 && len2 > 1e-4) {
+            const dot = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (len1 * len2)));
+            const angleDeg = (Math.acos(dot) * 180) / Math.PI;
+            if (angleDeg < 8 && len1 + len2 < 24) {
+              return [...prev.slice(0, -1), processed];
+            }
+          }
+        }
+        return [...prev, processed];
+      });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+
+    const svg = svgRef.current;
+    try {
+      svg?.releasePointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore in test environments
+    }
+
+    if (!svg || scanTargetMode) return;
+
+    const raw = clientToSimPoint(svg, e.clientX, e.clientY, vbWidth);
+    const processed = getProcessedPlotPoint(raw);
+
+    if (!drag.isDragging) {
+      // If user tapped on sky/surface road before plotting, allow moving surface pad
+      if (raw.y <= SURFACE_Y + 2 && pathPoints.length <= 1) {
+        const clampedX = Math.max(12, Math.min(88, Math.round(raw.x)));
+        setPathPoints([{ x: clampedX, y: SURFACE_Y }]);
+        return;
+      }
+
+      // If starting a branch tap, lock onto the branch junction first without jumping further
+      if (drag.startedAsBranch) {
+        setStageToast({
+          id: `branch-lock-${Date.now()}`,
+          tone: 'scan',
+          text: 'Branched off borehole! Tap or drag deeper to extend.',
+        });
+        return;
+      }
+
+      setPathPoints((prev) =>
+        addWaypoint(prev, processed, {
+          snapEnabled: effectiveSnap,
+          parcel: activeParcel,
+          maxWaypoints: SIMULATION_DEFAULTS.maxWaypointsPerWell,
+        }),
+      );
+    } else {
+      setPathPoints((prev) => {
+        const last = prev[prev.length - 1];
+        if (!last || segmentDistance(last, processed) < 2) return prev;
+        return addWaypoint(prev, processed, {
+          snapEnabled: effectiveSnap,
+          parcel: activeParcel,
+          maxWaypoints: SIMULATION_DEFAULTS.maxWaypointsPerWell,
+        });
+      });
+    }
+  };
+
+  const handleSelectSurfacePad = (padX: number) => {
+    if (scanTargetMode) {
+      dispatchScanAt(padX, false);
+      return;
+    }
+    if (pathPoints.length <= 1) {
+      setPathPoints([{ x: padX, y: SURFACE_Y }]);
+    } else {
+      setPathPoints((prev) => [{ x: padX, y: SURFACE_Y }, ...prev.slice(1)]);
+    }
+  };
+
+  const handleUndo = () => setPathPoints((prev) => undoWaypoint(prev));
+  const handleClear = () => {
+    const startX =
+      pathPoints[0]?.y <= SURFACE_Y + 2 ? pathPoints[0].x : SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+    setPathPoints(clearWaypoints({ x: startX, y: SURFACE_Y }));
+  };
+
+  const canConfirmDrill =
+    resolvedPath.length >= 2 && validation.valid && estimate.cost <= effectiveCash;
+
+  const handleConfirmDrill = () => {
+    if (!canConfirmDrill) return;
+
+    if (onStartDrilling) {
+      onStartDrilling(resolvedPath);
+    } else {
+      const idx = localWells.length + 1;
+      const padded = String(idx).padStart(2, '0');
+      const liveWell = createLiveWellOrder(
+        `well-${padded}`,
+        `W-${padded}`,
+        resolvedPath,
+        activeParcel,
+        {
+          ...drillOptions,
+          snapEnabled: false,
+          snapToLayer: false,
+        },
+      );
+      setLocalWells((prev) => [...prev, liveWell]);
+    }
+
+    const nextPad = SURFACE_PADS[(allWells.length + 1) % SURFACE_PADS.length].x;
+    setPathPoints([{ x: nextPad, y: SURFACE_Y }]);
+  };
+
+  const handleAddTestCredits = () => {
+    if (onAddTestCredits) {
+      onAddTestCredits();
+    } else {
+      setLocalBonusCredits((prev) => prev + 1_000_000);
+    }
+    setStageToast({
+      id: `test-grant-${Date.now()}`,
+      tone: 'positive',
+      text: 'Testing grant: +$1,000,000 credits added.',
+    });
+  };
+
+  // Economy, Upgrades & Market Metrics
+  const currentDrillTier = getDrillSpeedTier(effectiveDrillLevel);
+  const nextDrillTier = DRILL_UPGRADE_TIERS.find((t) => t.level === currentDrillTier.level + 1);
+  const canAffordDrillUpgrade = Boolean(nextDrillTier && effectiveCash >= nextDrillTier.upgradeCost);
+
+  const scanCarCost = SIMULATION_DEFAULTS.scanCarDeployCost;
+  const maxScanCars = SIMULATION_DEFAULTS.maxScanCars;
+  const scanCarsAtMax = activePlant.scanCars.length >= maxScanCars;
+  const canUseScanCar = scanCarsAtMax || effectiveCash >= scanCarCost;
+  const anyScanCarPatrolling = activePlant.scanCars.some((c) => c.state === 'patrolling');
+
+  const nextRoverNum = activePlant.rovers.length + 1;
+  const canBuyMoreRovers = activePlant.rovers.length < ROVER_FLEET_COSTS.maxRovers;
+  const nextRoverCost = ROVER_FLEET_COSTS.costByUnitNumber[nextRoverNum] ?? 0;
+  const canAffordBuyRover = canBuyMoreRovers && effectiveCash >= nextRoverCost;
+
+  const currentRoverTier = getRoverUpgradeTier(activePlant.roverCapacityLevel);
+  const nextRoverTier = ROVER_UPGRADE_TIERS.find((t) => t.level === currentRoverTier.level + 1);
+  const canAffordRoverUpgrade = Boolean(nextRoverTier && effectiveCash >= nextRoverTier.upgradeCost);
+
+  const currentDepotTier = getDepotUpgradeTier(activePlant.depotLevel);
+  const nextDepotTier = DEPOT_UPGRADE_TIERS.find((t) => t.level === currentDepotTier.level + 1);
+  const canAffordDepotUpgrade = Boolean(nextDepotTier && effectiveCash >= nextDepotTier.upgradeCost);
+
+  const depotCapacityTH = Math.max(1, activePlant.storageCapacityTH);
+  const depotStoredTH = Math.max(0, activePlant.storageTankTH);
+  const depotFill01 = Math.min(1, depotStoredTH / depotCapacityTH);
+  const isDepotOverflowing =
+    depotFill01 >= 0.96 || activePlant.overflowTH > 0;
+
+  const wellheadX = activePlant.wellheadX ?? SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+  const wellheadWorldX = simXToWorldX(wellheadX, vbWidth);
+  const wellheadCapacityTH = Math.max(
+    1,
+    activePlant.wellheadCapacityTH ?? SIMULATION_DEFAULTS.wellheadCapacityTH,
+  );
+  const wellheadBufferTH = Math.max(0, activePlant.wellheadBufferTH ?? 0);
+  const wellheadFill01 = Math.min(1, wellheadBufferTH / wellheadCapacityTH);
+  const isWellheadOverflowing =
+    wellheadFill01 >= 0.96 || activePlant.overflowTH > 0;
+
+  const westHub = activePlant.markets.west;
+  const eastHub = activePlant.markets.east;
+  const autoTargetSide = selectTargetMarketSide(activePlant.markets, activePlant.dispatchPolicy);
+
+  const roundTimeRemaining =
+    activePlant.roundTimeRemainingSeconds ?? telemetry?.roundTimeRemainingSeconds ?? 240;
+  const hasTappedOrDepleted =
+    discoveredReservoirIds.length > 0 ||
+    allWells.some(
+      (w) =>
+        w.status === 'depleted' ||
+        (w.tappedReservoirIds?.length ?? 0) > 0,
+    );
+  const isDepleted =
+    activePlant.operatingState === 'depleted' && hasTappedOrDepleted;
+
+  const rigX = useMemo(() => {
+    if (drillingWells.length > 0) {
+      const activeDrill = drillingWells[drillingWells.length - 1];
+      if (!activeDrill.parentWellId && activeDrill.path[0]) {
+        return activeDrill.path[0].x;
+      }
+    }
+    if (!isBranchedStart && pathPoints[0]) {
+      return pathPoints[0].x;
+    }
+    return SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+  }, [drillingWells, isBranchedStart, pathPoints]);
+
+  const rigWorldX = simXToWorldX(rigX, vbWidth);
+  // Keep Depot Silo cleanly separated from Pads and Center Rig
+  const rawDepotWorldX =
+    simXToWorldX(activePlant.depotX, vbWidth) - Math.min(20, worldParcelWidth * 0.14);
+  const depotOffsetX =
+    Math.abs(rawDepotWorldX - rigWorldX) < 12.5
+      ? rawDepotWorldX - 10
+      : rawDepotWorldX;
+  const depotWorldX = Math.max(
+    worldParcelLeft + 6,
+    Math.min(worldParcelRight - 6, depotOffsetX),
+  );
+  // Choose Exit Hole Buffer Vat X near wellheadWorldX without overlapping Rig or Depot
+  const vatCandidates = [
+    wellheadWorldX + 12.5,
+    wellheadWorldX - 12.5,
+    wellheadWorldX + 16.5,
+    wellheadWorldX - 16.5,
+    wellheadWorldX + 22,
+    wellheadWorldX - 22,
+    wellheadWorldX + 28,
+    wellheadWorldX - 28,
+  ];
+  const vatWorldX =
+    vatCandidates.find(
+      (cx) =>
+        cx >= worldParcelLeft + 6 &&
+        cx <= worldParcelRight - 6 &&
+        Math.abs(cx - rigWorldX) >= 12.5 &&
+        Math.abs(cx - depotWorldX) >= 13.5,
+    ) ??
+    Math.max(
+      worldParcelLeft + 6,
+      Math.min(worldParcelRight - 6, wellheadWorldX + 13),
+    );
+
+  const polylineWorldPoints = resolvedPath
+    .map((p) => {
+      const w = simPointToWorld(p, vbWidth);
+      return `${w.x},${w.y}`;
+    })
+    .join(' ');
+  const drillBitColor = TIER_ACCENT_COLORS[currentDrillTier.level] ?? '#fbbf24';
+
+  const plotError =
+    resolvedPath.length >= 2 && !validation.valid
+      ? validation.reasons[0]
+      : resolvedPath.length >= 2 && estimate.cost > effectiveCash
+        ? `Insufficient cash ($${estimate.cost} > $${Math.round(effectiveCash)})`
+        : null;
+  const plotWarning = !plotError && validation.warnings.length > 0 ? validation.warnings[0] : null;
+
+  const renderExchangeWheelSvg = (
+    side: MarketExchangeSide,
+    count: number,
+    accentColor: string,
+  ) => {
+    const prevLabel = count > 0 ? String(count - 1) : '·';
+    const nextLabel = count < totalVehicles ? String(count + 1) : '·';
+    return (
+      <g
+        className={`tf-svg-wheel tf-svg-wheel--${side}`}
+        transform="translate(0, 21.5)"
+        onWheel={(ev) => {
+          ev.stopPropagation();
+          handleWheelAllocation(side, ev.deltaY);
+        }}
+        onPointerDown={(ev) => ev.stopPropagation()}
+      >
+        {/* Housing */}
+        <rect
+          x="-5.4"
+          y="0"
+          width="10.8"
+          height="13.8"
+          rx="1.3"
+          fill="#081426"
+          stroke={accentColor}
+          strokeWidth="0.36"
+          opacity="0.96"
+        />
+        <text
+          x="0"
+          y="2.2"
+          textAnchor="middle"
+          fill="#94a3b8"
+          fontSize="1.35"
+          fontWeight="800"
+        >
+          TRUCKS
+        </text>
+        {/* Rotary Drum Window */}
+        <rect
+          x="-2.2"
+          y="3.0"
+          width="4.4"
+          height="9.4"
+          rx="0.8"
+          fill="#0f213a"
+          stroke="#334155"
+          strokeWidth="0.3"
+        />
+        {/* Prev count */}
+        <text
+          x="0"
+          y="5.1"
+          textAnchor="middle"
+          fill="#64748b"
+          fontSize="1.7"
+          fontWeight="700"
+          fontFamily="ui-monospace, monospace"
+        >
+          {prevLabel}
+        </text>
+        {/* Center highlighted band */}
+        <rect
+          x="-1.9"
+          y="6.0"
+          width="3.8"
+          height="3.3"
+          rx="0.5"
+          fill={accentColor}
+          opacity="0.22"
+        />
+        <text
+          x="0"
+          y="8.5"
+          textAnchor="middle"
+          fill="#ffffff"
+          fontSize="2.6"
+          fontWeight="900"
+          fontFamily="ui-monospace, monospace"
+        >
+          {count}
+        </text>
+        {/* Next count */}
+        <text
+          x="0"
+          y="11.4"
+          textAnchor="middle"
+          fill="#64748b"
+          fontSize="1.7"
+          fontWeight="700"
+          fontFamily="ui-monospace, monospace"
+        >
+          {nextLabel}
+        </text>
+
+        {/* Decrement (-) button */}
+        <g
+          className="tf-world-clickable"
+          opacity={count <= 0 ? 0.35 : 1}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            if (count > 0) handleStepMarketAllocation(side, -1);
+          }}
+        >
+          <rect
+            x="-4.9"
+            y="5.0"
+            width="2.3"
+            height="5.2"
+            rx="0.6"
+            fill="#162d4e"
+            stroke="#475569"
+            strokeWidth="0.26"
+          />
+          <text
+            x="-3.75"
+            y="8.45"
+            textAnchor="middle"
+            fill="#e2e8f0"
+            fontSize="2.4"
+            fontWeight="900"
+          >
+            −
+          </text>
+        </g>
+
+        {/* Increment (+) button */}
+        <g
+          className="tf-world-clickable"
+          opacity={count >= totalVehicles ? 0.35 : 1}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            if (count < totalVehicles) handleStepMarketAllocation(side, 1);
+          }}
+        >
+          <rect
+            x="2.6"
+            y="5.0"
+            width="2.3"
+            height="5.2"
+            rx="0.6"
+            fill="#162d4e"
+            stroke={accentColor}
+            strokeWidth="0.26"
+          />
+          <text
+            x="3.75"
+            y="8.45"
+            textAnchor="middle"
+            fill="#ffffff"
+            fontSize="2.4"
+            fontWeight="900"
+          >
+            +
+          </text>
+        </g>
+      </g>
+    );
+  };
+
+  const renderDockWheel = (
+    side: MarketExchangeSide,
+    label: string,
+    count: number,
+  ) => {
+    const prevLabel = count > 0 ? String(count - 1) : '·';
+    const nextLabel = count < totalVehicles ? String(count + 1) : '·';
+    return (
+      <div
+        className={`tf-wheel-control tf-wheel-control--${side}`}
+        onWheel={(ev) => {
+          ev.stopPropagation();
+          handleWheelAllocation(side, ev.deltaY);
+        }}
+        title={`Scroll or tap −/+ to assign transport vehicles to ${
+          side === 'west' ? 'West Rim Exchange' : 'East Basin Exchange'
+        }`}
+      >
+        <span className="tf-wheel-label">{label}</span>
+        <button
+          type="button"
+          className="tf-wheel-step-btn"
+          disabled={count <= 0}
+          onClick={() => handleStepMarketAllocation(side, -1)}
+          aria-label={`Decrease ${label} vehicles`}
+        >
+          −
+        </button>
+        <div className="tf-wheel-drum" aria-label={`${label} allocated vehicles`}>
+          <span className="tf-wheel-drum-neighbor">{prevLabel}</span>
+          <strong className="tf-wheel-drum-current">{count}</strong>
+          <span className="tf-wheel-drum-neighbor">{nextLabel}</span>
+        </div>
+        <button
+          type="button"
+          className="tf-wheel-step-btn"
+          disabled={count >= totalVehicles}
+          onClick={() => handleStepMarketAllocation(side, 1)}
+          aria-label={`Increase ${label} vehicles`}
+        >
+          +
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <section
+      className="tf-screen tf-live-ops-screen"
+      aria-labelledby="live-ops-heading"
+    >
+      <h1 id="live-ops-heading" className="sr-only">
+        Live Geothermal Operations
+      </h1>
+
+      {/* ================================================================
+          COMPACT TOP OPERATIONS TOOLBAR (All Controls Moved Above Stage)
+          ================================================================ */}
+      <header className="tf-ops-toolbar" aria-label="Operations control toolbar">
+        {/* Row 1: Units + Drill + Round Clock & Finish */}
+        <div className="tf-dock-row">
+          {/* Scan Car + Spawn Transport Vehicle Group */}
+          <div className="tf-dock-group">
+            <span className="tf-dock-group-tag">Units</span>
+            <button
+              type="button"
+              className={`tf-dock-pill tf-dock-pill--scan ${scanTargetMode ? 'is-active' : ''}`}
+              disabled={!canUseScanCar}
+              onClick={() => setScanTargetMode((prev) => !prev)}
+              title="Click surface spot to send Scan Car"
+            >
+              🚗 {scanCarsAtMax ? `Scan (${activePlant.scanCars.length}/${maxScanCars})` : `Scan Car ($${scanCarCost})`}
+            </button>
+            <button
+              type="button"
+              className={`tf-dock-pill tf-dock-pill--scan ${anyScanCarPatrolling ? 'is-active' : ''}`}
+              disabled={!canUseScanCar}
+              onClick={() => dispatchScanAt(hoverPoint?.x ?? 50, true)}
+              title="Auto-patrol surface for subsurface echoes"
+            >
+              Patrol
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--upgrade"
+              disabled={!canAffordBuyRover}
+              onClick={() => onBuyRover?.()}
+              title={`Spawn a transport vehicle (up to ${ROVER_FLEET_COSTS.maxRovers} vehicles)`}
+            >
+              {canBuyMoreRovers
+                ? `🚚 + Transport ($${nextRoverCost})`
+                : `🚚 Max (${activePlant.rovers.length}/${ROVER_FLEET_COSTS.maxRovers})`}
+            </button>
+          </div>
+
+          {/* Drill Controls Group */}
+          <div className="tf-dock-group">
+            <span className="tf-dock-group-tag">Drill</span>
+            <button
+              type="button"
+              className={`tf-dock-pill tf-dock-pill--snap ${effectiveSnap ? 'is-active' : ''}`}
+              onClick={handleToggleSnap}
+              aria-pressed={effectiveSnap}
+            >
+              Snap
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--quiet"
+              onClick={handleUndo}
+              disabled={pathPoints.length <= 1}
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--quiet"
+              onClick={handleClear}
+              disabled={pathPoints.length <= 1}
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--drill"
+              onClick={handleConfirmDrill}
+              disabled={!canConfirmDrill}
+            >
+              Drill (${estimate.cost})
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--upgrade"
+              disabled={!canAffordDrillUpgrade}
+              onClick={() => {
+                if (onUpgradeDrillSpeed) {
+                  onUpgradeDrillSpeed();
+                } else if (nextDrillTier) {
+                  setLocalDrillLevel(nextDrillTier.level);
+                }
+              }}
+              title={nextDrillTier?.description ?? 'Drill at max speed tier'}
+            >
+              {nextDrillTier
+                ? `⚡ Drill ${nextDrillTier.name.split(' ').slice(0, 2).join(' ')} ($${nextDrillTier.upgradeCost})`
+                : '⚡ Drill Max'}
+            </button>
+          </div>
+
+          {/* Round Clock + Finish Group */}
+          <div className="tf-dock-group tf-clock-group">
+            <button
+              type="button"
+              className={`tf-clock-play ${isPaused ? 'is-paused' : ''}`}
+              onClick={onTogglePause}
+              aria-label={isPaused ? 'Resume simulation' : 'Pause simulation'}
+            >
+              {isPaused ? '▶' : '⏸'}
+            </button>
+            <div className="tf-clock-speeds" role="group" aria-label="Simulation speed">
+              {([1, 2, 3] as const).map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={`tf-clock-speed-btn ${speed === s ? 'is-active' : ''}`}
+                  onClick={() => onSetSpeed(s)}
+                >
+                  {s}x
+                </button>
+              ))}
+            </div>
+            <span className="tf-clock-timer" aria-label="Round time remaining">
+              {formatMMSS(roundTimeRemaining)}
+            </span>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--finish"
+              onClick={onFinishRound}
+            >
+              Finish ▶
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Turmoil Market Allocation Wheels + Depot Fallback + Dispatch + Upgrades + Testing (+1 Mio) */}
+        <div className="tf-dock-row">
+          <div className="tf-dock-group tf-wheels-group">
+            <span className="tf-dock-group-tag">Routes</span>
+            {renderDockWheel('west', 'West', westAllocation)}
+            {renderDockWheel('east', 'East', eastAllocation)}
+            <span
+              className="tf-depot-fallback-badge"
+              title="Unassigned vehicles automatically haul from the Drill Exit Hole to the Local Depot"
+            >
+              🏠 Depot Fallback: {depotFallbackCount}
+            </span>
+          </div>
+
+          <div className="tf-dock-group">
+            <span className="tf-dock-group-tag">Dispatch</span>
+            <div className="tf-dispatch-segment" role="group" aria-label="Rover dispatch policy">
+              {(
+                [
+                  { id: 'auto', label: 'Auto' },
+                  { id: 'west', label: '← West' },
+                  { id: 'east', label: 'East →' },
+                  { id: 'hold', label: 'Hold' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`tf-dispatch-btn ${
+                    opt.id === 'hold' ? 'is-hold' : ''
+                  } ${activePlant.dispatchPolicy === opt.id ? 'is-active' : ''}`}
+                  onClick={() => onSetDispatchPolicy?.(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="tf-dock-group">
+            <span className="tf-dock-group-tag">Upgrades</span>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--upgrade"
+              disabled={!canAffordRoverUpgrade}
+              onClick={() => onUpgradeRover?.()}
+              title={nextRoverTier?.description ?? 'Rover fleet at max tier'}
+            >
+              {nextRoverTier
+                ? `🚚 Rover+ ($${nextRoverTier.upgradeCost})`
+                : '🚚 Rover Max'}
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--upgrade"
+              disabled={!canAffordDepotUpgrade}
+              onClick={() => onUpgradeDepot?.()}
+              title={nextDepotTier?.description ?? 'Depot silo at max capacity'}
+            >
+              {nextDepotTier
+                ? `🛢 Depot+ ($${nextDepotTier.upgradeCost})`
+                : '🛢 Depot Max'}
+            </button>
+            <button
+              type="button"
+              className="tf-dock-pill tf-dock-pill--test-credits"
+              onClick={handleAddTestCredits}
+              title="Testing grant: add $1,000,000 credits"
+            >
+              +1 Mio
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* ================================================================
+          UNIFIED 2D EDGE-TO-EDGE FULL-WIDTH WORLD SVG (touch-action: none)
+          ================================================================ */}
+      <div className="tf-stage tf-live-world-stage" ref={stageRef}>
+        {/* Floating Status / Mode Banners */}
+        <div className="tf-world-hud-top">
+          {scanTargetMode && (
+            <div className="tf-world-banner tf-world-banner--scan" role="status">
+              <span>📡 Click anywhere on the surface horizon to send Scan Car</span>
+              <button
+                type="button"
+                className="tf-world-banner-close"
+                onClick={() => setScanTargetMode(false)}
+                aria-label="Cancel scan target mode"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {!scanTargetMode && isDepleted && (
+            <div className="tf-world-banner tf-world-banner--danger" role="status">
+              <span>⚠ Active reservoirs depleted — drill or branch to a new pocket!</span>
+            </div>
+          )}
+
+          {!scanTargetMode && !isDepleted && stageToast && (
+            <div
+              className={`tf-world-banner tf-world-banner--${stageToast.tone}`}
+              role="status"
+            >
+              <span>{stageToast.text}</span>
+              <button
+                type="button"
+                className="tf-world-banner-close"
+                onClick={() => setStageToast(null)}
+                aria-label="Dismiss notification"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom-Left Live Plot Telemetry Pill */}
+        {resolvedPath.length >= 2 && (
+          <div
+            className={`tf-world-plot-pill ${
+              plotError ? 'is-error' : plotWarning ? 'is-warning' : 'is-valid'
+            }`}
+            role="status"
+          >
+            {plotError ? (
+              <span>⛔ {plotError}</span>
+            ) : (
+              <span>
+                {isBranchedStart ? '🌿 Branch' : '🔩 Borehole'} · {estimate.maxDepthMeters}m ·{' '}
+                <strong>${estimate.cost}</strong>
+                {plotWarning ? ` · ⚠ ${plotWarning}` : ''}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Bottom-Right Subtle Live Summary Strip */}
+        <div className="tf-world-status-strip" aria-hidden="true">
+          <span className="tf-world-mini-chip">
+            Flow <strong>{activePlant.wellFlow.toFixed(1)}</strong> TH/s
+          </span>
+          <span className="tf-world-mini-chip">
+            Fleet <strong>{activePlant.rovers.length}/{ROVER_FLEET_COSTS.maxRovers}</strong>
+          </span>
+          <span className="tf-world-mini-chip">
+            Sales <strong>${Math.round(activePlant.totalExportRevenue)}</strong>
+          </span>
+        </div>
+
+        <svg
+          ref={svgRef}
+          viewBox={`${VB_X} ${VB_Y} ${vbWidth} ${VB_H}`}
+          preserveAspectRatio="xMidYMid meet"
+          className={`tf-stage-svg tf-live-world-svg ${scanTargetMode ? 'is-scan-mode' : ''}`}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onPointerLeave={() => setHoverPoint(null)}
+          xmlns="http://www.w3.org/2000/svg"
+          role="img"
+          aria-label="Unified 2D geothermal surface and subterranean operations map"
+        >
+          <defs>
+            <linearGradient id="liveSkyGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={palette.skyTop} />
+              <stop offset="70%" stopColor={palette.skyBottom} />
+              <stop offset="100%" stopColor="#1e3a5f" />
+            </linearGradient>
+
+            <linearGradient id="liveRoadGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#334155" />
+              <stop offset="100%" stopColor="#1e293b" />
+            </linearGradient>
+
+            <linearGradient id="liveCrustGrad" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="#1f4d3a" />
+              <stop offset="50%" stopColor="#286149" />
+              <stop offset="100%" stopColor="#1b4332" />
+            </linearGradient>
+
+            <linearGradient id="depotFillGrad" x1="0" y1="1" x2="0" y2="0">
+              <stop offset="0%" stopColor="#ea580c" />
+              <stop offset="60%" stopColor="#f97316" />
+              <stop offset="100%" stopColor="#fbbf24" />
+            </linearGradient>
+
+            <linearGradient id="exitVatFillGrad" x1="0" y1="1" x2="0" y2="0">
+              <stop offset="0%" stopColor="#dc2626" />
+              <stop offset="55%" stopColor="#fb923c" />
+              <stop offset="100%" stopColor="#fef08a" />
+            </linearGradient>
+
+            <radialGradient id="liveMagmaGlow" cx="45%" cy="40%" r="65%">
+              <stop offset="0%" stopColor="#fef08a" />
+              <stop offset="32%" stopColor="#f97316" />
+              <stop offset="75%" stopColor="#dc2626" />
+              <stop offset="100%" stopColor="#7f1d1d" />
+            </radialGradient>
+
+            <radialGradient id="liveAquiferGlow" cx="40%" cy="40%" r="65%">
+              <stop offset="0%" stopColor="#a5f3fc" />
+              <stop offset="55%" stopColor="#0284c7" />
+              <stop offset="100%" stopColor="#0c4a6e" />
+            </radialGradient>
+
+            <radialGradient id="liveEchoThermal" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#fb923c" stopOpacity="0.46" />
+              <stop offset="55%" stopColor="#f97316" stopOpacity="0.18" />
+              <stop offset="100%" stopColor="#f97316" stopOpacity="0" />
+            </radialGradient>
+
+            <radialGradient id="liveEchoMineral" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#c084fc" stopOpacity="0.46" />
+              <stop offset="55%" stopColor="#818cf8" stopOpacity="0.18" />
+              <stop offset="100%" stopColor="#818cf8" stopOpacity="0" />
+            </radialGradient>
+
+            <radialGradient id="liveEchoFault" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="#fbbf24" stopOpacity="0.44" />
+              <stop offset="55%" stopColor="#ef4444" stopOpacity="0.18" />
+              <stop offset="100%" stopColor="#ef4444" stopOpacity="0" />
+            </radialGradient>
+
+            <linearGradient id="liveCrystalGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#c7d2fe" />
+              <stop offset="50%" stopColor="#818cf8" />
+              <stop offset="100%" stopColor="#a855f7" />
+            </linearGradient>
+
+            <pattern id="liveFogGrid" width="8" height="8" patternUnits="userSpaceOnUse">
+              <path
+                d="M 8 0 L 0 0 0 8"
+                fill="none"
+                stroke="#94a3b8"
+                strokeWidth="0.14"
+                opacity="0.16"
+              />
+            </pattern>
+
+            <filter id="liveThermalBloom" x="-30%" y="-30%" width="160%" height="160%">
+              <feGaussianBlur stdDeviation="1.6" result="blur" />
+              <feComposite in="SourceGraphic" in2="blur" operator="over" />
+            </filter>
+
+            <clipPath id="liveWorldClip">
+              <rect x="0" y="0" width={vbWidth} height={VB_H} />
+            </clipPath>
+          </defs>
+
+          {/* ==============================================================
+              FULL-WIDTH EDGE-TO-EDGE SKY & UNDERGROUND ROCK STRATA (0..vbWidth)
+              ============================================================== */}
+          <g clipPath="url(#liveWorldClip)">
+            {/* Surface Sky & Distant Peaks spanning 0..vbWidth */}
+            <rect x="0" y="0" width={vbWidth} height={WORLD_SURFACE_Y} fill="url(#liveSkyGrad)" />
+            <polygon
+              points={`${vbWidth * 0.14},16 ${vbWidth * 0.26},4.8 ${vbWidth * 0.38},16`}
+              fill="#1e3a5f"
+              opacity="0.65"
+            />
+            <polygon
+              points={`${vbWidth * 0.34},16 ${vbWidth * 0.48},3.2 ${vbWidth * 0.62},16`}
+              fill="#162d4e"
+              opacity="0.8"
+            />
+            <polygon
+              points={`${vbWidth * 0.6},16 ${vbWidth * 0.74},5.2 ${vbWidth * 0.88},16`}
+              fill="#1e3a5f"
+              opacity="0.7"
+            />
+
+            {/* Full-Width Surface Crust Line */}
+            <rect x="0" y="17.5" width={vbWidth} height="1.4" fill="url(#liveCrustGrad)" />
+            <line
+              x1="0"
+              y1={WORLD_SURFACE_Y}
+              x2={vbWidth}
+              y2={WORLD_SURFACE_Y}
+              stroke={scanTargetMode ? '#38bdf8' : palette.surfaceAccent}
+              strokeWidth={scanTargetMode ? '0.65' : '0.45'}
+              opacity="0.85"
+            />
+
+            {/* Surface-Projected Survey Clues */}
+            {surfaceClues.thermal.map((clue) => {
+              const cx = simXToWorldX(clue.x, vbWidth);
+              return (
+                <circle
+                  key={`clue-th-${clue.id}`}
+                  cx={cx}
+                  cy="17.6"
+                  r="1.1"
+                  fill="#fb923c"
+                  opacity="0.85"
+                />
+              );
+            })}
+            {surfaceClues.minerals.map((clue) => {
+              const cx = simXToWorldX(clue.x, vbWidth);
+              return (
+                <polygon
+                  key={`clue-min-${clue.id}`}
+                  points={`${cx},15.8 ${cx + 0.9},17.4 ${cx - 0.9},17.4`}
+                  fill="#818cf8"
+                  opacity="0.85"
+                />
+              );
+            })}
+            {surfaceClues.faults.map((clue) => {
+              const cx = simXToWorldX(clue.x, vbWidth);
+              return (
+                <path
+                  key={`clue-flt-${clue.id}`}
+                  d={`M ${cx - 0.8} 17 L ${cx + 0.5} 18.2`}
+                  stroke="#ef4444"
+                  strokeWidth="0.45"
+                  fill="none"
+                />
+              );
+            })}
+
+            {/* Full-Width Geological Strata Layers (0..vbWidth) */}
+            {activeParcel.layers.map((layer, idx) => {
+              const startSimY = Math.max(SURFACE_Y, layer.top);
+              const endSimY = Math.max(startSimY, layer.bottom);
+              const startY = simYToWorldY(startSimY);
+              const endY = simYToWorldY(endSimY);
+              const height = endY - startY;
+              if (height <= 0) return null;
+
+              const fill = layerFillColor(layer);
+              const hardnessLabel = `${(layer.hardness ?? 1).toFixed(1)}×`;
+
+              return (
+                <g key={`${layer.type}-${idx}`}>
+                  <rect
+                    x="0"
+                    y={startY}
+                    width={vbWidth}
+                    height={height}
+                    fill={fill}
+                    opacity="0.96"
+                  />
+                  {idx > 0 && (
+                    <path
+                      d={`M 0 ${startY} Q ${vbWidth * 0.25} ${startY - 0.9}, ${vbWidth * 0.5} ${startY} T ${vbWidth} ${startY}`}
+                      fill="none"
+                      stroke={effectiveSnap ? '#38bdf8' : '#94a3b8'}
+                      strokeWidth={effectiveSnap ? '0.42' : '0.28'}
+                      strokeDasharray={effectiveSnap ? '2 1.2' : 'none'}
+                      opacity={effectiveSnap ? '0.85' : '0.4'}
+                    />
+                  )}
+                  <text
+                    x={vbWidth - 2}
+                    y={startY + Math.min(3.2, height * 0.3)}
+                    textAnchor="end"
+                    fill="#e2e8f0"
+                    fontSize="2.0"
+                    fontWeight="700"
+                    opacity="0.52"
+                  >
+                    {layer.name ?? layer.type} · {hardnessLabel}
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* Full-Width Bottom Subsurface Base Strip */}
+            <rect
+              x="0"
+              y={WORLD_BOTTOM_Y}
+              width={vbWidth}
+              height={VB_H - WORLD_BOTTOM_Y}
+              fill="#0b1424"
+            />
+
+            {/* Full-Width Fog-of-War Exploration Grid */}
+            <rect
+              x="0"
+              y={WORLD_SURFACE_Y}
+              width={vbWidth}
+              height={WORLD_BOTTOM_Y - WORLD_SURFACE_Y}
+              fill="url(#liveFogGrid)"
+            />
+
+            {/* Subtle Parcel Boundary Guides inside continuous rock */}
+            <line
+              x1={worldParcelLeft}
+              y1={WORLD_SURFACE_Y}
+              x2={worldParcelLeft}
+              y2={VB_H}
+              stroke="#475569"
+              strokeWidth="0.3"
+              strokeDasharray="1.5 2"
+              opacity="0.45"
+            />
+            <line
+              x1={worldParcelRight}
+              y1={WORLD_SURFACE_Y}
+              x2={worldParcelRight}
+              y2={VB_H}
+              stroke="#475569"
+              strokeWidth="0.3"
+              strokeDasharray="1.5 2"
+              opacity="0.45"
+            />
+
+            {/* Depth Axis Ticks & Labels along left parcel boundary (clear of West Exchange Wheel) */}
+            {depthTicks.map((meters) => {
+              const simY =
+                meters === 0
+                  ? SURFACE_Y
+                  : Math.max(SURFACE_Y, Math.min(100, (meters / MAX_DRILL_DEPTH_METERS) * 100));
+              const yPos = simYToWorldY(simY);
+              const labelY =
+                meters === 0 ? 20.6 : meters >= MAX_DRILL_DEPTH_METERS ? yPos - 0.9 : yPos - 0.8;
+              return (
+                <g key={`depth-tick-${meters}`}>
+                  <line
+                    x1={worldParcelLeft}
+                    y1={yPos}
+                    x2={worldParcelLeft + 1.0}
+                    y2={yPos}
+                    stroke="#64748b"
+                    strokeWidth="0.4"
+                  />
+                  {meters > 0 && (
+                    <line
+                      x1="0"
+                      y1={yPos}
+                      x2={vbWidth}
+                      y2={yPos}
+                      stroke="#94a3b8"
+                      strokeWidth="0.18"
+                      strokeDasharray="1.5 2"
+                      opacity="0.26"
+                    />
+                  )}
+                  <text
+                    x={worldParcelLeft + 1.2}
+                    y={labelY}
+                    textAnchor="start"
+                    fill="#cbd5e1"
+                    fontSize="2.1"
+                    fontWeight="800"
+                    fontFamily="ui-monospace, monospace"
+                    opacity="0.85"
+                  >
+                    {meters}m
+                  </text>
+                </g>
+              );
+            })}
+
+            {revealedSets.reservoirIds.size === 0 && visibleEchoPings.length === 0 && (
+              <text
+                x={vbWidth / 2}
+                y="51"
+                textAnchor="middle"
+                fill="#94a3b8"
+                fontSize="2.2"
+                fontWeight="700"
+                opacity="0.48"
+              >
+                Subsurface hidden until drilled · Deploy Scan Car or drill down
+              </text>
+            )}
+
+            {/* Scan Car Active Sonar Beams & Expanding Pulse Waves */}
+            {activePlant.scanCars
+              .filter((car) => car.state === 'scanning' || car.pulseProgress > 0)
+              .map((car) => {
+                const p = Math.max(0.05, Math.min(1, car.pulseProgress || 0.25));
+                const carWorldX = simXToWorldX(car.x, vbWidth);
+                const leftConeX = Math.max(
+                  0,
+                  simXToWorldX(car.x - SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
+                );
+                const rightConeX = Math.min(
+                  vbWidth,
+                  simXToWorldX(car.x + SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
+                );
+                return (
+                  <g key={`sonar-${car.id}`} className="tf-echo-sweep">
+                    <polygon
+                      points={`${carWorldX},${WORLD_SURFACE_Y} ${leftConeX},${WORLD_BOTTOM_Y} ${rightConeX},${WORLD_BOTTOM_Y}`}
+                      fill="#38bdf8"
+                      opacity={Math.max(0.03, 0.16 * (1 - p))}
+                    />
+                    {[0, 0.28, 0.56].map((offset, idx) => {
+                      const ringP = Math.max(0, p - offset);
+                      if (ringP <= 0) return null;
+                      return (
+                        <ellipse
+                          key={`ring-${car.id}-${idx}`}
+                          cx={carWorldX}
+                          cy={WORLD_SURFACE_Y + 1.5}
+                          rx={ringP * SIMULATION_DEFAULTS.echoScanRadiusX * (worldParcelWidth / 100)}
+                          ry={ringP * 62}
+                          fill="none"
+                          stroke="#38bdf8"
+                          strokeWidth="0.6"
+                          opacity={Math.max(0, (1 - ringP) * 0.85)}
+                        />
+                      );
+                    })}
+                  </g>
+                );
+              })}
+
+            {/* Fuzzy Echo Ping Halos (Circles stay 100% round) */}
+            {visibleEchoPings.map((ping) => {
+              const cx = simXToWorldX(ping.approxX, vbWidth);
+              const cy = simYToWorldY(ping.approxY);
+              const haloFill =
+                ping.kind === 'thermal'
+                  ? 'url(#liveEchoThermal)'
+                  : ping.kind === 'mineral'
+                    ? 'url(#liveEchoMineral)'
+                    : 'url(#liveEchoFault)';
+              const strokeColor =
+                ping.kind === 'thermal'
+                  ? '#fb923c'
+                  : ping.kind === 'mineral'
+                    ? '#c084fc'
+                    : '#fbbf24';
+              return (
+                <g
+                  key={ping.id}
+                  className={`tf-echo-ping tf-echo-ping--${ping.kind}`}
+                  opacity={0.55 + ping.strength * 0.4}
+                >
+                  <circle cx={cx} cy={cy} r={ping.radius} fill={haloFill} />
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={ping.radius * 0.68}
+                    fill="none"
+                    stroke={strokeColor}
+                    strokeWidth="0.45"
+                    strokeDasharray="1.4 1.4"
+                    opacity="0.72"
+                  />
+                  <text
+                    x={cx}
+                    y={cy + 0.8}
+                    textAnchor="middle"
+                    fill={strokeColor}
+                    fontSize="2.1"
+                    fontWeight="800"
+                  >
+                    {ping.kind === 'thermal'
+                      ? `~${ping.tempBand ?? 'Heat?'}`
+                      : ping.kind === 'mineral'
+                        ? '◆ Mineral?'
+                        : '⚠ Fault?'}
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* Snap-to-layer Guides */}
+            {effectiveSnap &&
+              snapBoundaries.map((boundary) => {
+                const wy = simYToWorldY(boundary);
+                return (
+                  <line
+                    key={`snap-guide-${boundary}`}
+                    x1="0"
+                    y1={wy}
+                    x2={vbWidth}
+                    y2={wy}
+                    stroke="#38bdf8"
+                    strokeWidth="0.32"
+                    strokeDasharray="1.8 1.5"
+                    opacity="0.55"
+                  />
+                );
+              })}
+
+            {/* STRICT FOG-OF-WAR REVEALED SUBSURFACE FORMATIONS */}
+            {(activeParcel.aquifers ?? [])
+              .filter((aquifer) => revealedSets.aquiferIds.has(aquifer.id))
+              .map((aquifer) => {
+                const cx = simXToWorldX(aquifer.center.x, vbWidth);
+                const cy = simYToWorldY(aquifer.center.y);
+                return (
+                  <g key={aquifer.id} className="tf-aquifer-pocket" filter="url(#liveThermalBloom)">
+                    <ellipse
+                      cx={cx}
+                      cy={cy}
+                      rx={aquifer.radiusX * (worldParcelWidth / 100)}
+                      ry={aquifer.radiusY * (WORLD_SUBSURFACE_SPAN / SIM_SUBSURFACE_SPAN)}
+                      fill="url(#liveAquiferGlow)"
+                      stroke="#38bdf8"
+                      strokeWidth="0.7"
+                      opacity="0.9"
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 0.9}
+                      textAnchor="middle"
+                      fill="#e0f2fe"
+                      fontSize="2.2"
+                      fontWeight="800"
+                    >
+                      AQUIFER
+                    </text>
+                  </g>
+                );
+              })}
+
+            {(activeParcel.faults ?? [])
+              .filter((fault) => revealedSets.faultIds.has(fault.id))
+              .map((fault) => {
+                const s = simPointToWorld(fault.start, vbWidth);
+                const e = simPointToWorld(fault.end, vbWidth);
+                const midX = (s.x + e.x) / 2;
+                const midY = (s.y + e.y) / 2;
+                return (
+                  <g key={fault.id} className="tf-fault-obstacle">
+                    <line
+                      x1={s.x}
+                      y1={s.y}
+                      x2={e.x}
+                      y2={e.y}
+                      stroke={fault.blocksDrilling ? '#ef4444' : '#fbbf24'}
+                      strokeWidth={Math.max(1.2, fault.thickness * 0.55)}
+                      strokeLinecap="round"
+                      strokeDasharray={fault.blocksDrilling ? 'none' : '2 1'}
+                    />
+                    <text
+                      x={midX}
+                      y={midY - 1.8}
+                      textAnchor="middle"
+                      fill="#fecaca"
+                      fontSize="2.1"
+                      fontWeight="800"
+                    >
+                      ⚠ {fault.label}
+                    </text>
+                  </g>
+                );
+              })}
+
+            {activeParcel.reservoirs
+              .filter((reservoir) => revealedSets.reservoirIds.has(reservoir.id))
+              .map((reservoir) => {
+                const cx = simXToWorldX(reservoir.center.x, vbWidth);
+                const cy = simYToWorldY(reservoir.center.y);
+                const heatRatio =
+                  reservoir.initialHeat > 0
+                    ? Math.max(0.15, reservoir.remainingHeat / reservoir.initialHeat)
+                    : 1;
+                return (
+                  <g
+                    key={reservoir.id}
+                    className="tf-magma-chamber"
+                    filter="url(#liveThermalBloom)"
+                    opacity={0.4 + 0.6 * heatRatio}
+                  >
+                    <ellipse
+                      cx={cx}
+                      cy={cy}
+                      rx={reservoir.radius * 1.15}
+                      ry={reservoir.radius * 0.82}
+                      fill="url(#liveMagmaGlow)"
+                      stroke="#fbbf24"
+                      strokeWidth="0.9"
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 1.0}
+                      textAnchor="middle"
+                      fill="#ffffff"
+                      fontSize="2.4"
+                      fontWeight="900"
+                    >
+                      {Math.round(reservoir.temperature)}°C
+                    </text>
+                  </g>
+                );
+              })}
+
+            {(activeParcel.minerals ?? [])
+              .filter((mineral) => revealedSets.mineralIds.has(mineral.id))
+              .map((mineral) => {
+                const mx = simXToWorldX(mineral.position.x, vbWidth);
+                const my = simYToWorldY(mineral.position.y);
+                return (
+                  <g key={mineral.id} className="tf-mineral-cluster">
+                    <polygon
+                      points={`${mx},${my - 3} ${mx + 2.2},${my + 0.5} ${mx},${my + 2.8} ${mx - 2.2},${my + 0.5}`}
+                      fill="url(#liveCrystalGrad)"
+                      stroke="#e0e7ff"
+                      strokeWidth="0.45"
+                    />
+                    <text
+                      x={mx}
+                      y={my + 5.2}
+                      textAnchor="middle"
+                      fill="#c7d2fe"
+                      fontSize="2.0"
+                      fontWeight="700"
+                    >
+                      {mineral.name}
+                    </text>
+                  </g>
+                );
+              })}
+
+            {/* Completed & Active Producing Boreholes (with bottom-to-top lava fill animation!) */}
+            {allWells
+              .filter((w) => w.status !== 'drilling')
+              .map((well) => {
+                const wellWorldPts = well.path
+                  .map((p) => {
+                    const wp = simPointToWorld(p, vbWidth);
+                    return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                  })
+                  .join(' ');
+                const isActive = well.status === 'active';
+                const lavaProgress = isActive
+                  ? visualLavaMap[well.id] ?? well.lavaFillProgress01 ?? 1
+                  : 0;
+                const fullPath = isActive
+                  ? getFullWellPathWithParent(well, allWells)
+                  : [];
+                const lavaFillPoints = isActive
+                  ? getLavaFillPolylinePoints(fullPath, lavaProgress)
+                  : [];
+                const lavaWorldPts = lavaFillPoints
+                  .map((p) => {
+                    const wp = simPointToWorld(p, vbWidth);
+                    return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                  })
+                  .join(' ');
+                const lavaFrontWorld =
+                  isActive && lavaFillPoints.length > 0 && lavaProgress < 1
+                    ? simPointToWorld(lavaFillPoints[0], vbWidth)
+                    : null;
+
+                const basePipeColor = isActive
+                  ? '#475569'
+                  : well.status === 'blocked'
+                    ? '#ef4444'
+                    : '#64748b';
+                const markerColor =
+                  isActive && lavaProgress >= 1
+                    ? '#fb923c'
+                    : isActive
+                      ? '#fbbf24'
+                      : basePipeColor;
+
+                const branchWorld = well.branchFromPoint
+                  ? simPointToWorld(well.branchFromPoint, vbWidth)
+                  : null;
+                const headWorld = well.path[0] ? simPointToWorld(well.path[0], vbWidth) : null;
+
+                return (
+                  <g key={well.id} className="tf-well-path">
+                    {/* Casing outer shadow */}
+                    <polyline
+                      points={wellWorldPts}
+                      fill="none"
+                      stroke="#0f172a"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      opacity="0.72"
+                    />
+                    {/* Cooled borehole wall */}
+                    <polyline
+                      points={wellWorldPts}
+                      fill="none"
+                      stroke={basePipeColor}
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeDasharray={well.status === 'blocked' ? '2 1.2' : undefined}
+                    />
+                    {/* Bottom-to-top glowing lava fill across full path (including parent stem!) */}
+                    {isActive && lavaFillPoints.length >= 2 && (
+                      <>
+                        <polyline
+                          points={lavaWorldPts}
+                          fill="none"
+                          stroke="#f97316"
+                          strokeWidth="1.75"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className={!isPaused ? 'tf-pipe-erupting tf-lava-column' : 'tf-lava-column'}
+                        />
+                        {!isPaused && (
+                          <polyline
+                            points={lavaWorldPts}
+                            fill="none"
+                            stroke="#fef08a"
+                            strokeWidth="0.75"
+                            strokeLinecap="round"
+                            strokeDasharray="1.8 4.0"
+                            opacity="0.92"
+                          />
+                        )}
+                      </>
+                    )}
+                    {/* Glowing rising lava meniscus front before reaching exit hole */}
+                    {lavaFrontWorld && (
+                      <circle
+                        cx={lavaFrontWorld.x}
+                        cy={lavaFrontWorld.y}
+                        r="1.35"
+                        fill="#fef08a"
+                        stroke="#f97316"
+                        strokeWidth="0.55"
+                        className="tf-spark"
+                      />
+                    )}
+                    {/* Branch collar or wellhead marker */}
+                    {branchWorld ? (
+                      <circle
+                        cx={branchWorld.x}
+                        cy={branchWorld.y}
+                        r="1.35"
+                        fill="#fbbf24"
+                        stroke="#081426"
+                        strokeWidth="0.4"
+                      />
+                    ) : (
+                      headWorld && (
+                        <circle
+                          cx={headWorld.x}
+                          cy={headWorld.y}
+                          r="1.4"
+                          fill={markerColor}
+                          stroke="#081426"
+                          strokeWidth="0.4"
+                        />
+                      )
+                    )}
+                  </g>
+                );
+              })}
+
+            {/* Live In-Progress Drilling Wells (Animated Drill Head + Sparks + Clear Offset Sign) */}
+            {drillingWells.map((well) => {
+              const progress =
+                visualProgressMap[well.id] ?? well.drillProgress01 ?? 0;
+              const drillHead = getDrillHeadStateAtProgress(
+                well.path,
+                activeParcel,
+                progress,
+              );
+              const plannedWorldPts = well.path
+                .map((p) => {
+                  const wp = simPointToWorld(p, vbWidth);
+                  return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                })
+                .join(' ');
+              const completedWorldPts = drillHead.completedPoints
+                .map((p) => {
+                  const wp = simPointToWorld(p, vbWidth);
+                  return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                })
+                .join(' ');
+              const bitWorld = simPointToWorld(drillHead.position, vbWidth);
+
+              const rad = (drillHead.angleDeg * Math.PI) / 180;
+              const worldAngleDeg =
+                (Math.atan2(
+                  Math.sin(rad) * (WORLD_SUBSURFACE_SPAN / SIM_SUBSURFACE_SPAN),
+                  Math.cos(rad) * (worldParcelWidth / 100),
+                ) *
+                  180) /
+                Math.PI;
+
+              // Offset badge >= 13 units horizontally + -4 vertically, flipping side near right edge
+              const flipLeft = bitWorld.x > vbWidth - 42;
+              const dirX = flipLeft ? -1 : 1;
+              const badgeX = Math.max(
+                worldParcelLeft + 6,
+                Math.min(worldParcelRight - 6, bitWorld.x + dirX * 15),
+              );
+              const badgeY = Math.max(
+                WORLD_SURFACE_Y + 3.2,
+                Math.min(WORLD_BOTTOM_Y - 3, bitWorld.y - 4.5),
+              );
+              const leaderStartX = bitWorld.x + dirX * 2.4;
+              const leaderStartY = bitWorld.y - 0.6;
+              const leaderEndX = badgeX - dirX * 7.8;
+
+              return (
+                <g key={`drilling-${well.id}`} className="tf-live-drilling-well">
+                  {/* Faint planned route */}
+                  <polyline
+                    points={plannedWorldPts}
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeWidth="0.9"
+                    strokeDasharray="1.6 1.4"
+                    opacity="0.38"
+                  />
+                  {/* Cut borehole so far */}
+                  {completedWorldPts && (
+                    <polyline
+                      points={completedWorldPts}
+                      fill="none"
+                      stroke="#38bdf8"
+                      strokeWidth="1.65"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  )}
+                  {/* Subtle leader line from drill bit to clear depth sign */}
+                  <line
+                    x1={leaderStartX}
+                    y1={leaderStartY}
+                    x2={leaderEndX}
+                    y2={badgeY}
+                    stroke="#38bdf8"
+                    strokeWidth="0.28"
+                    strokeDasharray="1 0.8"
+                    opacity="0.68"
+                  />
+                  {/* Vibrating / Rotating Drill Head + Rock-Chip Sparks */}
+                  <g
+                    className="tf-drill-head"
+                    transform={`translate(${bitWorld.x}, ${bitWorld.y}) rotate(${worldAngleDeg - 90})`}
+                  >
+                    <g className={isPaused ? '' : 'tf-drill-head-vibrate'}>
+                      <polygon
+                        points="-1.6,-1.8 1.6,-1.8 0,2.5"
+                        fill={drillBitColor}
+                        stroke="#081426"
+                        strokeWidth="0.35"
+                      />
+                      <line x1="-1.2" y1="-0.8" x2="1.0" y2="0.4" stroke="#081426" strokeWidth="0.3" />
+                      <circle cx="-2.1" cy="1.8" r="0.55" fill="#fbbf24" className="tf-spark" />
+                      <circle cx="2.2" cy="1.5" r="0.5" fill="#f97316" className="tf-spark tf-spark-2" />
+                      <circle cx="0.2" cy="3.1" r="0.45" fill="#fef08a" className="tf-spark" />
+                    </g>
+                  </g>
+                  {/* Live depth & progress badge well clear of the drill bit */}
+                  <g className="tf-drill-head-sign" transform={`translate(${badgeX}, ${badgeY})`}>
+                    <rect
+                      x="-8"
+                      y="-2.3"
+                      width="16"
+                      height="4.4"
+                      rx="1.2"
+                      fill="#081426"
+                      stroke="#38bdf8"
+                      strokeWidth="0.35"
+                      opacity="0.94"
+                    />
+                    <text
+                      x="0"
+                      y="0.6"
+                      textAnchor="middle"
+                      fill="#bae6fd"
+                      fontSize="2.0"
+                      fontWeight="900"
+                      fontFamily="ui-monospace, monospace"
+                    >
+                      {drillHead.depthMeters}m·{Math.round(progress * 100)}%
+                    </text>
+                  </g>
+                </g>
+              );
+            })}
+
+            {/* Mid-Pipe Branch Snap Target Indicator */}
+            {branchHoverTarget && (
+              <g
+                className="tf-branch-snap-indicator"
+                transform={`translate(${simXToWorldX(branchHoverTarget.branchFromPoint.x, vbWidth)}, ${simYToWorldY(branchHoverTarget.branchFromPoint.y)})`}
+              >
+                <circle
+                  cx="0"
+                  cy="0"
+                  r="3.1"
+                  fill="rgba(56, 189, 248, 0.22)"
+                  stroke="#fbbf24"
+                  strokeWidth="0.55"
+                  className="tf-branch-pulse"
+                />
+                <circle cx="0" cy="0" r="1.15" fill="#38bdf8" />
+                <rect x="-5.5" y="-5.6" width="11" height="3" rx="0.8" fill="#081426" opacity="0.9" />
+                <text
+                  x="0"
+                  y="-3.5"
+                  textAnchor="middle"
+                  fill="#fbbf24"
+                  fontSize="1.9"
+                  fontWeight="900"
+                >
+                  BRANCH
+                </text>
+              </g>
+            )}
+
+            {/* User Plotted Borehole Preview */}
+            {resolvedPath.length >= 2 && (
+              <g className="tf-planned-borehole">
+                <polyline
+                  points={polylineWorldPoints}
+                  fill="none"
+                  stroke={plotError ? '#ef4444' : '#38bdf8'}
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeDasharray="2.2 1.2"
+                />
+                {resolvedPath.map((pt, idx) => {
+                  const wp = simPointToWorld(pt, vbWidth);
+                  return (
+                    <circle
+                      key={`wp-${idx}`}
+                      cx={wp.x}
+                      cy={wp.y}
+                      r={idx === 0 ? '1.35' : '0.95'}
+                      fill={
+                        idx === 0 && isBranchedStart
+                          ? '#fbbf24'
+                          : idx === resolvedPath.length - 1
+                            ? '#fbbf24'
+                            : '#e0f2fe'
+                      }
+                      stroke="#081426"
+                      strokeWidth="0.35"
+                    />
+                  );
+                })}
+              </g>
+            )}
+
+            {/* Hover Guide Preview Segment */}
+            {hoverPoint &&
+              !scanTargetMode &&
+              resolvedPath.length >= 1 &&
+              hoverPoint.y > SURFACE_Y &&
+              !branchHoverTarget && (
+                <line
+                  x1={simXToWorldX(resolvedPath[resolvedPath.length - 1].x, vbWidth)}
+                  y1={simYToWorldY(resolvedPath[resolvedPath.length - 1].y)}
+                  x2={simXToWorldX(hoverPoint.x, vbWidth)}
+                  y2={simYToWorldY(hoverPoint.y)}
+                  stroke="#7dd3fc"
+                  strokeWidth="0.65"
+                  strokeDasharray="1.5 1.5"
+                  opacity="0.52"
+                />
+              )}
+          </g>
+
+          {/* ==============================================================
+              SURFACE HORIZON ROAD, BUILDINGS, EXIT VAT, DEPOT, RIG, VEHICLES
+              ============================================================== */}
+
+          {/* Full-Span Edge-to-Edge Surface Road connecting West Exchange <-> Parcel <-> East Exchange */}
+          <rect x="0" y="15.8" width={vbWidth} height="1.9" fill="url(#liveRoadGrad)" />
+          <line
+            x1="2"
+            y1="16.75"
+            x2={vbWidth - 2}
+            y2="16.75"
+            stroke="#fbbf24"
+            strokeWidth="0.25"
+            strokeDasharray="2.2 1.8"
+            opacity="0.6"
+          />
+
+          {/* Selectable Surface Entry Pads */}
+          {SURFACE_PADS.map((pad) => {
+            const padWorldX = simXToWorldX(pad.x, vbWidth);
+            const isActivePad = !isBranchedStart && Math.abs(rigX - pad.x) < 6;
+            return (
+              <g
+                key={pad.id}
+                className="tf-world-clickable"
+                onPointerDown={(ev) => {
+                  ev.stopPropagation();
+                  handleSelectSurfacePad(pad.x);
+                }}
+              >
+                <rect
+                  x={padWorldX - 3.6}
+                  y={WORLD_SURFACE_Y - 0.9}
+                  width="7.2"
+                  height="1.9"
+                  rx="0.5"
+                  fill={isActivePad ? '#f59e0b' : '#334155'}
+                  stroke={isActivePad ? '#fef08a' : '#64748b'}
+                  strokeWidth="0.32"
+                />
+              </g>
+            );
+          })}
+
+          {/* LEFT (x=7.5): WEST RIM EXCHANGE BUILDING + TURMOIL VEHICLE WHEEL */}
+          <g
+            className="tf-market-exchange tf-market-exchange--west"
+            transform={`translate(${WEST_EXCHANGE_WORLD_X}, 0)`}
+          >
+            <g
+              className="tf-world-clickable"
+              onPointerDown={(ev) => {
+                ev.stopPropagation();
+                if (scanTargetMode) {
+                  dispatchScanAt(westHub.x, false);
+                } else {
+                  onSetDispatchPolicy?.('west');
+                }
+              }}
+            >
+              {/* Active target highlight */}
+              {(westAllocation > 0 ||
+                (autoTargetSide === 'west' && activePlant.dispatchPolicy !== 'hold')) && (
+                <rect
+                  x="-6.2"
+                  y="4.5"
+                  width="12.4"
+                  height="13.2"
+                  rx="1.5"
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth="0.45"
+                  strokeDasharray="1.5 1"
+                  opacity="0.85"
+                />
+              )}
+              {/* Trading tower & substation */}
+              <rect x="-4.8" y="8" width="9.6" height="9.5" rx="0.9" fill="#162d4e" stroke="#38bdf8" strokeWidth="0.45" />
+              <rect x="-3.4" y="6.2" width="6.8" height="2" rx="0.4" fill="#0f213a" stroke="#38bdf8" strokeWidth="0.3" />
+              <line x1="0" y1="6.2" x2="0" y2="3.8" stroke="#bae6fd" strokeWidth="0.4" />
+              <circle cx="0" cy="3.5" r="0.65" fill="#38bdf8" />
+              {/* Windows */}
+              <rect x="-3.5" y="10.2" width="2.4" height="2" rx="0.3" fill="#38bdf8" opacity="0.7" />
+              <rect x="1.1" y="10.2" width="2.4" height="2" rx="0.3" fill="#fbbf24" opacity="0.7" />
+              <rect x="-1.8" y="13.8" width="3.6" height="3.7" rx="0.3" fill="#081426" />
+              {/* Live Price Tag & Trend Arrow */}
+              <rect x="-5.4" y="0.6" width="10.8" height="4.2" rx="1.1" fill="#081426" stroke="#38bdf8" strokeWidth="0.38" />
+              <text
+                x="0"
+                y="2.4"
+                textAnchor="middle"
+                fill="#94a3b8"
+                fontSize="1.65"
+                fontWeight="800"
+              >
+                WEST
+              </text>
+              <text
+                x="0"
+                y="4.2"
+                textAnchor="middle"
+                fill={trendColor(westHub.priceTrend)}
+                fontSize="2.2"
+                fontWeight="900"
+                fontFamily="ui-monospace, monospace"
+              >
+                ${Math.round(westHub.currentPricePerMWh)} {trendArrow(westHub.priceTrend)}
+              </text>
+            </g>
+
+            {/* Turmoil Vehicle Allocation Wheel right on West Exchange */}
+            {renderExchangeWheelSvg('west', westAllocation, '#38bdf8')}
+          </g>
+
+          {/* RIGHT (x=vbWidth - 7.5): EAST BASIN EXCHANGE BUILDING + TURMOIL VEHICLE WHEEL */}
+          <g
+            className="tf-market-exchange tf-market-exchange--east"
+            transform={`translate(${eastExchangeWorldX}, 0)`}
+          >
+            <g
+              className="tf-world-clickable"
+              onPointerDown={(ev) => {
+                ev.stopPropagation();
+                if (scanTargetMode) {
+                  dispatchScanAt(eastHub.x, false);
+                } else {
+                  onSetDispatchPolicy?.('east');
+                }
+              }}
+            >
+              {(eastAllocation > 0 ||
+                (autoTargetSide === 'east' && activePlant.dispatchPolicy !== 'hold')) && (
+                <rect
+                  x="-6.2"
+                  y="4.5"
+                  width="12.4"
+                  height="13.2"
+                  rx="1.5"
+                  fill="none"
+                  stroke="#f59e0b"
+                  strokeWidth="0.45"
+                  strokeDasharray="1.5 1"
+                  opacity="0.85"
+                />
+              )}
+              <rect x="-4.8" y="8" width="9.6" height="9.5" rx="0.9" fill="#1e293b" stroke="#f59e0b" strokeWidth="0.45" />
+              <rect x="-3.4" y="6.2" width="6.8" height="2" rx="0.4" fill="#0f213a" stroke="#f59e0b" strokeWidth="0.3" />
+              <line x1="0" y1="6.2" x2="0" y2="3.8" stroke="#fde68a" strokeWidth="0.4" />
+              <circle cx="0" cy="3.5" r="0.65" fill="#fbbf24" />
+              <rect x="-3.5" y="10.2" width="2.4" height="2" rx="0.3" fill="#fb923c" opacity="0.8" />
+              <rect x="1.1" y="10.2" width="2.4" height="2" rx="0.3" fill="#fbbf24" opacity="0.7" />
+              <rect x="-1.8" y="13.8" width="3.6" height="3.7" rx="0.3" fill="#081426" />
+              <rect x="-5.4" y="0.6" width="10.8" height="4.2" rx="1.1" fill="#081426" stroke="#f59e0b" strokeWidth="0.38" />
+              <text
+                x="0"
+                y="2.4"
+                textAnchor="middle"
+                fill="#94a3b8"
+                fontSize="1.65"
+                fontWeight="800"
+              >
+                EAST
+              </text>
+              <text
+                x="0"
+                y="4.2"
+                textAnchor="middle"
+                fill={trendColor(eastHub.priceTrend)}
+                fontSize="2.2"
+                fontWeight="900"
+                fontFamily="ui-monospace, monospace"
+              >
+                ${Math.round(eastHub.currentPricePerMWh)} {trendArrow(eastHub.priceTrend)}
+              </text>
+            </g>
+
+            {/* Turmoil Vehicle Allocation Wheel right on East Exchange */}
+            {renderExchangeWheelSvg('east', eastAllocation, '#f59e0b')}
+          </g>
+
+          {/* CENTER-LEFT: LOCAL DEPOT SILO + LOADING DOCK */}
+          <g className="tf-thermal-depot-silo" transform={`translate(${depotWorldX}, 0)`}>
+            {/* Low surface manifold pipe to depot loading zone */}
+            <line
+              x1="3.6"
+              y1="16.4"
+              x2={simXToWorldX(activePlant.depotX, vbWidth) - depotWorldX}
+              y2="16.4"
+              stroke="#f97316"
+              strokeWidth="0.5"
+              opacity="0.75"
+            />
+            <rect x="3.9" y="13.8" width="1.6" height="3.7" rx="0.3" fill="#334155" stroke="#fbbf24" strokeWidth="0.25" />
+
+            {/* Silo body */}
+            <rect
+              x="-3.6"
+              y="6.2"
+              width="7.2"
+              height="11.3"
+              rx="1.2"
+              fill="#0f213a"
+              stroke={isDepotOverflowing ? '#ef4444' : '#f97316'}
+              strokeWidth={isDepotOverflowing ? '0.6' : '0.45'}
+            />
+            {/* Animated glowing orange fill bar */}
+            {depotFill01 > 0.01 && (
+              <rect
+                x="-2.8"
+                y={16.8 - depotFill01 * 9.6}
+                width="5.6"
+                height={depotFill01 * 9.6}
+                rx="0.6"
+                fill="url(#depotFillGrad)"
+              />
+            )}
+            <line x1="-2.8" y1="10" x2="2.8" y2="10" stroke="#081426" strokeWidth="0.25" opacity="0.55" />
+            <line x1="-2.8" y1="13.4" x2="2.8" y2="13.4" stroke="#081426" strokeWidth="0.25" opacity="0.55" />
+            {/* TH / capacity badge */}
+            <rect
+              x="-6.4"
+              y="1.6"
+              width="12.8"
+              height="3.8"
+              rx="1"
+              fill="#081426"
+              stroke={isDepotOverflowing ? '#ef4444' : '#f97316'}
+              strokeWidth="0.35"
+            />
+            <text
+              x="0"
+              y="3.3"
+              textAnchor="middle"
+              fill={isDepotOverflowing ? '#fecaca' : '#fed7aa'}
+              fontSize="1.6"
+              fontWeight="800"
+            >
+              {isDepotOverflowing ? '⚠ FULL!' : `DEPOT L${activePlant.depotLevel}`}
+            </text>
+            <text
+              x="0"
+              y="4.85"
+              textAnchor="middle"
+              fill="#ffffff"
+              fontSize="1.85"
+              fontWeight="900"
+              fontFamily="ui-monospace, monospace"
+            >
+              {Math.round(depotStoredTH)}/{Math.round(depotCapacityTH)}
+            </text>
+          </g>
+
+          {/* DRILL EXIT HOLE BUFFER VAT (anchored to wellheadX) */}
+          <g className="tf-wellhead-buffer-vat">
+            {/* Collar & riser manifold connecting wellheadX to Buffer Vat */}
+            <path
+              d={`M ${wellheadWorldX} ${WORLD_SURFACE_Y} L ${wellheadWorldX} 14.8 L ${vatWorldX} 14.8`}
+              fill="none"
+              stroke="#fb923c"
+              strokeWidth="0.65"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <circle
+              cx={wellheadWorldX}
+              cy={WORLD_SURFACE_Y - 0.3}
+              r="1.1"
+              fill={wellheadBufferTH > 0 ? '#fbbf24' : '#64748b'}
+              stroke="#081426"
+              strokeWidth="0.35"
+            />
+            <g transform={`translate(${vatWorldX}, 0)`}>
+              {/* Vat cylinder */}
+              <rect
+                x="-3.1"
+                y="7.8"
+                width="6.2"
+                height="9.6"
+                rx="1.1"
+                fill="#0f213a"
+                stroke={isWellheadOverflowing ? '#ef4444' : '#fbbf24'}
+                strokeWidth={isWellheadOverflowing ? '0.55' : '0.42'}
+              />
+              {wellheadFill01 > 0.01 && (
+                <rect
+                  x="-2.4"
+                  y={16.7 - wellheadFill01 * 8.1}
+                  width="4.8"
+                  height={wellheadFill01 * 8.1}
+                  rx="0.6"
+                  fill="url(#exitVatFillGrad)"
+                />
+              )}
+              <line x1="-2.4" y1="11.2" x2="2.4" y2="11.2" stroke="#081426" strokeWidth="0.22" opacity="0.55" />
+              <line x1="-2.4" y1="14.0" x2="2.4" y2="14.0" stroke="#081426" strokeWidth="0.22" opacity="0.55" />
+              {/* Exit Buffer Readout */}
+              <rect
+                x="-5.8"
+                y="2.9"
+                width="11.6"
+                height="3.8"
+                rx="0.95"
+                fill="#081426"
+                stroke={isWellheadOverflowing ? '#ef4444' : '#fbbf24'}
+                strokeWidth="0.34"
+              />
+              <text
+                x="0"
+                y="4.5"
+                textAnchor="middle"
+                fill={isWellheadOverflowing ? '#fecaca' : '#fde68a'}
+                fontSize="1.5"
+                fontWeight="800"
+              >
+                {isWellheadOverflowing ? 'EXIT FULL!' : 'EXIT VAT'}
+              </text>
+              <text
+                x="0"
+                y="6.05"
+                textAnchor="middle"
+                fill="#ffffff"
+                fontSize="1.8"
+                fontWeight="900"
+                fontFamily="ui-monospace, monospace"
+              >
+                {Math.round(wellheadBufferTH)}/{Math.round(wellheadCapacityTH)}
+              </text>
+            </g>
+          </g>
+
+          {/* DRILLING RIG DERRICK (tracks active rigWorldX, compact footprint) */}
+          <g className="tf-surface-rig" transform={`translate(${rigWorldX - 4.0}, 4.8)`}>
+            <polygon
+              points="3.2,12.7 1,1.2 5.4,1.2"
+              fill="#94a3b8"
+              stroke="#1e293b"
+              strokeWidth="0.35"
+            />
+            <line x1="1.6" y1="5" x2="4.8" y2="5" stroke="#1e293b" strokeWidth="0.32" />
+            <line x1="2.1" y1="9" x2="4.3" y2="9" stroke="#1e293b" strokeWidth="0.32" />
+            <rect
+              x="4.8"
+              y="7.4"
+              width="3.8"
+              height="4.6"
+              rx="0.6"
+              fill="#e2e8f0"
+              stroke="#334155"
+              strokeWidth="0.32"
+            />
+            <rect x="5.6" y="8.4" width="2.2" height="1.8" rx="0.3" fill="#38bdf8" />
+            {/* Tracks */}
+            <rect x="0.3" y="11.8" width="8.4" height="1.4" rx="0.6" fill="#0f172a" stroke="#64748b" strokeWidth="0.28" />
+            {drillingWells.length > 0 && (
+              <circle cx="3.2" cy="1.1" r="0.85" fill="#fbbf24" className="tf-spark" />
+            )}
+          </g>
+
+          {/* TRANSPORT VEHICLES (plant.rovers) driving along surface road */}
+          {activePlant.rovers.map((rover: TransportRoverEntity, idx: number) => {
+            const laneY = 14.5 + (idx % 2) * 0.45;
+            const roverWorldX = roverSimXToWorldX(rover.x, vbWidth, westHub.x, eastHub.x);
+            const hasCargo = rover.cargoTH > 0;
+            const facingRight =
+              rover.state === 'outbound'
+                ? activePlant.markets[rover.targetSide].x >= rover.x
+                : rover.state === 'to_depot_store' || rover.state === 'to_depot_load'
+                  ? activePlant.depotX >= rover.x
+                  : wellheadX >= rover.x;
+            const beaconColor = dutyBadgeColor(rover.duty);
+
+            return (
+              <g
+                key={rover.id}
+                className="tf-surface-rover"
+                transform={`translate(${roverWorldX}, ${laneY})`}
+              >
+                <g transform={facingRight ? undefined : 'scale(-1, 1)'}>
+                  {/* Cargo bay */}
+                  <rect
+                    x="-3.2"
+                    y="-1.1"
+                    width="3.4"
+                    height="2.1"
+                    rx="0.4"
+                    fill="#334155"
+                    stroke="#94a3b8"
+                    strokeWidth="0.25"
+                  />
+                  {/* Glowing orange thermal canister when carrying cargo */}
+                  {hasCargo && (
+                    <rect
+                      x="-2.8"
+                      y="-1.8"
+                      width="2.6"
+                      height="1.2"
+                      rx="0.35"
+                      fill="#f97316"
+                      stroke="#fef08a"
+                      strokeWidth="0.25"
+                    />
+                  )}
+                  {/* Cab */}
+                  <rect
+                    x="0.2"
+                    y="-1.5"
+                    width="2.4"
+                    height="2.5"
+                    rx="0.5"
+                    fill="#f59e0b"
+                    stroke="#fef3c7"
+                    strokeWidth="0.25"
+                  />
+                  <rect x="1.2" y="-1.1" width="1.1" height="1" rx="0.2" fill="#0f172a" />
+                  {/* Duty beacon */}
+                  <circle cx="0.9" cy="-1.75" r="0.42" fill={beaconColor} />
+                  {/* Round Wheels */}
+                  <circle cx="-1.9" cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
+                  <circle cx="1.5" cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
+                </g>
+              </g>
+            );
+          })}
+
+          {/* SCAN CARS (plant.scanCars) driving/scanning/patrolling */}
+          {activePlant.scanCars.map((car: ScanCarEntity) => (
+            <g
+              key={car.id}
+              className="tf-surface-scan-car"
+              transform={`translate(${simXToWorldX(car.x, vbWidth)}, 13.8)`}
+            >
+              <g transform={car.patrolDir >= 0 ? undefined : 'scale(-1, 1)'}>
+                <rect
+                  x="-3.2"
+                  y="-0.6"
+                  width="6.4"
+                  height="2.1"
+                  rx="0.6"
+                  fill="#0284c7"
+                  stroke="#bae6fd"
+                  strokeWidth="0.28"
+                />
+                <rect x="0.4" y="-1.4" width="2.1" height="1.2" rx="0.3" fill="#e0f2fe" />
+                <path d="M -2.2 -0.6 L -1.2 -2 L -0.2 -0.6" fill="none" stroke="#fbbf24" strokeWidth="0.35" />
+                <circle
+                  cx="-1.2"
+                  cy="-2.1"
+                  r="0.5"
+                  fill={car.state === 'scanning' ? '#4ade80' : '#38bdf8'}
+                />
+                <circle cx="-1.8" cy="1.75" r="0.6" fill="#0f172a" stroke="#94a3b8" strokeWidth="0.24" />
+                <circle cx="1.8" cy="1.75" r="0.6" fill="#0f172a" stroke="#94a3b8" strokeWidth="0.24" />
+              </g>
+            </g>
+          ))}
+
+          {/* Floating +$ Revenue Popups on Rover Arrival */}
+          {cashPopups.map((pop) => {
+            const popX =
+              pop.side === 'west' ? WEST_EXCHANGE_WORLD_X : eastExchangeWorldX;
+            return (
+              <g
+                key={pop.id}
+                transform={`translate(${popX}, 6.5)`}
+              >
+                <g className="tf-cash-pop">
+                  <rect
+                    x="-4.8"
+                    y="-2.4"
+                    width="9.6"
+                    height="3.2"
+                    rx="1"
+                    fill="#14532d"
+                    stroke="#4ade80"
+                    strokeWidth="0.3"
+                  />
+                  <text
+                    x="0"
+                    y="-0.1"
+                    textAnchor="middle"
+                    fill="#4ade80"
+                    fontSize="2.2"
+                    fontWeight="900"
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {pop.label}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </section>
+  );
+}

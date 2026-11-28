@@ -1,6 +1,10 @@
 import { SIMULATION_DEFAULTS, ZEPHYR_7_CONFIG } from '../simulation/constants';
 import { getPlanetConfig } from '../simulation/planets';
-import { createInitialPlantChainState } from '../simulation/update';
+import {
+  createInitialPlantChainState,
+  reconcileRoverDuties,
+  resolveWellheadX,
+} from '../simulation/update';
 import { createRoundSession, type RoundSession, ZERO_DEPLETION } from './session';
 import { GAME_SESSION_SCHEMA_VERSION, type RoundPhase, type SaveSlotInfo } from './types';
 
@@ -80,23 +84,106 @@ export function loadSession(
     const roundDurationSeconds =
       raw.roundDurationSeconds ?? planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
 
+    const initialDepotLevel =
+      typeof raw.depotLevel === 'number' && raw.depotLevel >= 1
+        ? Math.floor(raw.depotLevel)
+        : typeof raw.plant?.depotLevel === 'number' && raw.plant.depotLevel >= 1
+          ? Math.floor(raw.plant.depotLevel)
+          : 1;
+    const initialRoverLevel =
+      typeof raw.roverCapacityLevel === 'number' && raw.roverCapacityLevel >= 1
+        ? Math.floor(raw.roverCapacityLevel)
+        : typeof raw.plant?.roverCapacityLevel === 'number' && raw.plant.roverCapacityLevel >= 1
+          ? Math.floor(raw.plant.roverCapacityLevel)
+          : 1;
+
+    const wells = Array.isArray(raw.wells) ? raw.wells : [];
+    const rawAllocations = raw.plant?.marketAllocations ?? raw.marketAllocations;
+    const marketAllocations = {
+      west:
+        typeof rawAllocations?.west === 'number' && Number.isFinite(rawAllocations.west)
+          ? Math.max(0, Math.floor(rawAllocations.west))
+          : 0,
+      east:
+        typeof rawAllocations?.east === 'number' && Number.isFinite(rawAllocations.east)
+          ? Math.max(0, Math.floor(rawAllocations.east))
+          : 0,
+    };
+
+    const initialPlant = createInitialPlantChainState({
+      pipeType: raw.pipeType ?? 'basic',
+      networkLength: raw.networkLength ?? 0,
+      storageCapacityTH: raw.storageCapacity ?? defaults.storageCapacity,
+      wellheadCapacityTH:
+        typeof raw.plant?.wellheadCapacityTH === 'number' && raw.plant.wellheadCapacityTH > 0
+          ? raw.plant.wellheadCapacityTH
+          : SIMULATION_DEFAULTS.wellheadCapacityTH,
+      wellheadX: resolveWellheadX(wells, raw.plant?.wellheadX),
+      marketAllocations,
+      returnLoopActive: raw.returnFluidLoopActive ?? true,
+      roundDurationSeconds,
+      depotLevel: initialDepotLevel,
+      roverCapacityLevel: initialRoverLevel,
+    });
+
+    const rawRovers =
+      Array.isArray(raw.plant?.rovers) && raw.plant.rovers.length > 0
+        ? raw.plant.rovers
+        : Array.isArray(raw.rovers) && raw.rovers.length > 0
+          ? raw.rovers
+          : initialPlant.rovers;
+    const normalizedRovers = reconcileRoverDuties(rawRovers, marketAllocations);
+
     const plant = raw.plant
       ? {
-          ...createInitialPlantChainState({
-            pipeType: raw.pipeType ?? 'basic',
-            networkLength: raw.networkLength ?? 0,
-            storageCapacityTH: raw.storageCapacity ?? defaults.storageCapacity,
-            roundDurationSeconds,
-          }),
+          ...initialPlant,
           ...raw.plant,
+          depotLevel:
+            typeof raw.plant.depotLevel === 'number' && raw.plant.depotLevel >= 1
+              ? Math.floor(raw.plant.depotLevel)
+              : initialPlant.depotLevel,
+          roverCapacityLevel:
+            typeof raw.plant.roverCapacityLevel === 'number' && raw.plant.roverCapacityLevel >= 1
+              ? Math.floor(raw.plant.roverCapacityLevel)
+              : initialPlant.roverCapacityLevel,
+          dispatchPolicy: raw.plant.dispatchPolicy ?? initialPlant.dispatchPolicy,
+          markets:
+            raw.plant.markets?.west && raw.plant.markets?.east
+              ? raw.plant.markets
+              : initialPlant.markets,
+          rovers: normalizedRovers,
+          scanCars: Array.isArray(raw.plant.scanCars)
+            ? raw.plant.scanCars
+            : Array.isArray(raw.scanCars)
+              ? raw.scanCars
+              : initialPlant.scanCars,
+          depotX: typeof raw.plant.depotX === 'number' ? raw.plant.depotX : initialPlant.depotX,
+          wellheadBufferTH:
+            typeof raw.plant.wellheadBufferTH === 'number' &&
+            Number.isFinite(raw.plant.wellheadBufferTH)
+              ? Math.max(0, raw.plant.wellheadBufferTH)
+              : initialPlant.wellheadBufferTH,
+          wellheadCapacityTH:
+            typeof raw.plant.wellheadCapacityTH === 'number' && raw.plant.wellheadCapacityTH > 0
+              ? raw.plant.wellheadCapacityTH
+              : initialPlant.wellheadCapacityTH,
+          wellheadX:
+            typeof raw.plant.wellheadX === 'number' && Number.isFinite(raw.plant.wellheadX)
+              ? raw.plant.wellheadX
+              : initialPlant.wellheadX,
+          marketAllocations,
+          overflowTH: typeof raw.plant.overflowTH === 'number' ? raw.plant.overflowTH : 0,
         }
-      : createInitialPlantChainState({
-          pipeType: raw.pipeType ?? 'basic',
-          networkLength: raw.networkLength ?? 0,
-          storageCapacityTH: raw.storageCapacity ?? defaults.storageCapacity,
-          returnLoopActive: raw.returnFluidLoopActive ?? true,
-          roundDurationSeconds,
-        });
+      : initialPlant;
+
+    const assignedParcelByCompany =
+      raw.assignedParcelByCompany && typeof raw.assignedParcelByCompany === 'object'
+        ? raw.assignedParcelByCompany
+        : {};
+    const companyParcels =
+      raw.companyParcels && typeof raw.companyParcels === 'object'
+        ? raw.companyParcels
+        : {};
 
     return {
       ...defaults,
@@ -109,17 +196,25 @@ export function loadSession(
       auctions,
       selectedParcelId: raw.selectedParcelId ?? raw.auction.parcelId ?? defaults.selectedParcelId,
       ownedParcelIds,
+      companyParcels,
+      assignedParcelByCompany,
       surveys: Array.isArray(raw.surveys) ? raw.surveys : [],
       echoScans: Array.isArray(raw.echoScans) ? raw.echoScans : [],
       surveyResults: Array.isArray(raw.surveyResults) ? raw.surveyResults : [],
       roverScans: Array.isArray(raw.roverScans) ? raw.roverScans : [],
-      wells: Array.isArray(raw.wells) ? raw.wells : [],
+      wells,
       drillPath: Array.isArray(raw.drillPath) ? raw.drillPath : [],
       drillSnapToLayer: raw.drillSnapToLayer ?? false,
       drillSpeedLevel:
         typeof raw.drillSpeedLevel === 'number' && raw.drillSpeedLevel >= 1
           ? Math.floor(raw.drillSpeedLevel)
           : 1,
+      scanCars: plant.scanCars,
+      rovers: plant.rovers,
+      markets: plant.markets,
+      marketAllocations: plant.marketAllocations,
+      depotLevel: plant.depotLevel,
+      roverCapacityLevel: plant.roverCapacityLevel,
       discoveredReservoirIds: Array.isArray(raw.discoveredReservoirIds) ? raw.discoveredReservoirIds : [],
       costs: { ...defaults.costs, ...raw.costs },
       upgrades: { ...defaults.upgrades, ...raw.upgrades },

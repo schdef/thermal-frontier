@@ -2,6 +2,7 @@ import {
   adjustBidStep,
   advanceAuction,
   createAuctionSet,
+  finalizeCompanyParcelAssignments,
   getAvailableCash,
   placeBidInAuctionSet,
   settleAuction,
@@ -9,14 +10,18 @@ import {
   withdrawBidFromAuctionSet,
 } from '../simulation/auction';
 import {
+  DEPOT_UPGRADE_TIERS,
   DRILL_UPGRADE_TIERS,
   RIVAL_COMPANIES,
+  ROVER_FLEET_COSTS,
+  ROVER_UPGRADE_TIERS,
   SIMULATION_DEFAULTS,
   ZEPHYR_7_CONFIG,
 } from '../simulation/constants';
 import {
   addWaypoint,
   clearWaypoints,
+  createLiveWellOrder,
   executeWellDrilling,
   getDrillSpeedTier,
   performUndergroundEchoScan,
@@ -33,6 +38,9 @@ import { settleGameState, type SettlementResult } from '../simulation/settlement
 import { performSurfaceScan, performSurvey } from '../simulation/survey';
 import type {
   AuctionState,
+  BidderId,
+  DispatchPolicy,
+  MarketExchangeSide,
   Parcel,
   PipeTypeId,
   PlanetConfig,
@@ -42,11 +50,20 @@ import type {
   Reservoir,
   ResourceDepletion,
   RoverScanResult,
+  ScanCarEntity,
   SurveyResult,
   SurveyScanRecord,
   WellRecord,
 } from '../simulation/types';
-import { createInitialPlantChainState, updateSimulation } from '../simulation/update';
+import {
+  createInitialPlantChainState,
+  createTransportRover,
+  getDepotUpgradeTier,
+  getRoverUpgradeTier,
+  reconcileRoverDuties,
+  resolveWellheadX,
+  updateSimulation,
+} from '../simulation/update';
 import {
   GAME_SESSION_SCHEMA_VERSION,
   type GameState,
@@ -182,6 +199,8 @@ export function createRoundSession(
     selectedParcelId,
     ownedParcelIds: [],
     ownedParcelId: undefined,
+    companyParcels: {},
+    assignedParcelByCompany: {},
     surveys: [],
     echoScans: [],
     surveyResults: [],
@@ -190,6 +209,12 @@ export function createRoundSession(
     drillPath: [],
     drillSnapToLayer: false,
     drillSpeedLevel: 1,
+    scanCars: plant.scanCars,
+    rovers: plant.rovers,
+    markets: plant.markets,
+    marketAllocations: plant.marketAllocations,
+    depotLevel: plant.depotLevel,
+    roverCapacityLevel: plant.roverCapacityLevel,
     discoveredReservoirIds: [],
     activeReservoir: undefined,
     startingHeat: 0,
@@ -255,6 +280,62 @@ export function continueGame(savedSession: RoundSession): RoundSession {
 
 export function resetGame(seed = 42, options?: SessionOptions): RoundSession {
   return startNewGame(seed, options);
+}
+
+/** Add testing/sandbox credits without distorting round sales revenue or profit. */
+export function addTestCredits(
+  session: RoundSession,
+  amount = 1_000_000,
+): RoundSession {
+  if (!Number.isFinite(amount) || amount <= 0) return session;
+  const grantAmount = Math.round(amount * 100) / 100;
+  const nextCash = Math.round((session.cash + grantAmount) * 100) / 100;
+  const nextStartingCash = Math.round((session.startingCash + grantAmount) * 100) / 100;
+
+  const ledger = appendLedger(
+    session.ledger,
+    'revenue',
+    'grant',
+    grantAmount,
+    nextCash,
+    `Testing grant (+$${grantAmount.toLocaleString('en-US')})`,
+    session.elapsedSeconds,
+  );
+
+  let nextAuctions = session.auctions;
+  let nextAuction = session.auction;
+  if (session.phase === 'auction' && session.auctions) {
+    const available = getAvailableCash(session.auctions, nextCash, 'player');
+    const updated: Record<string, AuctionState> = {};
+    let changed = false;
+    for (const [id, auc] of Object.entries(session.auctions)) {
+      if (auc.status === 'open') {
+        updated[id] = { ...auc, playerBudget: available };
+        changed = true;
+      } else {
+        updated[id] = auc;
+      }
+    }
+    if (changed) {
+      nextAuctions = updated;
+      const selectedId = session.selectedParcelId ?? session.auction?.parcelId;
+      if (selectedId && updated[selectedId]) {
+        nextAuction = updated[selectedId];
+      } else if (session.auction?.status === 'open') {
+        nextAuction = { ...session.auction, playerBudget: available };
+      }
+    }
+  }
+
+  return {
+    ...session,
+    cash: nextCash,
+    startingCash: nextStartingCash,
+    ledger,
+    auctions: nextAuctions,
+    auction: nextAuction,
+    notice: `Testing grant: +$${grantAmount.toLocaleString('en-US')} credits added.`,
+  };
 }
 
 export function launchPlanetSession(session: RoundSession): RoundSession {
@@ -327,6 +408,17 @@ export function submitBid(
   parcelId?: string,
 ): RoundSession {
   if (session.phase !== 'auction') return session;
+
+  if (
+    session.ownedParcelIds.length >= SIMULATION_DEFAULTS.maxParcelsPerCompany ||
+    Boolean(session.ownedParcelId)
+  ) {
+    return {
+      ...session,
+      notice: 'You already secured your parcel for this round.',
+    };
+  }
+
   const targetId = parcelId ?? session.selectedParcelId ?? session.auction.parcelId;
 
   // Sync any direct mutation on session.auction into auctions map
@@ -417,11 +509,13 @@ export function proceedToSurvey(session: RoundSession): RoundSession {
     };
   }
 
-  // Close remaining open auctions cleanly when advancing early
-  const closedAuctions: Record<string, AuctionState> = {};
-  for (const [id, auc] of Object.entries(settled.auctions)) {
-    closedAuctions[id] = auc.status === 'open' ? settleAuction(auc) : auc;
-  }
+  // Close remaining open auctions cleanly with 1 parcel per company when advancing early
+  const closedAuctions = finalizeCompanyParcelAssignments(
+    settled.auctions,
+    settled.parcels,
+    settled.seed,
+  );
+  const { assignedParcelByCompany, companyParcels } = buildCompanyParcelMaps(closedAuctions);
 
   const parcel = settled.parcels.find((p) => p.id === ownedId);
   const stability = computeParcelStabilityBaseline(parcel);
@@ -431,6 +525,8 @@ export function proceedToSurvey(session: RoundSession): RoundSession {
     phase: 'survey',
     selectedParcelId: ownedId,
     ownedParcelId: ownedId,
+    companyParcels,
+    assignedParcelByCompany,
     auctions: closedAuctions,
     auction: closedAuctions[ownedId] ?? settled.auction,
     resourceDepletion: {
@@ -439,6 +535,81 @@ export function proceedToSurvey(session: RoundSession): RoundSession {
       stableGroundDepletionPercent: Math.max(0, 100 - stability),
     },
     notice: `${parcel?.name ?? ownedId} secured. Scan the surface before drilling.`,
+  };
+}
+
+/** Transition cleanly into unified Live Operations (`phase: 'operate'`) from auction, survey, or drill. */
+export function proceedToOperations(session: RoundSession): RoundSession {
+  if (session.phase === 'operate' || session.phase === 'production') {
+    return {
+      ...session,
+      phase: 'operate',
+      isPaused: false,
+      plant: {
+        ...session.plant,
+        operatingState: session.plant.operatingState === 'depleted' ? 'depleted' : 'running',
+      },
+    };
+  }
+
+  let working = session;
+  let closedAuctions = working.auctions;
+  if (working.phase === 'auction') {
+    working = resolveAuctions(working);
+    const ownedIdCheck = working.ownedParcelId ?? working.ownedParcelIds[0];
+    if (!ownedIdCheck) {
+      return {
+        ...working,
+        notice: 'Win at least one parcel in the auction before starting live operations.',
+      };
+    }
+    closedAuctions = finalizeCompanyParcelAssignments(
+      working.auctions,
+      working.parcels,
+      working.seed,
+    );
+  }
+
+  const ownedId = working.ownedParcelId ?? working.ownedParcelIds[0];
+  if (!ownedId) {
+    return {
+      ...working,
+      notice: 'Acquire a parcel before starting live operations.',
+    };
+  }
+
+  const { assignedParcelByCompany, companyParcels } = buildCompanyParcelMaps(closedAuctions);
+  const parcel = working.parcels.find((p) => p.id === ownedId);
+  const stability = computeParcelStabilityBaseline(parcel);
+
+  return {
+    ...working,
+    phase: 'operate',
+    isPaused: false,
+    selectedParcelId: ownedId,
+    ownedParcelId: ownedId,
+    companyParcels:
+      Object.keys(companyParcels).length > 0 ? companyParcels : working.companyParcels,
+    assignedParcelByCompany:
+      Object.keys(assignedParcelByCompany).length > 0
+        ? assignedParcelByCompany
+        : working.assignedParcelByCompany,
+    auctions: closedAuctions,
+    auction: closedAuctions[ownedId] ?? working.auction,
+    drillPath:
+      working.drillPath.length > 0
+        ? working.drillPath
+        : [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }],
+    resourceDepletion: {
+      ...working.resourceDepletion,
+      stableGroundRemainingPercent: stability,
+      stableGroundDepletionPercent: Math.max(0, 100 - stability),
+    },
+    plant: {
+      ...working.plant,
+      operatingState: working.plant.operatingState === 'depleted' ? 'depleted' : 'running',
+    },
+    notice: `${parcel?.name ?? ownedId} live operations active. Scan, drill, and haul to West/East exchanges.`,
   };
 }
 
@@ -456,18 +627,41 @@ export function retryAuction(session: RoundSession): RoundSession {
     auctions: freshAuctions,
     auction: firstId ? freshAuctions[firstId] : session.auction,
     selectedParcelId: firstId,
+    companyParcels: {},
+    assignedParcelByCompany: {},
     notice: 'New auction round opened across all 6 parcels.',
   };
 }
 
+function buildCompanyParcelMaps(auctions: Record<string, AuctionState>): {
+  assignedParcelByCompany: Record<BidderId, string>;
+  companyParcels: Record<BidderId, string[]>;
+} {
+  const assignedParcelByCompany: Record<BidderId, string> = {};
+  const companyParcels: Record<BidderId, string[]> = {};
+  for (const [parcelId, auc] of Object.entries(auctions)) {
+    if (auc.status !== 'ended') continue;
+    const winner = auc.winnerId ?? auc.highBidder ?? null;
+    if (!winner) continue;
+    if (!assignedParcelByCompany[winner]) {
+      assignedParcelByCompany[winner] = parcelId;
+    }
+    companyParcels[winner] = companyParcels[winner]
+      ? [...companyParcels[winner], parcelId]
+      : [parcelId];
+  }
+  return { assignedParcelByCompany, companyParcels };
+}
+
 function resolveAuctions(session: RoundSession): RoundSession {
+  const maxParcelsPerCompany = SIMULATION_DEFAULTS.maxParcelsPerCompany;
   let cash = session.cash;
   let ledger = session.ledger;
   let landCost = session.costs.land;
   const ownedParcelIds = [...session.ownedParcelIds];
   let ownedParcelId = session.ownedParcelId;
 
-  const updatedAuctions: Record<string, AuctionState> = { ...session.auctions };
+  let updatedAuctions: Record<string, AuctionState> = { ...session.auctions };
   const newlyWonNames: string[] = [];
 
   for (const [parcelId, auc] of Object.entries(updatedAuctions)) {
@@ -476,7 +670,11 @@ function resolveAuctions(session: RoundSession): RoundSession {
     updatedAuctions[parcelId] = settled;
 
     const winner = settled.winnerId ?? settled.highBidder;
-    if (winner === 'player' && !ownedParcelIds.includes(parcelId)) {
+    if (
+      winner === 'player' &&
+      !ownedParcelIds.includes(parcelId) &&
+      ownedParcelIds.length < maxParcelsPerCompany
+    ) {
       const price = settled.finalPrice ?? settled.currentBid;
       if (price <= cash) {
         cash -= price;
@@ -511,6 +709,16 @@ function resolveAuctions(session: RoundSession): RoundSession {
     }
   }
 
+  // Enforce 1-parcel-per-company: as soon as player wins 1 parcel, assign 1 unclaimed parcel to each rival & close surplus
+  if (ownedParcelIds.length >= maxParcelsPerCompany) {
+    updatedAuctions = finalizeCompanyParcelAssignments(
+      updatedAuctions,
+      session.parcels,
+      session.seed,
+    );
+  }
+
+  const { assignedParcelByCompany, companyParcels } = buildCompanyParcelMaps(updatedAuctions);
   const allClosed = Object.values(updatedAuctions).every((auc) => auc.status === 'ended');
   const selectedId = session.selectedParcelId ?? session.auction.parcelId;
   const selectedEnded = updatedAuctions[selectedId]?.status === 'ended';
@@ -532,8 +740,10 @@ function resolveAuctions(session: RoundSession): RoundSession {
         auctions: updatedAuctions,
         auction: updatedAuctions[primaryId] ?? session.auction,
         selectedParcelId: primaryId,
-        ownedParcelIds,
+        ownedParcelIds: [primaryId],
         ownedParcelId: primaryId,
+        companyParcels,
+        assignedParcelByCompany,
         costs: { ...session.costs, land: landCost },
         resourceDepletion: {
           ...session.resourceDepletion,
@@ -546,11 +756,14 @@ function resolveAuctions(session: RoundSession): RoundSession {
 
     notice = 'All 6 parcel auctions ended with rivals winning. Retry the auction to acquire land.';
   } else if (newlyWonNames.length > 0) {
-    // Compatibility: if only the selected parcel was explicitly completed in single-parcel flow
     const anyOtherActivePlayerBid = Object.values(updatedAuctions).some(
       (auc) => auc.status === 'open' && auc.highBidder === 'player',
     );
-    if (selectedEnded && !anyOtherActivePlayerBid && Object.values(updatedAuctions).filter((a) => a.status === 'ended').length === 1) {
+    if (
+      selectedEnded &&
+      !anyOtherActivePlayerBid &&
+      Object.values(updatedAuctions).filter((a) => a.status === 'ended').length === 1
+    ) {
       const primaryId = ownedParcelId ?? ownedParcelIds[0];
       const primaryParcel = session.parcels.find((p) => p.id === primaryId);
       const stability = computeParcelStabilityBaseline(primaryParcel);
@@ -562,8 +775,10 @@ function resolveAuctions(session: RoundSession): RoundSession {
         auctions: updatedAuctions,
         auction: updatedAuctions[primaryId] ?? session.auction,
         selectedParcelId: primaryId,
-        ownedParcelIds,
+        ownedParcelIds: [primaryId],
         ownedParcelId: primaryId,
+        companyParcels,
+        assignedParcelByCompany,
         costs: { ...session.costs, land: landCost },
         resourceDepletion: {
           ...session.resourceDepletion,
@@ -585,6 +800,8 @@ function resolveAuctions(session: RoundSession): RoundSession {
     auction: updatedAuctions[selectedId] ?? session.auction,
     ownedParcelIds,
     ownedParcelId,
+    companyParcels,
+    assignedParcelByCompany,
     costs: { ...session.costs, land: landCost },
     notice,
   };
@@ -760,7 +977,15 @@ export function clearDrillWaypoints(session: RoundSession): RoundSession {
  */
 export function deployEchoScanCar(session: RoundSession, scanX = 50): RoundSession {
   const activeParcelId = session.ownedParcelId ?? session.ownedParcelIds[0];
-  if (session.phase !== 'drill' || !activeParcelId) return session;
+  if (
+    (session.phase !== 'drill' &&
+      session.phase !== 'survey' &&
+      session.phase !== 'operate' &&
+      session.phase !== 'production') ||
+    !activeParcelId
+  ) {
+    return session;
+  }
 
   const parcel = session.parcels.find((candidate) => candidate.id === activeParcelId);
   if (!parcel) return session;
@@ -805,6 +1030,151 @@ export function deployEchoScanCar(session: RoundSession, scanX = 50): RoundSessi
       survey: session.costs.survey + cost,
     },
     notice: `Echo scan complete at X=${Math.round(scan.scanX)}: ${thermalCount} thermal, ${mineralCount} mineral, ${faultCount} fault echoes.`,
+  };
+}
+
+/**
+ * Dispatch a live free-roaming / surface-targeted Scan Car (`ScanCarEntity`) to `targetX`.
+ * Retargets an existing idle/patrolling car for free, or spawns a new car (up to `maxScanCars = 3`)
+ * for `scanCarDeployCost` ($35) logged under `'survey'` in `ledger`.
+ */
+export function dispatchScanCar(
+  session: RoundSession,
+  targetX = 50,
+  patrol = false,
+): RoundSession {
+  const activeParcelId = session.ownedParcelId ?? session.ownedParcelIds[0];
+  if (
+    (session.phase !== 'survey' &&
+      session.phase !== 'drill' &&
+      session.phase !== 'operate' &&
+      session.phase !== 'production') ||
+    !activeParcelId
+  ) {
+    return session;
+  }
+
+  const clampedX = Math.round(
+    Math.max(4, Math.min(96, Number.isFinite(targetX) ? targetX : 50)) * 10,
+  ) / 10;
+  const currentCars = session.plant.scanCars ?? session.scanCars ?? [];
+
+  const reusableIdx = patrol
+    ? currentCars.findIndex((c) => c.state === 'idle' || c.state === 'driving')
+    : currentCars.findIndex((c) => c.state === 'idle' || c.state === 'patrolling');
+
+  if (reusableIdx >= 0) {
+    const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
+      if (idx !== reusableIdx) return car;
+      const dir: 1 | -1 = clampedX >= car.x ? 1 : -1;
+      return patrol
+        ? {
+            ...car,
+            targetX: clampedX,
+            state: 'patrolling',
+            patrolDir: dir,
+            scanCooldownSec: 0,
+          }
+        : {
+            ...car,
+            targetX: clampedX,
+            state: 'driving',
+            patrolDir: dir,
+            scanCooldownSec: 0,
+            pulseProgress: 0,
+          };
+    });
+
+    return {
+      ...session,
+      scanCars: nextCars,
+      plant: {
+        ...session.plant,
+        scanCars: nextCars,
+      },
+      notice: patrol
+        ? `Scan Car ${reusableIdx + 1} switched to surface patrol sweep.`
+        : `Scan Car ${reusableIdx + 1} dispatched to X=${Math.round(clampedX)}.`,
+    };
+  }
+
+  if (currentCars.length >= SIMULATION_DEFAULTS.maxScanCars) {
+    const fallbackIdx = 0;
+    const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
+      if (idx !== fallbackIdx) return car;
+      const dir: 1 | -1 = clampedX >= car.x ? 1 : -1;
+      return {
+        ...car,
+        targetX: clampedX,
+        state: patrol ? 'patrolling' : 'driving',
+        patrolDir: dir,
+        scanCooldownSec: 0,
+        pulseProgress: 0,
+      };
+    });
+    return {
+      ...session,
+      scanCars: nextCars,
+      plant: {
+        ...session.plant,
+        scanCars: nextCars,
+      },
+      notice: patrol
+        ? 'All 3 Scan Cars active; Scan Car 1 switched to patrol.'
+        : `All 3 Scan Cars active; Scan Car 1 redirected to X=${Math.round(clampedX)}.`,
+    };
+  }
+
+  const cost = SIMULATION_DEFAULTS.scanCarDeployCost;
+  if (cost > session.cash) {
+    return {
+      ...session,
+      notice: `Insufficient credits to deploy Scan Car ($${cost} required).`,
+    };
+  }
+
+  const depotX = session.plant.depotX ?? SIMULATION_DEFAULTS.depotX;
+  const newCar: ScanCarEntity = {
+    id: `scan-car-${currentCars.length + 1}`,
+    x: depotX,
+    targetX: clampedX,
+    state: patrol ? 'patrolling' : 'driving',
+    patrolDir: clampedX >= depotX ? 1 : -1,
+    scanCooldownSec: 0,
+    pulseProgress: 0,
+    totalScansDone: 0,
+  };
+
+  const nextCars = [...currentCars, newCar];
+  const nextCash = session.cash - cost;
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'survey',
+    cost,
+    nextCash,
+    patrol
+      ? `Deployed Scan Car #${nextCars.length} on patrol`
+      : `Dispatched Scan Car #${nextCars.length} to X=${Math.round(clampedX)}`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    ledger,
+    scanCars: nextCars,
+    plant: {
+      ...session.plant,
+      scanCars: nextCars,
+    },
+    costs: {
+      ...session.costs,
+      survey: session.costs.survey + cost,
+    },
+    notice: patrol
+      ? `Scan Car #${nextCars.length} deployed on continuous patrol ($${cost}).`
+      : `Scan Car #${nextCars.length} dispatched toward X=${Math.round(clampedX)} ($${cost}).`,
   };
 }
 
@@ -877,7 +1247,9 @@ export function drillWell(
     snapEnabled: session.drillSnapToLayer,
     availableCash: session.cash,
     drillUpgradeLevel: session.upgrades.drill,
+    drillSpeedLevel: session.drillSpeedLevel ?? 1,
     existingWells: session.wells,
+    parentWells: session.wells,
   });
 
   if (!validation.valid && !validation.hitsBlockingFault) {
@@ -895,7 +1267,9 @@ export function drillWell(
     snapEnabled: session.drillSnapToLayer,
     availableCash: session.cash,
     drillUpgradeLevel: session.upgrades.drill,
+    drillSpeedLevel: session.drillSpeedLevel ?? 1,
     existingWells: session.wells,
+    parentWells: session.wells,
   });
 
   if (execution.cost > session.cash) {
@@ -917,6 +1291,15 @@ export function drillWell(
     flowContribution: execution.flowContribution,
     wellheadTempC: execution.wellheadTempC,
     status: execution.status,
+    drillProgress01: execution.drillProgress01 ?? 1,
+    drillDurationSeconds: execution.drillDurationSeconds,
+    lavaFillProgress01: execution.lavaFillProgress01 ?? (execution.status === 'active' ? 1 : 0),
+    ...(execution.parentWellId
+      ? {
+          parentWellId: execution.parentWellId,
+          branchFromPoint: execution.branchFromPoint,
+        }
+      : {}),
   };
 
   let cash = session.cash - execution.cost;
@@ -982,6 +1365,7 @@ export function drillWell(
   const nextPlant: PlantChainState = {
     ...session.plant,
     wellFlow: wellSummary.totalFlowContribution,
+    wellheadX: resolveWellheadX(nextWells, session.plant.wellheadX),
     hotPipe: {
       ...session.plant.hotPipe,
       type: session.pipeType,
@@ -1045,6 +1429,130 @@ export function drillWell(
 
 export function confirmDrillPath(session: RoundSession, path: Point[]): RoundSession {
   return drillWell(session, path);
+}
+
+/**
+ * Start a live progressive drilling well order (`status: 'drilling'`, `drillProgress01: 0`)
+ * supporting mid-pipe branching off `session.wells` and animated by `tickSession`.
+ */
+export function startLiveWellDrilling(
+  session: RoundSession,
+  points: Point[],
+  options?: { wellName?: string; parcelId?: string },
+): RoundSession {
+  const activeParcelId = options?.parcelId ?? session.ownedParcelId ?? session.ownedParcelIds[0];
+  if (
+    (session.phase !== 'survey' &&
+      session.phase !== 'drill' &&
+      session.phase !== 'operate' &&
+      session.phase !== 'production') ||
+    !activeParcelId ||
+    points.length < 2
+  ) {
+    return session;
+  }
+
+  const parcel = session.parcels.find((candidate) => candidate.id === activeParcelId);
+  if (!parcel) return session;
+
+  const drillSpeedLevel = session.drillSpeedLevel ?? 1;
+  const validation = validateDrillingPath(points, parcel, {
+    snapEnabled: session.drillSnapToLayer,
+    availableCash: session.cash,
+    drillUpgradeLevel: session.upgrades.drill,
+    drillSpeedLevel,
+    existingWells: session.wells,
+    parentWells: session.wells,
+  });
+
+  if (!validation.valid && !validation.hitsBlockingFault) {
+    return {
+      ...session,
+      notice: validation.reasons[0] ?? 'Invalid drilling path.',
+    };
+  }
+
+  const wellIndex = session.wells.length + 1;
+  const wellId = `well-${String(wellIndex).padStart(2, '0')}`;
+  const wellName = options?.wellName ?? `W-${String(wellIndex).padStart(2, '0')}`;
+
+  const order = createLiveWellOrder(wellId, wellName, points, parcel, {
+    snapEnabled: session.drillSnapToLayer,
+    availableCash: session.cash,
+    drillUpgradeLevel: session.upgrades.drill,
+    drillSpeedLevel,
+    existingWells: session.wells,
+    parentWells: session.wells,
+  });
+
+  if (order.status === 'blocked' && order.cost === 0) {
+    return {
+      ...session,
+      notice: order.validation.reasons[0] ?? 'Invalid drilling path.',
+    };
+  }
+
+  if (order.cost > session.cash) {
+    return { ...session, notice: 'That route is outside the remaining drilling budget.' };
+  }
+
+  const nextCash = session.cash - order.cost;
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'drilling',
+    order.cost,
+    nextCash,
+    `Started ${wellName} (${order.parentWellId ? 'branch' : 'surface'}, ${Math.round(order.maxDepth)}m)`,
+    session.elapsedSeconds,
+  );
+
+  const wellRecord: WellRecord = {
+    id: order.id,
+    name: order.name,
+    parcelId: order.parcelId,
+    path: order.path,
+    totalLength: order.totalLength,
+    maxDepth: order.maxDepth,
+    cost: order.cost,
+    crossedLayers: order.crossedLayers,
+    intersectedFaults: order.intersectedFaults,
+    intersectedAquifers: order.intersectedAquifers,
+    tappedReservoirIds: [],
+    flowContribution: 0,
+    wellheadTempC: 0,
+    status: 'drilling',
+    drillProgress01: 0,
+    drillDurationSeconds: order.drillDurationSeconds,
+    lavaFillProgress01: 0,
+    ...(order.parentWellId
+      ? {
+          parentWellId: order.parentWellId,
+          branchFromPoint: order.branchFromPoint,
+        }
+      : {}),
+  };
+
+  return {
+    ...session,
+    phase: session.phase === 'survey' ? 'operate' : session.phase,
+    cash: nextCash,
+    ledger,
+    wells: [...session.wells, wellRecord],
+    drillPath: [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }],
+    plant: {
+      ...session.plant,
+      operatingState:
+        session.plant.operatingState === 'completed' ? 'completed' : 'running',
+    },
+    costs: {
+      ...session.costs,
+      drilling: session.costs.drilling + order.cost,
+    },
+    notice: order.parentWellId
+      ? `${wellName} branching live from ${order.parentWellId} (${order.drillDurationSeconds?.toFixed(1)}s)...`
+      : `${wellName} rig spudded (${order.drillDurationSeconds?.toFixed(1)}s to ${Math.round(order.maxDepth)}m)...`,
+  };
 }
 
 export function startOperation(session: RoundSession): RoundSession {
@@ -1132,16 +1640,306 @@ export function toggleReturnFluidLoop(session: RoundSession): RoundSession {
 }
 
 export function toggleExportActive(session: RoundSession): RoundSession {
-  const nextExport = !session.plant.exportActive;
+  const nextExport = !(session.plant.exportActive !== false);
+  const nextPolicy: DispatchPolicy = nextExport
+    ? session.plant.dispatchPolicy === 'hold'
+      ? 'auto'
+      : session.plant.dispatchPolicy
+    : 'hold';
   return {
     ...session,
     plant: {
       ...session.plant,
       exportActive: nextExport,
+      dispatchPolicy: nextPolicy,
     },
     notice: nextExport
-      ? 'Electricity export to grid enabled.'
-      : 'Grid export paused; buffering heat into thermal storage tank.',
+      ? 'Rover market dispatch enabled.'
+      : 'Dispatch paused; buffering heat into thermal depot.',
+  };
+}
+
+/** Set the transport rover dispatch policy (`'auto' | 'west' | 'east' | 'hold'`). */
+export function setDispatchPolicy(
+  session: RoundSession,
+  policy: DispatchPolicy,
+): RoundSession {
+  const exportActive = policy !== 'hold';
+  const currentRovers = session.plant.rovers ?? session.rovers ?? [];
+  const totalRovers = currentRovers.length;
+  let nextAllocations = session.plant.marketAllocations ?? session.marketAllocations ?? { west: 0, east: 0 };
+
+  if (policy === 'hold') {
+    nextAllocations = { west: 0, east: 0 };
+  } else if (policy === 'west') {
+    nextAllocations = { west: totalRovers, east: 0 };
+  } else if (policy === 'east') {
+    nextAllocations = { west: 0, east: totalRovers };
+  } else if (nextAllocations.west + nextAllocations.east === 0 && totalRovers > 0) {
+    const westPrice = session.plant.markets?.west.currentPricePerMWh ?? 0;
+    const eastPrice = session.plant.markets?.east.currentPricePerMWh ?? 0;
+    nextAllocations =
+      eastPrice >= westPrice ? { west: 0, east: totalRovers } : { west: totalRovers, east: 0 };
+  }
+
+  const nextRovers = reconcileRoverDuties(currentRovers, nextAllocations);
+  return {
+    ...session,
+    rovers: nextRovers,
+    marketAllocations: nextAllocations,
+    plant: {
+      ...session.plant,
+      dispatchPolicy: policy,
+      exportActive,
+      marketAllocations: nextAllocations,
+      rovers: nextRovers,
+    },
+    notice:
+      policy === 'hold'
+        ? 'Transport rovers on HOLD; thermal depot storing output.'
+        : policy === 'auto'
+          ? 'Transport rovers set to AUTO (best West/East exchange price).'
+          : `Transport rovers locked to ${policy === 'west' ? 'West Rim' : 'East Basin'} Exchange.`,
+  };
+}
+
+/** Allocate how many transport vehicles haul directly to `west` or `east` market exchanges (remainder defaults to `'depot'`). */
+export function setMarketVehicleAllocation(
+  session: RoundSession,
+  side: MarketExchangeSide,
+  count: number,
+): RoundSession {
+  if (session.phase === 'settled' || session.phase === 'report') {
+    return session;
+  }
+
+  const currentRovers = session.plant.rovers ?? session.rovers ?? [];
+  const currentAllocations =
+    session.plant.marketAllocations ?? session.marketAllocations ?? { west: 0, east: 0 };
+  const otherSide: MarketExchangeSide = side === 'west' ? 'east' : 'west';
+  const otherCount = Math.max(
+    0,
+    Math.min(
+      currentRovers.length,
+      Math.floor(Number.isFinite(currentAllocations[otherSide]) ? currentAllocations[otherSide] : 0),
+    ),
+  );
+  const maxForSide = Math.max(0, currentRovers.length - otherCount);
+  const requested = Number.isFinite(count) ? Math.floor(count) : 0;
+  const clamped = Math.max(0, Math.min(maxForSide, requested));
+
+  const nextAllocations = {
+    west: side === 'west' ? clamped : otherCount,
+    east: side === 'east' ? clamped : otherCount,
+  };
+  const nextRovers = reconcileRoverDuties(currentRovers, nextAllocations);
+  const depotFallbackCount = Math.max(
+    0,
+    nextRovers.length - nextAllocations.west - nextAllocations.east,
+  );
+  const nextDispatchPolicy: DispatchPolicy =
+    nextAllocations.west === 0 && nextAllocations.east === 0
+      ? 'hold'
+      : nextAllocations.west > 0 && nextAllocations.east === 0
+        ? 'west'
+        : nextAllocations.east > 0 && nextAllocations.west === 0
+          ? 'east'
+          : 'auto';
+
+  return {
+    ...session,
+    rovers: nextRovers,
+    marketAllocations: nextAllocations,
+    plant: {
+      ...session.plant,
+      marketAllocations: nextAllocations,
+      rovers: nextRovers,
+      dispatchPolicy: nextDispatchPolicy,
+      exportActive: nextAllocations.west + nextAllocations.east > 0,
+    },
+    notice: `Market vehicles: West ${nextAllocations.west} · East ${nextAllocations.east} · Depot ${depotFallbackCount}.`,
+  };
+}
+
+/** Commission an additional Transport Rover up to `ROVER_FLEET_COSTS.maxRovers`. */
+export function buyTransportRover(session: RoundSession): RoundSession {
+  if (session.phase === 'settled' || session.phase === 'report') {
+    return session;
+  }
+  const currentRovers = session.plant.rovers ?? session.rovers ?? [];
+  if (currentRovers.length >= ROVER_FLEET_COSTS.maxRovers) {
+    return {
+      ...session,
+      notice: `Transport rover fleet is already at max (${ROVER_FLEET_COSTS.maxRovers} rovers).`,
+    };
+  }
+
+  const nextUnitNumber = currentRovers.length + 1;
+  const cost = ROVER_FLEET_COSTS.costByUnitNumber[nextUnitNumber] ?? 295;
+  if (session.cash < cost) {
+    return {
+      ...session,
+      notice: `Hauler-${nextUnitNumber} requires $${cost} (outside remaining budget).`,
+    };
+  }
+
+  const roverCapacityLevel = session.plant.roverCapacityLevel ?? session.roverCapacityLevel ?? 1;
+  const depotX = session.plant.depotX ?? SIMULATION_DEFAULTS.depotX;
+  const newRover = createTransportRover(
+    `rover-${nextUnitNumber}`,
+    `Hauler-${nextUnitNumber}`,
+    depotX,
+    roverCapacityLevel,
+    session.plant.markets,
+    'depot',
+  );
+  const marketAllocations =
+    session.plant.marketAllocations ?? session.marketAllocations ?? { west: 0, east: 0 };
+  const nextRovers = reconcileRoverDuties([...currentRovers, newRover], marketAllocations);
+  const nextCash = session.cash - cost;
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'upgrades',
+    cost,
+    nextCash,
+    `Commissioned ${newRover.name} transport rover`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    ledger,
+    rovers: nextRovers,
+    marketAllocations,
+    plant: {
+      ...session.plant,
+      rovers: nextRovers,
+      marketAllocations,
+    },
+    costs: {
+      ...session.costs,
+      upgrades: session.costs.upgrades + cost,
+    },
+    notice: `Commissioned ${newRover.name} (${newRover.capacityTH} TH, ${newRover.speedUnitsPerSec} u/s) for $${cost}.`,
+  };
+}
+
+/** Upgrade transport rover cargo capacity and drive speed across all rovers using `ROVER_UPGRADE_TIERS`. */
+export function upgradeRoverCapacity(session: RoundSession): RoundSession {
+  if (session.phase === 'settled' || session.phase === 'report') {
+    return session;
+  }
+
+  const currentLevel = session.plant.roverCapacityLevel ?? session.roverCapacityLevel ?? 1;
+  const nextTier = ROVER_UPGRADE_TIERS.find((tier) => tier.level === currentLevel + 1);
+  if (!nextTier) {
+    const currentTier = getRoverUpgradeTier(currentLevel);
+    return {
+      ...session,
+      notice: `Transport rovers already at maximum tier (${currentTier.name}).`,
+    };
+  }
+
+  if (session.cash < nextTier.upgradeCost) {
+    return {
+      ...session,
+      notice: `${nextTier.name} requires $${nextTier.upgradeCost} (outside remaining budget).`,
+    };
+  }
+
+  const nextCash = session.cash - nextTier.upgradeCost;
+  const currentRovers = session.plant.rovers ?? session.rovers ?? [];
+  const nextRovers = currentRovers.map((rover) => ({
+    ...rover,
+    capacityTH: nextTier.capacityTH,
+    speedUnitsPerSec: nextTier.speedUnitsPerSec,
+  }));
+
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'upgrades',
+    nextTier.upgradeCost,
+    nextCash,
+    `Upgraded rovers to ${nextTier.name} (Lv ${nextTier.level})`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    ledger,
+    rovers: nextRovers,
+    roverCapacityLevel: nextTier.level,
+    plant: {
+      ...session.plant,
+      roverCapacityLevel: nextTier.level,
+      rovers: nextRovers,
+    },
+    costs: {
+      ...session.costs,
+      upgrades: session.costs.upgrades + nextTier.upgradeCost,
+    },
+    notice: `Upgraded fleet to ${nextTier.name} (${nextTier.capacityTH} TH, ${nextTier.speedUnitsPerSec} u/s)!`,
+  };
+}
+
+/** Upgrade Thermal Depot storage capacity using `DEPOT_UPGRADE_TIERS`. */
+export function upgradeDepotCapacity(session: RoundSession): RoundSession {
+  if (session.phase === 'settled' || session.phase === 'report') {
+    return session;
+  }
+
+  const currentLevel = session.plant.depotLevel ?? session.depotLevel ?? 1;
+  const nextTier = DEPOT_UPGRADE_TIERS.find((tier) => tier.level === currentLevel + 1);
+  if (!nextTier) {
+    const currentTier = getDepotUpgradeTier(currentLevel);
+    return {
+      ...session,
+      notice: `Thermal depot already at maximum tier (${currentTier.name}).`,
+    };
+  }
+
+  if (session.cash < nextTier.upgradeCost) {
+    return {
+      ...session,
+      notice: `${nextTier.name} requires $${nextTier.upgradeCost} (outside remaining budget).`,
+    };
+  }
+
+  const nextCash = session.cash - nextTier.upgradeCost;
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'upgrades',
+    nextTier.upgradeCost,
+    nextCash,
+    `Upgraded depot to ${nextTier.name} (${nextTier.storageCapacityTH} TH)`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    ledger,
+    depotLevel: nextTier.level,
+    storageCapacity: nextTier.storageCapacityTH,
+    plant: {
+      ...session.plant,
+      depotLevel: nextTier.level,
+      storageCapacityTH: nextTier.storageCapacityTH,
+    },
+    plantTelemetry: {
+      ...session.plantTelemetry,
+      storageTankCapacityTH: nextTier.storageCapacityTH,
+    },
+    costs: {
+      ...session.costs,
+      upgrades: session.costs.upgrades + nextTier.upgradeCost,
+    },
+    notice: `Upgraded depot to ${nextTier.name} (${nextTier.storageCapacityTH} TH capacity)!`,
   };
 }
 
@@ -1234,8 +2032,19 @@ export function tickSession(session: RoundSession, deltaTime: number): RoundSess
     if (session.isPaused || session.speed === 0) return session;
     return advanceAuctionTime(session, deltaTime * session.speed);
   }
-  if (session.phase === 'operate' || session.phase === 'production') {
-    return updateSimulation(deltaTime, session);
+  if (
+    session.phase === 'drill' ||
+    session.phase === 'operate' ||
+    session.phase === 'production'
+  ) {
+    const next = updateSimulation(deltaTime, session);
+    if (next === session) return next;
+    return {
+      ...next,
+      rovers: next.plant.rovers ?? next.rovers,
+      marketAllocations: next.plant.marketAllocations ?? next.marketAllocations,
+      storageTherm: next.plant.storageTankTH ?? next.storageTherm,
+    };
   }
   return session;
 }
@@ -1512,6 +2321,8 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     selectedParcelId: firstParcelId,
     ownedParcelIds: [],
     ownedParcelId: undefined,
+    companyParcels: {},
+    assignedParcelByCompany: {},
     surveys: [],
     echoScans: [],
     surveyResults: [],
@@ -1520,6 +2331,12 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     drillPath: [],
     drillSnapToLayer: false,
     drillSpeedLevel: session.drillSpeedLevel ?? 1,
+    scanCars: freshPlant.scanCars,
+    rovers: freshPlant.rovers,
+    markets: freshPlant.markets,
+    marketAllocations: freshPlant.marketAllocations,
+    depotLevel: freshPlant.depotLevel,
+    roverCapacityLevel: freshPlant.roverCapacityLevel,
     discoveredReservoirIds: [],
     activeReservoir: undefined,
     startingHeat: 0,

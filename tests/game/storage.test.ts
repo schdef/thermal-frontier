@@ -84,4 +84,61 @@ describe('local round persistence (SaveSystem)', () => {
     clearRoundSession(storage);
     expect(loadRoundSession(storage)).toBeUndefined();
   });
+
+  it('migrates v2 sessions missing Turmoil live-ops fields (markets, rovers, scanCars, depotLevel, roverCapacityLevel, dispatchPolicy)', () => {
+    const storage = memoryStorage();
+    const session = createRoundSession(77);
+    const partialPlant = { ...(session.plant as unknown as Record<string, unknown>) };
+    delete partialPlant.markets;
+    delete partialPlant.rovers;
+    delete partialPlant.scanCars;
+    delete partialPlant.depotLevel;
+    delete partialPlant.roverCapacityLevel;
+    delete partialPlant.dispatchPolicy;
+    delete partialPlant.depotX;
+    delete partialPlant.wellheadBufferTH;
+    delete partialPlant.wellheadCapacityTH;
+    delete partialPlant.wellheadX;
+    delete partialPlant.marketAllocations;
+    delete partialPlant.overflowTH;
+
+    const partialSession = {
+      ...(session as unknown as Record<string, unknown>),
+      plant: partialPlant,
+    };
+    delete partialSession.scanCars;
+    delete partialSession.rovers;
+    delete partialSession.markets;
+    delete partialSession.marketAllocations;
+    delete partialSession.assignedParcelByCompany;
+    delete partialSession.companyParcels;
+    delete partialSession.depotLevel;
+    delete partialSession.roverCapacityLevel;
+
+    storage.setItem(ROUND_SESSION_KEY, JSON.stringify(partialSession));
+    const loaded = loadSession(storage);
+
+    expect(loaded).toBeDefined();
+    expect(loaded?.plant.depotLevel).toBe(1);
+    expect(loaded?.plant.roverCapacityLevel).toBe(1);
+    expect(loaded?.plant.dispatchPolicy).toBe('auto');
+    expect(loaded?.plant.markets.west.side).toBe('west');
+    expect(loaded?.plant.markets.east.side).toBe('east');
+    expect(loaded?.plant.rovers).toHaveLength(1);
+    expect(loaded?.plant.rovers[0].duty).toBe('depot');
+    expect(loaded?.plant.scanCars).toEqual([]);
+    expect(loaded?.plant.depotX).toBe(50);
+    expect(loaded?.plant.wellheadBufferTH).toBe(0);
+    expect(loaded?.plant.wellheadCapacityTH).toBe(120);
+    expect(loaded?.plant.wellheadX).toBe(50);
+    expect(loaded?.plant.marketAllocations).toEqual({ west: 0, east: 0 });
+    expect(loaded?.plant.overflowTH).toBe(0);
+    expect(loaded?.depotLevel).toBe(1);
+    expect(loaded?.roverCapacityLevel).toBe(1);
+    expect(loaded?.rovers).toHaveLength(1);
+    expect(loaded?.marketAllocations).toEqual({ west: 0, east: 0 });
+    expect(loaded?.assignedParcelByCompany).toEqual({});
+    expect(loaded?.companyParcels).toEqual({});
+    expect(loaded?.scanCars).toEqual([]);
+  });
 });
