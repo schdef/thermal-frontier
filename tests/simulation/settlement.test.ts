@@ -89,6 +89,7 @@ function makeSettlementBaseState(): GameState {
       pipeType: 'insulated',
       networkLength: 30,
       marketAllocations: { west: 0, east: 1 },
+      roundDurationSeconds: 240,
     }),
     plantTelemetry: {
       temperatureC: reservoir.temperature,

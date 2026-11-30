@@ -81,8 +81,14 @@ export function loadSession(
             [raw.auction.parcelId]: raw.auction,
           };
 
-    const roundDurationSeconds =
-      raw.roundDurationSeconds ?? planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
+    const targetDuration =
+      planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
+    const rawDuration = raw.roundDurationSeconds ?? raw.plant?.roundDurationSeconds;
+    const isLegacyShortDuration =
+      typeof rawDuration === 'number' && rawDuration > 0 && rawDuration < targetDuration;
+    const roundDurationSeconds = isLegacyShortDuration
+      ? targetDuration
+      : (rawDuration ?? targetDuration);
 
     const initialDepotLevel =
       typeof raw.depotLevel === 'number' && raw.depotLevel >= 1
@@ -134,10 +140,25 @@ export function loadSession(
           : initialPlant.rovers;
     const normalizedRovers = reconcileRoverDuties(rawRovers, marketAllocations);
 
+    const migratedPlantRemainingSeconds =
+      raw.plant &&
+      isLegacyShortDuration &&
+      raw.plant.operatingState !== 'completed' &&
+      typeof raw.plant.roundTimeRemainingSeconds === 'number'
+        ? Math.min(
+            targetDuration,
+            Math.max(0, raw.plant.roundTimeRemainingSeconds + (targetDuration - rawDuration)),
+          )
+        : raw.plant?.roundTimeRemainingSeconds;
+
     const plant = raw.plant
       ? {
           ...initialPlant,
           ...raw.plant,
+          roundDurationSeconds,
+          ...(typeof migratedPlantRemainingSeconds === 'number'
+            ? { roundTimeRemainingSeconds: migratedPlantRemainingSeconds }
+            : {}),
           depotLevel:
             typeof raw.plant.depotLevel === 'number' && raw.plant.depotLevel >= 1
               ? Math.floor(raw.plant.depotLevel)
@@ -219,7 +240,15 @@ export function loadSession(
       costs: { ...defaults.costs, ...raw.costs },
       upgrades: { ...defaults.upgrades, ...raw.upgrades },
       plant,
-      plantTelemetry: raw.plantTelemetry ?? defaults.plantTelemetry,
+      plantTelemetry:
+        raw.plantTelemetry &&
+        isLegacyShortDuration &&
+        typeof migratedPlantRemainingSeconds === 'number'
+          ? {
+              ...raw.plantTelemetry,
+              roundTimeRemainingSeconds: migratedPlantRemainingSeconds,
+            }
+          : (raw.plantTelemetry ?? defaults.plantTelemetry),
       resourceDepletion: raw.resourceDepletion ?? { ...ZERO_DEPLETION },
       returnFluidLoopActive: raw.returnFluidLoopActive ?? true,
       speed: raw.speed ?? 1,

@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { FROST_3_CONFIG, MAGMA_9_CONFIG, ZEPHYR_7_CONFIG } from '../../src/simulation/constants';
-import { generateCaldera7Parcels, generatePlanetParcels } from '../../src/simulation/generation';
+import {
+  computeReservoirCapacityTH,
+  generateCaldera7Parcels,
+  generatePlanetParcels,
+} from '../../src/simulation/generation';
 import { getPlanetConfig, isPlanetPlayable, listPlanets } from '../../src/simulation/planets';
+import { produceFromReservoir } from '../../src/simulation/reservoir';
+import type { Reservoir } from '../../src/simulation/types';
 
 describe('PlanetSystem and 6-parcel generation', () => {
   it('exposes Zephyr-7 as playable and preview planets as locked', () => {
@@ -46,5 +52,38 @@ describe('PlanetSystem and 6-parcel generation', () => {
       expect(parcel.publicClues.surfaceTemperature).toBeTypeOf('number');
       expect(parcel.publicClues.surfaceHeatSignal).toMatch(/low|moderate|high/);
     }
+  });
+
+  it('uses 10-minute (600s) round duration across planet configs and scales reservoir capacity quadratically by radius', () => {
+    expect(ZEPHYR_7_CONFIG.roundDurationSeconds).toBe(600);
+    expect(FROST_3_CONFIG.roundDurationSeconds).toBe(600);
+    expect(MAGMA_9_CONFIG.roundDurationSeconds).toBe(600);
+
+    const smallCap = computeReservoirCapacityTH(7, 1, 11);
+    const largeCap = computeReservoirCapacityTH(14, 1, 11);
+    expect(largeCap).toBe(smallCap * 4);
+
+    const makeRes = (id: string, radius: number): Reservoir => {
+      const cap = computeReservoirCapacityTH(radius, 1, 11);
+      return {
+        id,
+        center: { x: 50, y: 70 },
+        radius,
+        initialTemperature: 300,
+        temperature: 300,
+        pressure: 80,
+        flowPotential: 10,
+        maxExtractionRate: 12,
+        initialHeat: cap,
+        remainingHeat: cap,
+      };
+    };
+
+    const smallAfter = produceFromReservoir(makeRes('small', 7), { flowRate: 10, seconds: 60 }).reservoir;
+    const largeAfter = produceFromReservoir(makeRes('large', 14), { flowRate: 10, seconds: 60 }).reservoir;
+
+    const smallRemainingFraction = smallAfter.remainingHeat / smallAfter.initialHeat;
+    const largeRemainingFraction = largeAfter.remainingHeat / largeAfter.initialHeat;
+    expect(largeRemainingFraction).toBeGreaterThan(smallRemainingFraction);
   });
 });

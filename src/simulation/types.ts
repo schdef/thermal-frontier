@@ -267,11 +267,14 @@ export type EchoPingKind = 'thermal' | 'mineral' | 'fault';
 /** Approximate subsurface echo ping returned by the drilling-scene Scan Car (never leaks exact reservoir coords/IDs). */
 export interface EchoPing {
   id: string;
+  targetId?: string;
   kind: EchoPingKind;
   approxX: number;
   approxY: number;
   radius: number;
   strength: number;
+  scanCount?: number;
+  confidence?: number;
   tempBand?: string;
   label?: string;
 }

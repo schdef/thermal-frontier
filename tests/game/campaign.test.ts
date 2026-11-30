@@ -71,7 +71,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(session.planet.name).toBe('Zephyr-7');
     expect(session.planet.gravity).toBe(0.88);
     expect(session.planet.volcanicActivity).toBe(ZEPHYR_7_PLANET.volcanicActivity);
-    expect(session.roundDurationSeconds).toBe(240);
+    expect(session.roundDurationSeconds).toBe(600);
 
     const launched = launchPlanetSession(session);
     expect(launched.phase).toBe('auction');
@@ -213,7 +213,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     session = advanceOperation(session, 10, 1);
     expect(session.powerGeneratedMWh).toBeGreaterThan(0);
     expect(session.salesRevenue).toBeGreaterThan(0);
-    expect(session.plant.roundTimeRemainingSeconds).toBe(230);
+    expect(session.plant.roundTimeRemainingSeconds).toBe(590);
 
     session = toggleReturnFluidLoop(session);
     expect(session.returnFluidLoopActive).toBe(false);
@@ -302,7 +302,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(session.ownedParcelIds).toEqual([]);
     expect(session.wells).toEqual([]);
     expect(session.surveys).toEqual([]);
-    expect(session.plant.roundTimeRemainingSeconds).toBe(240);
+    expect(session.plant.roundTimeRemainingSeconds).toBe(600);
 
     session = {
       ...session,

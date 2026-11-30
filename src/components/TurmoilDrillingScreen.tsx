@@ -1005,6 +1005,22 @@ export function TurmoilDrillingScreen({
               <clipPath id="parcelClip">
                 <rect x="0" y="0" width="100" height="100" />
               </clipPath>
+
+              {activeParcel.reservoirs
+                .filter((reservoir) => revealedSets.reservoirIds.has(reservoir.id))
+                .map((reservoir) => {
+                  const clipId = `drill-res-clip-${reservoir.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                  return (
+                    <clipPath key={clipId} id={clipId}>
+                      <ellipse
+                        cx={reservoir.center.x}
+                        cy={reservoir.center.y}
+                        rx={reservoir.radius}
+                        ry={reservoir.radius * 0.72}
+                      />
+                    </clipPath>
+                  );
+                })}
             </defs>
 
             {/* Left Depth Axis Ruler (x: -9 to 0) */}
@@ -1305,43 +1321,84 @@ export function TurmoilDrillingScreen({
 
               {activeParcel.reservoirs
                 .filter((reservoir) => revealedSets.reservoirIds.has(reservoir.id))
-                .map((reservoir) => (
-                  <g key={reservoir.id} className="tf-magma-chamber" filter="url(#lavaBloom)">
-                    <ellipse
-                      cx={reservoir.center.x}
-                      cy={reservoir.center.y}
-                      rx={reservoir.radius}
-                      ry={reservoir.radius * 0.72}
-                      fill="url(#magmaGlow)"
-                      stroke="#fbbf24"
-                      strokeWidth="0.9"
-                    />
-                    <circle
-                      cx={reservoir.center.x - reservoir.radius * 0.3}
-                      cy={reservoir.center.y - reservoir.radius * 0.15}
-                      r={Math.max(1.2, reservoir.radius * 0.16)}
-                      fill="#fef08a"
-                      opacity="0.9"
-                    />
-                    <circle
-                      cx={reservoir.center.x + reservoir.radius * 0.28}
-                      cy={reservoir.center.y + reservoir.radius * 0.18}
-                      r={Math.max(1.4, reservoir.radius * 0.2)}
-                      fill="#fed7aa"
-                      opacity="0.85"
-                    />
-                    <text
-                      x={reservoir.center.x}
-                      y={reservoir.center.y + 1.1}
-                      textAnchor="middle"
-                      fill="#ffffff"
-                      fontSize="2.4"
-                      fontWeight="900"
-                    >
-                      {Math.round(reservoir.temperature)}°C
-                    </text>
-                  </g>
-                ))}
+                .map((reservoir) => {
+                  const rx = reservoir.radius;
+                  const ry = reservoir.radius * 0.72;
+                  const fillRatio =
+                    reservoir.initialHeat > 0
+                      ? Math.max(0, Math.min(1, reservoir.remainingHeat / reservoir.initialHeat))
+                      : 0;
+                  const isDepletedRes = fillRatio <= 0.005;
+                  const lavaHeight = fillRatio * (ry * 2);
+                  const lavaTopY = reservoir.center.y + ry - lavaHeight;
+                  const clipId = `drill-res-clip-${reservoir.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                  return (
+                    <g key={reservoir.id} className="tf-magma-chamber">
+                      <ellipse
+                        cx={reservoir.center.x}
+                        cy={reservoir.center.y}
+                        rx={rx}
+                        ry={ry}
+                        fill="#1a0c0c"
+                        stroke={isDepletedRes ? '#64748b' : '#fbbf24'}
+                        strokeWidth="0.9"
+                      />
+                      <g clipPath={`url(#${clipId})`} className="tf-magma-level">
+                        {!isDepletedRes && (
+                          <rect
+                            className="tf-magma-level-fill"
+                            x={reservoir.center.x - rx - 1}
+                            y={lavaTopY}
+                            width={rx * 2 + 2}
+                            height={lavaHeight + 1}
+                            fill="url(#magmaGlow)"
+                            filter="url(#lavaBloom)"
+                          />
+                        )}
+                        {fillRatio > 0.02 && fillRatio < 0.99 && (
+                          <path
+                            className="tf-magma-surface"
+                            d={`M ${reservoir.center.x - rx} ${lavaTopY} Q ${reservoir.center.x - rx * 0.4} ${lavaTopY - 0.55}, ${reservoir.center.x} ${lavaTopY} T ${reservoir.center.x + rx} ${lavaTopY}`}
+                            fill="none"
+                            stroke="#fef08a"
+                            strokeWidth="0.65"
+                            opacity="0.95"
+                          />
+                        )}
+                      </g>
+                      <ellipse
+                        cx={reservoir.center.x}
+                        cy={reservoir.center.y}
+                        rx={rx}
+                        ry={ry}
+                        fill="none"
+                        stroke={isDepletedRes ? '#64748b' : '#fbbf24'}
+                        strokeWidth="0.9"
+                      />
+                      <text
+                        x={reservoir.center.x}
+                        y={reservoir.center.y + 0.4}
+                        textAnchor="middle"
+                        fill="#ffffff"
+                        fontSize="2.3"
+                        fontWeight="900"
+                      >
+                        {isDepletedRes ? 'EMPTY' : `${Math.round(reservoir.temperature)}°C`}
+                      </text>
+                      <text
+                        x={reservoir.center.x}
+                        y={reservoir.center.y + 2.6}
+                        textAnchor="middle"
+                        fill={isDepletedRes ? '#94a3b8' : '#fde68a'}
+                        fontSize="1.65"
+                        fontWeight="800"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        {Math.round(fillRatio * 100)}%
+                      </text>
+                    </g>
+                  );
+                })}
 
               {(activeParcel.minerals ?? [])
                 .filter((mineral) => revealedSets.mineralIds.has(mineral.id))

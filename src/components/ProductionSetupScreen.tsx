@@ -1,3 +1,4 @@
+import { SIMULATION_DEFAULTS } from '../simulation/constants';
 import type {
   PlantChainState,
   PlantTelemetry,
@@ -78,7 +79,9 @@ export function ProductionSetupScreen({
   const marketPrice = Math.round(plant?.marketPricePerMWh ?? currentPrice);
   const revenuePerSec = ((exportRateMW / 3600) * marketPrice).toFixed(2);
   const roundTimeRemaining =
-    plant?.roundTimeRemainingSeconds ?? telemetry.roundTimeRemainingSeconds ?? 240;
+    plant?.roundTimeRemainingSeconds ??
+    telemetry.roundTimeRemainingSeconds ??
+    SIMULATION_DEFAULTS.roundDurationSeconds;
 
   const depletionPct = Math.max(
     0,

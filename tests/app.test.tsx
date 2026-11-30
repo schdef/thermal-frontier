@@ -1,8 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 import App from '../src/App';
+import { createRoundSession } from '../src/game/session';
+import { saveSession } from '../src/game/storage';
 
 describe('Thermal Frontier game shell', () => {
+  afterEach(() => {
+    localStorage.clear();
+  });
   test('starts on Planet Introduction (Zephyr-7) with 4-step navigation', () => {
     const markup = renderToStaticMarkup(<App />);
 
@@ -40,5 +45,23 @@ describe('Thermal Frontier game shell', () => {
     expect(markup).toContain('Reset');
     expect(markup).toContain('Ledger');
     expect(markup).toContain('tf-phase-rail');
+  });
+
+  test('renders Live Ops with 10:00 round clock, +1k grant button, and doubled rover capacity tiers', () => {
+    const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
+    const ownedId = base.parcels[0].id;
+    saveSession({
+      ...base,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+    });
+
+    const markup = renderToStaticMarkup(<App />);
+
+    expect(markup).toContain('10:00');
+    expect(markup).toContain('+1k');
+    expect(markup).not.toContain('+1 Mio');
+    expect(markup).toContain('130 TH, 21 u/s');
   });
 });

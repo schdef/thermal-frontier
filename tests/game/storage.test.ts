@@ -75,7 +75,7 @@ describe('local round persistence (SaveSystem)', () => {
     expect(loaded?.echoScans).toEqual([]);
     expect(loaded?.drillSpeedLevel).toBe(1);
     expect(loaded?.ledger).toEqual([]);
-    expect(loaded?.plant.roundDurationSeconds).toBe(240);
+    expect(loaded?.plant.roundDurationSeconds).toBe(600);
     expect(loaded?.resourceDepletion.thermalDepletionPercent).toBe(0);
 
     // Legacy alias compatibility
@@ -140,5 +140,52 @@ describe('local round persistence (SaveSystem)', () => {
     expect(loaded?.assignedParcelByCompany).toEqual({});
     expect(loaded?.companyParcels).toEqual({});
     expect(loaded?.scanCars).toEqual([]);
+  });
+
+  it('migrates legacy 240s saved sessions to the 600s round duration while preserving completed rounds', () => {
+    const storage = memoryStorage();
+    const session = createRoundSession(88);
+
+    const activeLegacy = {
+      ...session,
+      roundDurationSeconds: 240,
+      plant: {
+        ...session.plant,
+        operatingState: 'running' as const,
+        roundDurationSeconds: 240,
+        roundTimeRemainingSeconds: 200,
+      },
+      plantTelemetry: {
+        ...session.plantTelemetry,
+        roundTimeRemainingSeconds: 200,
+      },
+    };
+    storage.setItem(ROUND_SESSION_KEY, JSON.stringify(activeLegacy));
+    const migratedActive = loadSession(storage);
+    expect(migratedActive?.roundDurationSeconds).toBe(600);
+    expect(migratedActive?.plant.roundDurationSeconds).toBe(600);
+    expect(migratedActive?.plant.roundTimeRemainingSeconds).toBe(560);
+    expect(migratedActive?.plantTelemetry.roundTimeRemainingSeconds).toBe(560);
+
+    const completedLegacy = {
+      ...session,
+      roundDurationSeconds: 240,
+      plant: {
+        ...session.plant,
+        operatingState: 'completed' as const,
+        roundDurationSeconds: 240,
+        roundTimeRemainingSeconds: 0,
+      },
+      plantTelemetry: {
+        ...session.plantTelemetry,
+        roundTimeRemainingSeconds: 0,
+      },
+    };
+    storage.setItem(ROUND_SESSION_KEY, JSON.stringify(completedLegacy));
+    const migratedCompleted = loadSession(storage);
+    expect(migratedCompleted?.roundDurationSeconds).toBe(600);
+    expect(migratedCompleted?.plant.roundDurationSeconds).toBe(600);
+    expect(migratedCompleted?.plant.operatingState).toBe('completed');
+    expect(migratedCompleted?.plant.roundTimeRemainingSeconds).toBe(0);
   });
 });

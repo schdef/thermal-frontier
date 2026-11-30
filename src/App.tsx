@@ -492,7 +492,7 @@ function App({ initialPhase }: AppProps) {
           setSession((current) => upgradeDepotCapacity(current))
         }
         onAddTestCredits={() =>
-          setSession((current) => addTestCredits(current))
+          setSession((current) => addTestCredits(current, 1_000))
         }
         onTogglePause={() =>
           setSession((current) => toggleSimulationPause(current))

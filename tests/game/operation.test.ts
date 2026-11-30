@@ -38,10 +38,10 @@ describe('networked operation & simulation loop', () => {
     expect(operated.pipeHeatLoss).toBeGreaterThanOrEqual(0);
     expect(operated.powerGeneratedMWh).toBeGreaterThan(0);
     expect(operated.salesRevenue).toBeGreaterThan(0);
-    expect(operated.plant.roundTimeRemainingSeconds).toBe(210);
+    expect(operated.plant.roundTimeRemainingSeconds).toBe(570);
   });
 
-  it('respects pause and speed multipliers via tickSession and completes at 240s', () => {
+  it('respects pause and speed multipliers via tickSession and completes at 600s', () => {
     let session = createRoundSession(42, 10_000);
     const parcel = session.parcels[0];
     const reservoir = parcel.reservoirs[0];
@@ -62,9 +62,9 @@ describe('networked operation & simulation loop', () => {
     session = setSimulationSpeed(session, 3);
     const fastTick = tickSession(session, 10);
     expect(fastTick.elapsedSeconds).toBe(30);
-    expect(fastTick.plant.roundTimeRemainingSeconds).toBe(210);
+    expect(fastTick.plant.roundTimeRemainingSeconds).toBe(570);
 
-    const endTick = tickSession(fastTick, 100);
+    const endTick = tickSession(fastTick, 200);
     expect(endTick.plant.operatingState).toBe('completed');
     expect(endTick.plant.roundTimeRemainingSeconds).toBe(0);
     expect(endTick.settlement).toBeDefined();
@@ -129,7 +129,7 @@ describe('networked operation & simulation loop', () => {
     expect(session.plant.storageCapacityTH).toBe(900);
     expect(session.costs.upgrades).toBe(90);
 
-    // Buy 2nd transport rover ($75) & upgrade fleet chassis (Lv 1 -> Lv 2: 65 TH, 21 u/s, $95)
+    // Buy 2nd transport rover ($75) & upgrade fleet chassis (Lv 1 -> Lv 2: 130 TH, 21 u/s, $95)
     session = buyTransportRover(session);
     expect(session.plant.rovers).toHaveLength(2);
     expect(session.plant.rovers[1].duty).toBe('depot');
@@ -138,7 +138,7 @@ describe('networked operation & simulation loop', () => {
     session = upgradeRoverCapacity(session);
     expect(session.roverCapacityLevel).toBe(2);
     expect(session.plant.roverCapacityLevel).toBe(2);
-    expect(session.plant.rovers.every((r) => r.capacityTH === 65 && r.speedUnitsPerSec === 21)).toBe(true);
+    expect(session.plant.rovers.every((r) => r.capacityTH === 130 && r.speedUnitsPerSec === 21)).toBe(true);
     expect(session.costs.upgrades).toBe(260);
 
     // Hold policy stops dispatch, then East policy routes rovers to East Basin Exchange
@@ -213,20 +213,26 @@ describe('networked operation & simulation loop', () => {
       'depot',
     ]);
 
-    // Requesting 5 on east while west has 4 clamps east to 2
+    // Requesting 5 on east while west has 4 auto-steals from west -> { west: 1, east: 5 }
     session = setMarketVehicleAllocation(session, 'east', 5);
-    expect(session.plant.marketAllocations).toEqual({ west: 4, east: 2 });
+    expect(session.plant.marketAllocations).toEqual({ west: 1, east: 5 });
     expect(session.rovers?.map((r) => r.duty)).toEqual([
       'west',
-      'west',
-      'west',
-      'west',
+      'east',
+      'east',
+      'east',
       'east',
       'east',
     ]);
 
-    // Reducing west to 1 leaves 3 rovers on depot fallback
+    // Increasing east by 1 when all vehicles are allocated auto-decrements west by 1 -> { west: 0, east: 6 }
+    session = setMarketVehicleAllocation(session, 'east', 6);
+    expect(session.plant.marketAllocations).toEqual({ west: 0, east: 6 });
+
+    // Setting west to 1 auto-steals 1 from east -> { west: 1, east: 5 }, then reducing east to 2 leaves 3 rovers on depot fallback
     session = setMarketVehicleAllocation(session, 'west', 1);
+    expect(session.plant.marketAllocations).toEqual({ west: 1, east: 5 });
+    session = setMarketVehicleAllocation(session, 'east', 2);
     expect(session.plant.marketAllocations).toEqual({ west: 1, east: 2 });
     expect(session.rovers?.map((r) => r.duty)).toEqual([
       'west',

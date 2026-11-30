@@ -23,8 +23,10 @@ import {
   isRoundEnded,
   MW_PER_TH_PER_SEC,
   reconcileRoverDuties,
+  ROVER_MIN_DISPATCH_LOAD_FRACTION,
   updateSimulation,
 } from '../../src/simulation/update';
+import { settleGameState } from '../../src/simulation/settlement';
 import type { GameState } from '../../src/game/types';
 
 function makeOperateState(
@@ -351,7 +353,7 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
         wellheadX: 20,
         depotX: 50,
         wellheadBufferTH: 15,
-        storageTankTH: 35,
+        storageTankTH: 75,
         rovers: [
           {
             ...base.plant.rovers[0],
@@ -360,27 +362,27 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
             targetSide: 'west',
             state: 'idle',
             cargoTH: 0,
-            capacityTH: 40,
+            capacityTH: 80,
             speedUnitsPerSec: 16,
           },
         ],
       },
-      storageTherm: 35,
+      storageTherm: 75,
     };
 
-    // 1) At wellheadX=20: loads 15 TH from wellheadBufferTH (< 40 cap), transitions to 'to_depot_load'
+    // 1) At wellheadX=20: loads 15 TH from wellheadBufferTH (< 80 cap), transitions to 'to_depot_load'
     const afterWellheadLoad = updateSimulation(0.25, preloaded);
     expect(afterWellheadLoad.plant.wellheadBufferTH).toBe(0);
     expect(afterWellheadLoad.plant.rovers[0].cargoTH).toBe(15);
     expect(afterWellheadLoad.plant.rovers[0].state).toBe('to_depot_load');
 
-    // 2) Drives 30 units (20 -> 50 at 16 u/s = 1.875s): arrives at depotX=50, tops up 25 TH -> outbound with 40 TH
+    // 2) Drives 30 units (20 -> 50 at 16 u/s = 1.875s): arrives at depotX=50, tops up 65 TH -> outbound with 80 TH
     const afterDepotTopup = updateSimulation(2.0, afterWellheadLoad);
     expect(afterDepotTopup.plant.storageTankTH).toBe(10);
-    expect(afterDepotTopup.plant.rovers[0].cargoTH).toBe(40);
+    expect(afterDepotTopup.plant.rovers[0].cargoTH).toBe(80);
     expect(afterDepotTopup.plant.rovers[0].state).toBe('outbound');
 
-    // 3) Drives from depotX=50 to markets.west.x=6 (44 units / 16 u/s = 2.75s): sells 40 TH and starts returning
+    // 3) Drives from depotX=50 to markets.west.x=6 (44 units / 16 u/s = 2.75s): sells 80 TH and starts returning
     const afterSale = updateSimulation(3.0, afterDepotTopup);
     expect(afterSale.plant.rovers[0].tripsCompleted).toBe(1);
     expect(afterSale.plant.rovers[0].cargoTH).toBe(0);
@@ -529,5 +531,44 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(ended.plant.operatingState).toBe('completed');
     expect(ended.plant.roundTimeRemainingSeconds).toBe(0);
     expect(ended.settlement).toBeDefined();
+  });
+
+  it('accumulates at least minimum rover dispatch load during 50ms live ticks (preventing $1 micro-hauls) and delivers profitable 600s round', () => {
+    const initial = makeOperateState(
+      { roundDurationSeconds: 600 },
+      { marketAllocations: { west: 0, east: 1 }, roundDurationSeconds: 600 },
+    );
+
+    const minExpectedCargo = initial.plant.rovers[0].capacityTH * ROVER_MIN_DISPATCH_LOAD_FRACTION;
+    let sim = initial;
+    let prevRevenue = 0;
+    let prevTrips = 0;
+    const tripRevenues: number[] = [];
+
+    // Simulate 120 seconds at 50ms (0.05s) frame steps — matching App's live loop
+    for (let i = 0; i < 2400; i++) {
+      sim = updateSimulation(0.05, sim);
+      const rover = sim.plant.rovers[0];
+      if (rover.state === 'outbound') {
+        expect(rover.cargoTH).toBeGreaterThanOrEqual(minExpectedCargo - 1e-6);
+      }
+      if (rover.tripsCompleted > prevTrips) {
+        tripRevenues.push(rover.totalRevenueEarned - prevRevenue);
+        prevTrips = rover.tripsCompleted;
+        prevRevenue = rover.totalRevenueEarned;
+      }
+    }
+
+    expect(tripRevenues.length).toBeGreaterThanOrEqual(3);
+    for (const rev of tripRevenues) {
+      expect(rev).toBeGreaterThanOrEqual(35);
+    }
+
+    // Complete full 600s round and confirm positive net profit after round costs
+    const completed = updateSimulation(481, sim);
+    expect(isRoundEnded(completed)).toBe(true);
+    const settlement = completed.settlement ?? settleGameState(completed);
+    expect(settlement.revenue).toBeGreaterThan(settlement.totalCosts);
+    expect(settlement.profit).toBeGreaterThan(1_000);
   });
 });

@@ -394,7 +394,13 @@ export function checkReservoirCollisions(parcel: Parcel, path: Point[]): Reservo
 
   return parcel.reservoirs.filter((reservoir) =>
     path.slice(1).some((point, index) =>
-      segmentIntersectsCircle(path[index], point, reservoir.center, reservoir.radius),
+      segmentIntersectsEllipse(
+        path[index],
+        point,
+        reservoir.center,
+        reservoir.radius * 0.9,
+        reservoir.radius * 0.72 * 0.9,
+      ),
     ),
   );
 }
@@ -1419,6 +1425,26 @@ export function clearWaypoints(
   return [{ ...startingSurfacePoint }];
 }
 
+function computeEchoScanConfidence(
+  targetId: string,
+  priorPingCounts: Map<string, number>,
+): {
+  scanCount: number;
+  confidence: number;
+  jitterScale: number;
+  radiusScale: number;
+} {
+  const prevCount = priorPingCounts.get(targetId) ?? 0;
+  const scanCount = prevCount + 1;
+  const confidence = Math.round(Math.min(0.98, 1 - 0.58 * Math.pow(0.52, scanCount - 1)) * 100) / 100;
+  return {
+    scanCount,
+    confidence,
+    jitterScale: 1 - confidence * 0.72,
+    radiusScale: 1.65 - confidence * 0.72,
+  };
+}
+
 /**
  * Perform a subsurface echo scan from a surface scan-car position `scanX` (0..100).
  * Returns approximate jittered echoes for formations within horizontal sweep radius
@@ -1430,28 +1456,44 @@ export function performUndergroundEchoScan(
   cost: number = SIMULATION_DEFAULTS.echoScanCost,
   seed = 42,
   timestamp = Date.now(),
+  existingEchoScans?: EchoScanRecord[],
 ): EchoScanRecord {
   const clampedX = Math.max(0, Math.min(100, scanX));
   const radiusX = SIMULATION_DEFAULTS.echoScanRadiusX;
   const rng = seededRandom((seed ^ Math.round(clampedX * 131) ^ 0x9e3779b9) >>> 0);
+  const priorPingCounts = new Map<string, number>();
+  for (const record of existingEchoScans ?? []) {
+    for (const ping of record.pings ?? []) {
+      if (ping.targetId) {
+        priorPingCounts.set(ping.targetId, (priorPingCounts.get(ping.targetId) ?? 0) + 1);
+      }
+    }
+  }
   const pings: EchoPing[] = [];
 
   (parcel.reservoirs ?? []).forEach((res, idx) => {
     const dx = Math.abs(res.center.x - clampedX);
     if (dx <= radiusX) {
-      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 3.5, 8.5);
-      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 4.0, 9.5);
+      const { scanCount, confidence, jitterScale, radiusScale } = computeEchoScanConfidence(
+        res.id,
+        priorPingCounts,
+      );
+      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 3.5, 8.5) * jitterScale;
+      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 4.0, 9.5) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, res.center.x + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(24, Math.min(94, res.center.y + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.25, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;
       const lowBand = Math.max(100, Math.floor((res.temperature - 25) / 40) * 40);
       pings.push({
         id: `echo-thermal-${Math.round(clampedX)}-${idx + 1}`,
+        targetId: res.id,
         kind: 'thermal',
         approxX,
         approxY,
-        radius: Math.round(Math.max(10, res.radius * 1.45) * 10) / 10,
+        radius: Math.round(Math.max(10, res.radius * 1.45) * radiusScale * 10) / 10,
         strength,
+        scanCount,
+        confidence,
         tempBand: `${lowBand}–${lowBand + 60}°C`,
         label: 'Thermal Anomaly Echo',
       });
@@ -1461,18 +1503,25 @@ export function performUndergroundEchoScan(
   (parcel.minerals ?? []).forEach((mineral, idx) => {
     const dx = Math.abs(mineral.position.x - clampedX);
     if (dx <= radiusX) {
-      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.5, 6.5);
-      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 3.0, 7.5);
+      const { scanCount, confidence, jitterScale, radiusScale } = computeEchoScanConfidence(
+        mineral.id,
+        priorPingCounts,
+      );
+      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.5, 6.5) * jitterScale;
+      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 3.0, 7.5) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, mineral.position.x + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(22, Math.min(92, mineral.position.y + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.25, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;
       pings.push({
         id: `echo-mineral-${Math.round(clampedX)}-${idx + 1}`,
+        targetId: mineral.id,
         kind: 'mineral',
         approxX,
         approxY,
-        radius: 9,
+        radius: Math.round(9 * radiusScale * 10) / 10,
         strength,
+        scanCount,
+        confidence,
         label: 'Mineral Vein Resonance',
       });
     }
@@ -1486,20 +1535,27 @@ export function performUndergroundEchoScan(
         ? 0
         : Math.min(Math.abs(clampedX - minX), Math.abs(clampedX - maxX));
     if (dx <= radiusX) {
+      const { scanCount, confidence, jitterScale, radiusScale } = computeEchoScanConfidence(
+        fault.id,
+        priorPingCounts,
+      );
       const midX = (fault.start.x + fault.end.x) / 2;
       const midY = (fault.start.y + fault.end.y) / 2;
-      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.0, 5.5);
-      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.5, 6.0);
+      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.0, 5.5) * jitterScale;
+      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.5, 6.0) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, midX + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(22, Math.min(92, midY + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.3, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;
       pings.push({
         id: `echo-fault-${Math.round(clampedX)}-${idx + 1}`,
+        targetId: fault.id,
         kind: 'fault',
         approxX,
         approxY,
-        radius: 10,
+        radius: Math.round(10 * radiusScale * 10) / 10,
         strength,
+        scanCount,
+        confidence,
         label: fault.severity === 'critical' ? 'Severe Shear Fault Echo' : 'Fault Seam Echo',
       });
     }

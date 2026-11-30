@@ -50,6 +50,19 @@ interface LayerBlueprint {
 }
 
 /**
+ * Compute finite thermal capacity (TH) from a reservoir's visual radius (`∝ radius²`),
+ * so larger subterranean chambers drain noticeably more slowly than small pockets.
+ */
+export function computeReservoirCapacityTH(
+  radius: number,
+  densityFactor = 1,
+  heatPerRadiusSq = 11,
+): number {
+  const r = Math.max(1, radius);
+  return Math.round(r * r * heatPerRadiusSq * Math.max(0.1, densityFactor));
+}
+
+/**
  * Generate deterministic parcels for any PlanetConfig using Mulberry32 PRNG.
  * Produces underground geology (>=2 reservoirs, layers, aquifers, faults, minerals)
  * and correlated 2D top-down surfaceFeatures without leaking reservoir data in publicClues.
@@ -89,7 +102,9 @@ export function generatePlanetParcels(
     const primaryY = randomBetween(random, 62, 86);
     const primaryX = randomBetween(random, 22, 78);
     const primaryTemp = Math.round(clamp(getBiomeReservoirTemp(biome, random), minThermalC, maxThermalC));
-    const primaryInitialHeat = Math.round(randomBetween(random, 850, 1_450));
+    const primaryRadius = Math.round(randomBetween(random, 9, 14));
+    const primaryDensity = randomBetween(random, 0.92, 1.08);
+    const primaryInitialHeat = computeReservoirCapacityTH(primaryRadius, primaryDensity, 11);
     const primaryFlow = Math.round(randomBetween(random, 8, 14));
 
     const secondarySideRight = primaryX < 50;
@@ -100,7 +115,9 @@ export function generatePlanetParcels(
     const secondaryTemp = Math.round(
       clamp(primaryTemp * randomBetween(random, 0.72, 0.88), minThermalC * 0.8, maxThermalC),
     );
-    const secondaryInitialHeat = Math.round(randomBetween(random, 480, 820));
+    const secondaryRadius = Math.round(randomBetween(random, 7, 11));
+    const secondaryDensity = randomBetween(random, 0.92, 1.08);
+    const secondaryInitialHeat = computeReservoirCapacityTH(secondaryRadius, secondaryDensity, 10);
     const secondaryFlow = Math.round(randomBetween(random, 5, 10));
 
     const isMagmaBiome = biome === 'volcanic' || biome === 'desert' || biome === 'basalt';
@@ -108,7 +125,7 @@ export function generatePlanetParcels(
       {
         id: `${parcelId}-reservoir-1`,
         center: { x: Math.round(primaryX), y: Math.round(primaryY) },
-        radius: Math.round(randomBetween(random, 9, 14)),
+        radius: primaryRadius,
         initialTemperature: primaryTemp,
         temperature: primaryTemp,
         pressure: Math.round(randomBetween(random, 70, 110)),
@@ -123,7 +140,7 @@ export function generatePlanetParcels(
       {
         id: `${parcelId}-reservoir-2`,
         center: { x: Math.round(secondaryX), y: Math.round(secondaryY) },
-        radius: Math.round(randomBetween(random, 7, 11)),
+        radius: secondaryRadius,
         initialTemperature: secondaryTemp,
         temperature: secondaryTemp,
         pressure: Math.round(randomBetween(random, 48, 82)),

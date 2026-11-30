@@ -35,9 +35,10 @@ import type {
   WellRecord,
 } from './types';
 
-export const MW_PER_TH_PER_SEC = 18;
-export const BASE_OPERATING_COST_PER_SECOND = 0.35;
-export const RETURN_LOOP_OPERATING_COST_PER_SECOND = 0.1;
+export const MW_PER_TH_PER_SEC = 108;
+export const BASE_OPERATING_COST_PER_SECOND = 0.15;
+export const RETURN_LOOP_OPERATING_COST_PER_SECOND = 0.05;
+export const ROVER_MIN_DISPATCH_LOAD_FRACTION = 0.25;
 export const SIM_MAX_SUBSTEP_SECONDS = 0.25;
 
 export interface CreateInitialPlantChainOptions {
@@ -513,6 +514,7 @@ function stepScanCarEntities(
           0,
           scanSeed,
           Math.round(elapsedAfter * 1000),
+          [...existingEchoScans, ...addedScans],
         );
         addedScans.push(scan);
       }
@@ -576,9 +578,11 @@ function stepTransportRovers(
     wellheadX: number;
     depotX: number;
     wellheadBufferTH: number;
+    wellheadCapacityTH: number;
     storageTankTH: number;
     storageCapacityTH: number;
     roverCapacityLevel: number;
+    hasActiveSupply: boolean;
     marketAllocations: { west: number; east: number };
     markets: { west: MarketExchangeHub; east: MarketExchangeHub };
   },
@@ -606,6 +610,24 @@ function stepTransportRovers(
     rover: TransportRoverEntity,
     duty: MarketExchangeSide,
   ): TransportRoverEntity => {
+    const minDispatchTH = Math.min(
+      rover.capacityTH,
+      Math.max(1, rover.capacityTH * ROVER_MIN_DISPATCH_LOAD_FRACTION),
+    );
+    const availableWithDepot = rover.cargoTH + wellheadTH + tankTH;
+    const canMeetMinFromWellhead = rover.cargoTH + wellheadTH >= minDispatchTH - 1e-6;
+    const canMeetMinWithDepot = tankTH > 0 && availableWithDepot >= minDispatchTH - 1e-6;
+
+    if (params.hasActiveSupply && !canMeetMinFromWellhead && !canMeetMinWithDepot) {
+      return {
+        ...rover,
+        x: params.wellheadX,
+        targetSide: duty,
+        state: 'idle',
+        cargoTH: rover.cargoTH,
+      };
+    }
+
     const takeExit = Math.min(Math.max(0, rover.capacityTH - rover.cargoTH), wellheadTH);
     wellheadTH = Math.max(0, wellheadTH - takeExit);
     let nextCargo = rover.cargoTH + takeExit;
@@ -615,7 +637,7 @@ function stepTransportRovers(
         const takeDepot = Math.min(rover.capacityTH - nextCargo, tankTH);
         tankTH = Math.max(0, tankTH - takeDepot);
         nextCargo += takeDepot;
-      } else {
+      } else if (!params.hasActiveSupply || nextCargo + tankTH >= minDispatchTH - 1e-6) {
         return {
           ...rover,
           x: params.wellheadX,
@@ -626,7 +648,11 @@ function stepTransportRovers(
       }
     }
 
-    if (nextCargo > 0) {
+    const readyToDepart = params.hasActiveSupply
+      ? nextCargo >= minDispatchTH - 1e-6
+      : nextCargo > 0;
+
+    if (readyToDepart) {
       addConvoyMW(nextCargo, rover.speedUnitsPerSec, params.markets[duty]);
       return {
         ...rover,
@@ -642,13 +668,33 @@ function stepTransportRovers(
       x: params.wellheadX,
       targetSide: duty,
       state: 'idle',
-      cargoTH: 0,
+      cargoTH: nextCargo,
     };
   };
 
   /** Load from wellheadBufferTH into depot-bound vehicle when depot has free space. */
   const resolveDepotLoadAtWellhead = (rover: TransportRoverEntity): TransportRoverEntity => {
     const depotSpace = Math.max(0, storageCapacityTH - tankTH);
+    const minDepotBatchTH = Math.min(
+      rover.capacityTH,
+      depotSpace,
+      Math.max(10, rover.capacityTH * 0.2),
+    );
+    const potentialCargo = rover.cargoTH + Math.min(wellheadTH, depotSpace);
+    const readyToBatch =
+      !params.hasActiveSupply ||
+      potentialCargo >= minDepotBatchTH - 1e-6 ||
+      wellheadTH >= params.wellheadCapacityTH * 0.85;
+
+    if (params.hasActiveSupply && depotSpace > 0 && !readyToBatch) {
+      return {
+        ...rover,
+        x: params.wellheadX,
+        state: 'idle',
+        cargoTH: rover.cargoTH,
+      };
+    }
+
     const takeExit = Math.min(Math.max(0, rover.capacityTH - rover.cargoTH), wellheadTH, depotSpace);
     wellheadTH = Math.max(0, wellheadTH - takeExit);
     const nextCargo = rover.cargoTH + takeExit;
@@ -739,6 +785,10 @@ function stepTransportRovers(
 
     // 3. Market-bound duty ('west' | 'east')
     if (duty === 'west' || duty === 'east') {
+      const minDispatchTH = Math.min(
+        rover.capacityTH,
+        Math.max(1, rover.capacityTH * ROVER_MIN_DISPATCH_LOAD_FRACTION),
+      );
       if (rover.state === 'to_depot_load') {
         const move = moveRoverToward(rover.x, params.depotX, moveDist);
         if (!move.arrived) {
@@ -747,7 +797,10 @@ function stepTransportRovers(
         const takeDepot = Math.min(Math.max(0, rover.capacityTH - rover.cargoTH), tankTH);
         tankTH = Math.max(0, tankTH - takeDepot);
         const nextCargo = rover.cargoTH + takeDepot;
-        if (nextCargo > 0) {
+        const readyToDepart = params.hasActiveSupply
+          ? nextCargo >= minDispatchTH - 1e-6
+          : nextCargo > 0;
+        if (readyToDepart) {
           addConvoyMW(nextCargo, rover.speedUnitsPerSec, params.markets[duty]);
           return {
             ...rover,
@@ -758,9 +811,9 @@ function stepTransportRovers(
           };
         }
         if (isCoLocated) {
-          return { ...rover, x: params.wellheadX, targetSide: duty, state: 'idle' as const, cargoTH: 0 };
+          return { ...rover, x: params.wellheadX, targetSide: duty, state: 'idle' as const, cargoTH: nextCargo };
         }
-        return { ...rover, x: params.depotX, targetSide: duty, state: 'to_wellhead' as const, cargoTH: 0 };
+        return { ...rover, x: params.depotX, targetSide: duty, state: 'to_wellhead' as const, cargoTH: nextCargo };
       }
 
       if (rover.state === 'to_depot_store') {
@@ -768,7 +821,10 @@ function stepTransportRovers(
         if (rover.cargoTH < rover.capacityTH && tankTH > 0) {
           return { ...rover, targetSide: duty, state: 'to_depot_load' as const };
         }
-        if (rover.cargoTH > 0) {
+        const readyToRedirect = params.hasActiveSupply
+          ? rover.cargoTH >= minDispatchTH - 1e-6
+          : rover.cargoTH > 0;
+        if (readyToRedirect) {
           addConvoyMW(rover.cargoTH, rover.speedUnitsPerSec, params.markets[duty]);
           return { ...rover, targetSide: duty, state: 'outbound' as const };
         }
@@ -1049,15 +1105,23 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   // 3. Dual oscillating markets + transport rovers
   const nextMarkets = evaluateDualMarkets(nextElapsed, currentPlant.markets);
   const allReservoirsDepleted = refs.length > 0 && totalRemainingHeat <= 0;
+  const hasActiveSupply =
+    totalThermalOutput > 0 &&
+    refs.some((ref) => {
+      const updated = updatedReservoirsById.get(ref.reservoir.id) ?? ref.reservoir;
+      return updated.remainingHeat > 0;
+    });
 
   const roverStep = stepTransportRovers(currentPlant.rovers, {
     dt: stepDt,
     wellheadX,
     depotX: currentPlant.depotX,
     wellheadBufferTH: bufferedWellheadTH,
+    wellheadCapacityTH,
     storageTankTH: currentTankTH,
     storageCapacityTH,
     roverCapacityLevel: currentPlant.roverCapacityLevel,
+    hasActiveSupply,
     marketAllocations: currentPlant.marketAllocations,
     markets: nextMarkets,
   });
@@ -1359,7 +1423,7 @@ export function updateSimulation(deltaTime: number, state: GameState): GameState
   }
 
   let next = state;
-  while (remaining > 1e-9) {
+  while (remaining > 0) {
     const subDt = Math.min(SIM_MAX_SUBSTEP_SECONDS, remaining);
     const stepped = stepOperateSingle(subDt, next);
     next = stepped;

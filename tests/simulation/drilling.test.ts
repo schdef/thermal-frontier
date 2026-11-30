@@ -180,6 +180,24 @@ describe('manual drilling & segment-aware geometry', () => {
     expect(checkFaultCollisions(parcel, minorFaultPath).map((f) => f.id)).toContain('fault-minor');
   });
 
+  it('requires pipes to enter inside the drawn reservoir ellipse and ignores the outer vertical skirt', () => {
+    const parcel = makeDeterministicTestParcel();
+    const res = parcel.reservoirs[0]; // center (60, 75), radius 10
+    const skirtY = res.center.y + res.radius * 0.85; // 83.5: inside radius (10) but outside 0.72 * 0.9 * radius (6.48)
+
+    const outerSkirtPath = [
+      { x: res.center.x - res.radius, y: skirtY },
+      { x: res.center.x + res.radius, y: skirtY },
+    ];
+    expect(checkReservoirCollisions(parcel, outerSkirtPath)).toHaveLength(0);
+
+    const interiorPath = [
+      { x: res.center.x - res.radius, y: res.center.y + res.radius * 0.5 },
+      { x: res.center.x + res.radius, y: res.center.y + res.radius * 0.5 },
+    ];
+    expect(checkReservoirCollisions(parcel, interiorPath).map((r) => r.id)).toContain(res.id);
+  });
+
   it('validates surface start, parcel bounds, hairpin reversals, disconnected segments, and blocking faults', () => {
     const parcel = makeDeterministicTestParcel();
 
@@ -427,6 +445,37 @@ describe('manual drilling & segment-aware geometry', () => {
       thermalPings[0].approxX !== primaryRes.center.x ||
         thermalPings[0].approxY !== primaryRes.center.y,
     ).toBe(true);
+    expect(thermalPings[0].targetId).toBe(primaryRes.id);
+    expect(thermalPings[0].scanCount).toBe(1);
+    expect(thermalPings[0].confidence).toBe(0.42);
+  });
+
+  it('increases echo finding confidence and shrinks jitter & halo radius across repeated scan sweeps', () => {
+    const parcel = makeDeterministicTestParcel();
+    const primaryRes = parcel.reservoirs[0];
+    const scans = [];
+    const pings = [];
+
+    for (let i = 0; i < 4; i++) {
+      const scan = performUndergroundEchoScan(parcel, 60, 35, 42, 1000 + i * 100, scans);
+      scans.push(scan);
+      const thermal = scan.pings.find((p) => p.targetId === primaryRes.id)!;
+      expect(thermal).toBeDefined();
+      pings.push(thermal);
+    }
+
+    expect(pings.map((p) => p.scanCount)).toEqual([1, 2, 3, 4]);
+    expect(pings.map((p) => p.confidence)).toEqual([0.42, 0.7, 0.84, 0.92]);
+
+    // Halo radius shrinks monotonically as confidence increases
+    expect(pings[1].radius).toBeLessThan(pings[0].radius);
+    expect(pings[2].radius).toBeLessThan(pings[1].radius);
+    expect(pings[3].radius).toBeLessThan(pings[2].radius);
+
+    // Same seed at scan 4 has strictly tighter jitter offset than at scan 1
+    const dist1 = Math.hypot(pings[0].approxX - primaryRes.center.x, pings[0].approxY - primaryRes.center.y);
+    const dist4 = Math.hypot(pings[3].approxX - primaryRes.center.x, pings[3].approxY - primaryRes.center.y);
+    expect(dist4).toBeLessThan(dist1);
   });
 
   it('computes progressive drilling durations across upgrade tiers and interpolates drill head state', () => {

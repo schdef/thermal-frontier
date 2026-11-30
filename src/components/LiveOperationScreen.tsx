@@ -608,12 +608,15 @@ export function LiveOperationScreen({
     for (const rover of activePlant.rovers) {
       const prev = prevMap[rover.id];
       if (prev && rover.tripsCompleted > prev.trips) {
-        const delta = Math.max(1, Math.round(rover.totalRevenueEarned - prev.revenue));
-        spawned.push({
-          id: `${rover.id}-${rover.tripsCompleted}-${Date.now()}`,
-          side: rover.targetSide,
-          label: `+$${delta}`,
-        });
+        const rawDelta = rover.totalRevenueEarned - prev.revenue;
+        if (rawDelta > 0.01) {
+          const formatted = rawDelta >= 1 ? Math.round(rawDelta).toString() : rawDelta.toFixed(2);
+          spawned.push({
+            id: `${rover.id}-${rover.tripsCompleted}-${Date.now()}`,
+            side: rover.targetSide,
+            label: `+$${formatted}`,
+          });
+        }
       }
       prevMap[rover.id] = {
         trips: rover.tripsCompleted,
@@ -716,13 +719,28 @@ export function LiveOperationScreen({
   }, [allWells, activeParcel, discoveredReservoirIds]);
 
   const visibleEchoPings = useMemo<EchoPing[]>(() => {
-    const byId = new Map<string, EchoPing>();
+    const byTarget = new Map<string, EchoPing>();
     for (const scan of echoScans) {
       for (const ping of scan.pings) {
-        byId.set(ping.id, ping);
+        const key = ping.targetId ?? ping.id;
+        const existing = byTarget.get(key);
+        if (!existing) {
+          byTarget.set(key, ping);
+          continue;
+        }
+        const existingScanCount = existing.scanCount ?? 1;
+        const nextScanCount = ping.scanCount ?? 1;
+        const existingConfidence = existing.confidence ?? existing.strength;
+        const nextConfidence = ping.confidence ?? ping.strength;
+        if (
+          nextScanCount > existingScanCount ||
+          (nextScanCount === existingScanCount && nextConfidence >= existingConfidence)
+        ) {
+          byTarget.set(key, ping);
+        }
       }
     }
-    return Array.from(byId.values());
+    return Array.from(byTarget.values());
   }, [echoScans]);
 
   const surfaceClues = useMemo(() => {
@@ -979,12 +997,12 @@ export function LiveOperationScreen({
     if (onAddTestCredits) {
       onAddTestCredits();
     } else {
-      setLocalBonusCredits((prev) => prev + 1_000_000);
+      setLocalBonusCredits((prev) => prev + 1_000);
     }
     setStageToast({
       id: `test-grant-${Date.now()}`,
       tone: 'positive',
-      text: 'Testing grant: +$1,000,000 credits added.',
+      text: 'Testing grant: +$1,000 credits added.',
     });
   };
 
@@ -1034,7 +1052,9 @@ export function LiveOperationScreen({
   const autoTargetSide = selectTargetMarketSide(activePlant.markets, activePlant.dispatchPolicy);
 
   const roundTimeRemaining =
-    activePlant.roundTimeRemainingSeconds ?? telemetry?.roundTimeRemainingSeconds ?? 240;
+    activePlant.roundTimeRemainingSeconds ??
+    telemetry?.roundTimeRemainingSeconds ??
+    SIMULATION_DEFAULTS.roundDurationSeconds;
   const hasTappedOrDepleted =
     discoveredReservoirIds.length > 0 ||
     allWells.some(
@@ -1455,7 +1475,7 @@ export function LiveOperationScreen({
           </div>
         </div>
 
-        {/* Row 2: Turmoil Market Allocation Wheels + Depot Fallback + Dispatch + Upgrades + Testing (+1 Mio) */}
+        {/* Row 2: Turmoil Market Allocation Wheels + Depot Fallback + Dispatch + Upgrades + Testing (+1k) */}
         <div className="tf-dock-row">
           <div className="tf-dock-group tf-wheels-group">
             <span className="tf-dock-group-tag">Routes</span>
@@ -1522,9 +1542,9 @@ export function LiveOperationScreen({
               type="button"
               className="tf-dock-pill tf-dock-pill--test-credits"
               onClick={handleAddTestCredits}
-              title="Testing grant: add $1,000,000 credits"
+              title="Testing grant: add $1,000 credits"
             >
-              +1 Mio
+              +1k
             </button>
           </div>
         </div>
@@ -1706,6 +1726,21 @@ export function LiveOperationScreen({
             <clipPath id="liveWorldClip">
               <rect x="0" y="0" width={vbWidth} height={VB_H} />
             </clipPath>
+
+            {activeParcel.reservoirs
+              .filter((reservoir) => revealedSets.reservoirIds.has(reservoir.id))
+              .map((reservoir) => {
+                const clipId = `live-res-clip-${reservoir.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                const cx = simXToWorldX(reservoir.center.x, vbWidth);
+                const cy = simYToWorldY(reservoir.center.y);
+                const rx = reservoir.radius * (worldParcelWidth / 100);
+                const ry = reservoir.radius * 0.72 * (WORLD_SUBSURFACE_SPAN / SIM_SUBSURFACE_SPAN);
+                return (
+                  <clipPath key={clipId} id={clipId}>
+                    <ellipse cx={cx} cy={cy} rx={rx} ry={ry} />
+                  </clipPath>
+                );
+              })}
           </defs>
 
           {/* ==============================================================
@@ -1970,10 +2005,20 @@ export function LiveOperationScreen({
                 );
               })}
 
-            {/* Fuzzy Echo Ping Halos (Circles stay 100% round) */}
+            {/* Fuzzy Echo Ping Halos (Circles stay 100% round; shrink & sharpen as confidence grows) */}
             {visibleEchoPings.map((ping) => {
               const cx = simXToWorldX(ping.approxX, vbWidth);
               const cy = simYToWorldY(ping.approxY);
+              const confidence = Math.max(
+                0.2,
+                Math.min(1, ping.confidence ?? ping.strength ?? 0.42),
+              );
+              const confidencePct = Math.round(confidence * 100);
+              const haloRadius = Math.max(4, ping.radius * (1.18 - confidence * 0.28));
+              const ringStrokeWidth = Number((0.35 + confidence * 0.55).toFixed(2));
+              const ringDashArray =
+                confidence >= 0.85 ? undefined : confidence >= 0.65 ? '2.2 1.0' : '1.1 1.5';
+              const ringOpacity = Number((0.48 + confidence * 0.47).toFixed(2));
               const haloFill =
                 ping.kind === 'thermal'
                   ? 'url(#liveEchoThermal)'
@@ -1986,22 +2031,28 @@ export function LiveOperationScreen({
                   : ping.kind === 'mineral'
                     ? '#c084fc'
                     : '#fbbf24';
+              const labelText =
+                ping.kind === 'thermal'
+                  ? `~${ping.tempBand ?? 'Heat?'} · ${confidencePct}%`
+                  : ping.kind === 'mineral'
+                    ? `◆ Mineral · ${confidencePct}%`
+                    : `⚠ Fault · ${confidencePct}%`;
               return (
                 <g
-                  key={ping.id}
+                  key={ping.targetId ?? ping.id}
                   className={`tf-echo-ping tf-echo-ping--${ping.kind}`}
-                  opacity={0.55 + ping.strength * 0.4}
+                  opacity={0.55 + Math.max(ping.strength, confidence) * 0.4}
                 >
-                  <circle cx={cx} cy={cy} r={ping.radius} fill={haloFill} />
+                  <circle cx={cx} cy={cy} r={haloRadius} fill={haloFill} />
                   <circle
                     cx={cx}
                     cy={cy}
-                    r={ping.radius * 0.68}
+                    r={haloRadius * 0.68}
                     fill="none"
                     stroke={strokeColor}
-                    strokeWidth="0.45"
-                    strokeDasharray="1.4 1.4"
-                    opacity="0.72"
+                    strokeWidth={ringStrokeWidth}
+                    strokeDasharray={ringDashArray}
+                    opacity={ringOpacity}
                   />
                   <text
                     x={cx}
@@ -2011,11 +2062,7 @@ export function LiveOperationScreen({
                     fontSize="2.1"
                     fontWeight="800"
                   >
-                    {ping.kind === 'thermal'
-                      ? `~${ping.tempBand ?? 'Heat?'}`
-                      : ping.kind === 'mineral'
-                        ? '◆ Mineral?'
-                        : '⚠ Fault?'}
+                    {labelText}
                   </text>
                 </g>
               );
@@ -2110,35 +2157,82 @@ export function LiveOperationScreen({
               .map((reservoir) => {
                 const cx = simXToWorldX(reservoir.center.x, vbWidth);
                 const cy = simYToWorldY(reservoir.center.y);
-                const heatRatio =
+                const rx = reservoir.radius * (worldParcelWidth / 100);
+                const ry = reservoir.radius * 0.72 * (WORLD_SUBSURFACE_SPAN / SIM_SUBSURFACE_SPAN);
+                const fillRatio =
                   reservoir.initialHeat > 0
-                    ? Math.max(0.15, reservoir.remainingHeat / reservoir.initialHeat)
-                    : 1;
+                    ? Math.max(0, Math.min(1, reservoir.remainingHeat / reservoir.initialHeat))
+                    : 0;
+                const isDepletedRes = fillRatio <= 0.005;
+                const lavaHeight = fillRatio * (ry * 2);
+                const lavaTopY = cy + ry - lavaHeight;
+                const clipId = `live-res-clip-${reservoir.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
                 return (
                   <g
                     key={reservoir.id}
                     className="tf-magma-chamber"
-                    filter="url(#liveThermalBloom)"
-                    opacity={0.4 + 0.6 * heatRatio}
                   >
                     <ellipse
                       cx={cx}
                       cy={cy}
-                      rx={reservoir.radius * 1.15}
-                      ry={reservoir.radius * 0.82}
-                      fill="url(#liveMagmaGlow)"
-                      stroke="#fbbf24"
+                      rx={rx}
+                      ry={ry}
+                      fill="#1a0c0c"
+                      stroke={isDepletedRes ? '#64748b' : '#fbbf24'}
+                      strokeWidth="0.9"
+                    />
+                    <g clipPath={`url(#${clipId})`} className="tf-magma-level">
+                      {!isDepletedRes && (
+                        <rect
+                          className="tf-magma-level-fill"
+                          x={cx - rx - 1}
+                          y={lavaTopY}
+                          width={rx * 2 + 2}
+                          height={lavaHeight + 1}
+                          fill="url(#liveMagmaGlow)"
+                          filter="url(#liveThermalBloom)"
+                        />
+                      )}
+                      {fillRatio > 0.02 && fillRatio < 0.99 && (
+                        <path
+                          className="tf-magma-surface"
+                          d={`M ${cx - rx} ${lavaTopY} Q ${cx - rx * 0.4} ${lavaTopY - 0.55}, ${cx} ${lavaTopY} T ${cx + rx} ${lavaTopY}`}
+                          fill="none"
+                          stroke="#fef08a"
+                          strokeWidth="0.65"
+                          opacity="0.95"
+                        />
+                      )}
+                    </g>
+                    <ellipse
+                      cx={cx}
+                      cy={cy}
+                      rx={rx}
+                      ry={ry}
+                      fill="none"
+                      stroke={isDepletedRes ? '#64748b' : '#fbbf24'}
                       strokeWidth="0.9"
                     />
                     <text
                       x={cx}
-                      y={cy + 1.0}
+                      y={cy + 0.3}
                       textAnchor="middle"
                       fill="#ffffff"
-                      fontSize="2.4"
+                      fontSize="2.3"
                       fontWeight="900"
                     >
-                      {Math.round(reservoir.temperature)}°C
+                      {isDepletedRes ? 'EMPTY' : `${Math.round(reservoir.temperature)}°C`}
+                    </text>
+                    <text
+                      x={cx}
+                      y={cy + 2.5}
+                      textAnchor="middle"
+                      fill={isDepletedRes ? '#94a3b8' : '#fde68a'}
+                      fontSize="1.65"
+                      fontWeight="800"
+                      fontFamily="ui-monospace, monospace"
+                    >
+                      {Math.round(fillRatio * 100)}%
                     </text>
                   </g>
                 );
@@ -2904,12 +2998,12 @@ export function LiveOperationScreen({
                     stroke="#94a3b8"
                     strokeWidth="0.25"
                   />
-                  {/* Glowing orange thermal canister when carrying cargo */}
+                  {/* Glowing orange thermal canister scaled to cargo fraction */}
                   {hasCargo && (
                     <rect
                       x="-2.8"
                       y="-1.8"
-                      width="2.6"
+                      width={2.6 * Math.max(0.18, Math.min(1, rover.cargoTH / Math.max(1, rover.capacityTH)))}
                       height="1.2"
                       rx="0.35"
                       fill="#f97316"

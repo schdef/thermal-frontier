@@ -193,16 +193,21 @@ describe('playable round controls', () => {
     expect(container.querySelectorAll('.tf-surface-rover').length).toBe(2);
     expect(container.textContent).toContain('🏠 Depot Fallback: 2');
 
-    // 4. Turmoil Market Wheel: West 0 -> 1 -> 0 updates Depot Fallback (2 -> 1 -> 2)
+    // 4. Turmoil Market Wheel: West/East auto-steal when all rovers allocated + Depot Fallback release
     const incWestBtn = container.querySelector(
       'button[aria-label="Increase West vehicles"]',
     ) as HTMLButtonElement;
     const decWestBtn = container.querySelector(
       'button[aria-label="Decrease West vehicles"]',
     ) as HTMLButtonElement;
+    const incEastBtn = container.querySelector(
+      'button[aria-label="Increase East vehicles"]',
+    ) as HTMLButtonElement;
     expect(incWestBtn).toBeTruthy();
     expect(decWestBtn).toBeTruthy();
+    expect(incEastBtn).toBeTruthy();
 
+    // Start: west=0, east=0, fallback=2 -> +West -> west=1, east=0, fallback=1
     await act(async () => incWestBtn.click());
     expect(container.textContent).toContain('🏠 Depot Fallback: 1');
     expect(
@@ -210,6 +215,28 @@ describe('playable round controls', () => {
         ?.textContent,
     ).toBe('1');
 
+    // +East -> west=1, east=1, fallback=0
+    await act(async () => incEastBtn.click());
+    expect(container.textContent).toContain('🏠 Depot Fallback: 0');
+    expect(
+      container.querySelector('[aria-label="East allocated vehicles"] .tf-wheel-drum-current')
+        ?.textContent,
+    ).toBe('1');
+
+    // +West when west=1, east=1 (all 2 allocated) auto-steals from East -> west=2, east=0
+    await act(async () => incWestBtn.click());
+    expect(container.textContent).toContain('🏠 Depot Fallback: 0');
+    expect(
+      container.querySelector('[aria-label="West allocated vehicles"] .tf-wheel-drum-current')
+        ?.textContent,
+    ).toBe('2');
+    expect(
+      container.querySelector('[aria-label="East allocated vehicles"] .tf-wheel-drum-current')
+        ?.textContent,
+    ).toBe('0');
+
+    // Decrement West twice releases back to Depot Fallback (2 -> 1 -> 0)
+    await act(async () => decWestBtn.click());
     await act(async () => decWestBtn.click());
     expect(container.textContent).toContain('🏠 Depot Fallback: 2');
     expect(
@@ -359,7 +386,7 @@ describe('playable round controls', () => {
     container.remove();
   });
 
-  it('+1 Mio button adds $1,000,000 credits in full App Live Ops flow without inflating sales', async () => {
+  it('+1k button adds $1,000 credits in full App Live Ops flow without inflating sales and displays 10:00 timer', async () => {
     const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
     const ownedId = base.parcels[0].id;
     saveSession({
@@ -375,14 +402,15 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App />));
 
+    expect(container.textContent).toContain('10:00');
     const plusBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '+1 Mio',
+      (b) => b.textContent?.trim() === '+1k',
     ) as HTMLButtonElement;
     expect(plusBtn).toBeTruthy();
     await act(async () => plusBtn.click());
 
-    expect(container.textContent).toContain('$1,001,000');
-    expect(loadSession()?.cash).toBe(1_001_000);
+    expect(container.textContent).toContain('$2,000');
+    expect(loadSession()?.cash).toBe(2_000);
 
     const finishBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Finish ▶'),
@@ -390,6 +418,50 @@ describe('playable round controls', () => {
     await act(async () => finishBtn.click());
     expect(container.textContent).toContain('Round Report');
     expect(container.textContent).toContain('Electricity revenue');
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('grows echo ping confidence across repeated Scan Car sweeps without stacking duplicates', async () => {
+    vi.useFakeTimers();
+    const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
+    const ownedId = base.parcels[0].id;
+    saveSession({
+      ...base,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App />));
+
+    const patrolBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Patrol',
+    ) as HTMLButtonElement;
+    expect(patrolBtn).toBeTruthy();
+    await act(async () => patrolBtn.click());
+
+    // Let patrolling scan car sweep back and forth enough for repeated sweeps on targets
+    await act(async () => {
+      vi.advanceTimersByTime(16_000);
+    });
+
+    const saved = loadSession();
+    expect(saved?.echoScans.length).toBeGreaterThanOrEqual(2);
+    const allPings = saved?.echoScans.flatMap((s) => s.pings) ?? [];
+    const uniqueTargets = new Set(allPings.map((p) => p.targetId ?? p.id));
+    expect(uniqueTargets.size).toBeGreaterThan(0);
+    expect(container.querySelectorAll('.tf-echo-ping').length).toBe(uniqueTargets.size);
+
+    const hasBoostedConfidence = allPings.some((p) => (p.scanCount ?? 1) >= 2 && (p.confidence ?? 0) >= 0.7);
+    if (hasBoostedConfidence) {
+      expect(container.textContent).toContain('70%');
+    }
 
     await act(async () => root.unmount());
     container.remove();

@@ -254,23 +254,23 @@ describe('playable round session', () => {
     expect(session.wells[1].branchFromPoint).toBeDefined();
   });
 
-  it('adds +$1,000,000 testing credits via addTestCredits without inflating sales revenue or profit', () => {
+  it('adds +$1,000 testing credits via addTestCredits without inflating sales revenue or profit', () => {
     expect(addTestCreditsFromIndex).toBe(addTestCredits);
 
     const base = createRoundSession(42, 1_000);
     const granted = addTestCredits(base);
 
-    expect(granted.cash).toBe(1_001_000);
-    expect(granted.startingCash).toBe(1_001_000);
+    expect(granted.cash).toBe(2_000);
+    expect(granted.startingCash).toBe(2_000);
     expect(granted.salesRevenue).toBe(0);
-    expect(granted.notice).toBe('Testing grant: +$1,000,000 credits added.');
-    expect(granted.auction.playerBudget).toBe(1_001_000);
+    expect(granted.notice).toBe('Testing grant: +$1,000 credits added.');
+    expect(granted.auction.playerBudget).toBe(2_000);
 
     const grantEntries = granted.ledger.filter((e) => e.category === 'grant');
     expect(grantEntries).toHaveLength(1);
     expect(grantEntries[0].kind).toBe('revenue');
-    expect(grantEntries[0].amount).toBe(1_000_000);
-    expect(grantEntries[0].balanceAfter).toBe(1_001_000);
+    expect(grantEntries[0].amount).toBe(1_000);
+    expect(grantEntries[0].balanceAfter).toBe(2_000);
 
     const settled = settleSession(granted);
     expect(settled.revenue).toBe(0);

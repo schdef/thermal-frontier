@@ -291,8 +291,10 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(markup).toContain('East →');
     expect(markup).toContain('Hold');
     expect(markup).toContain('🚚 Rover+ ($95)');
+    expect(markup).toContain('Pressurized cargo bay &amp; boosted drive (130 TH, 21 u/s)');
     expect(markup).toContain('🛢 Depot+ ($90)');
-    expect(markup).toContain('+1 Mio');
+    expect(markup).toContain('+1k');
+    expect(markup).toContain('10:00');
     expect(markup).toContain('tf-ops-toolbar');
     expect(markup).toContain('Finish ▶');
 
@@ -423,12 +425,12 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(markup).toContain('Zephyr-7');
   });
 
-  it('LiveOperationScreen +1 Mio button adds $1,000,000 credits locally and delegates via onAddTestCredits', async () => {
+  it('LiveOperationScreen +1k button adds $1,000 credits locally and delegates via onAddTestCredits', async () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root = createRoot(container);
 
-    // Standalone uncontrolled mode: starting with $10 leaves upgrades disabled until +1 Mio is clicked
+    // Standalone uncontrolled mode: starting with $10 leaves Scan Car disabled until +1k is clicked
     await act(async () =>
       root.render(
         <LiveOperationScreen
@@ -442,8 +444,10 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       ),
     );
 
+    expect(container.textContent).toContain('10:00');
+
     const plusBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '+1 Mio',
+      (b) => b.textContent?.trim() === '+1k',
     ) as HTMLButtonElement;
     const scanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Scan Car ($35)'),
@@ -453,7 +457,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
 
     await act(async () => plusBtn.click());
     expect(scanBtn.disabled).toBe(false);
-    expect(container.textContent).toContain('+$1,000,000 credits added');
+    expect(container.textContent).toContain('+$1,000 credits added');
 
     // Controlled mode with onAddTestCredits callback
     const spy = vi.fn();
@@ -472,12 +476,214 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     );
 
     const controlledPlusBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '+1 Mio',
+      (b) => b.textContent?.trim() === '+1k',
     ) as HTMLButtonElement;
     await act(async () => controlledPlusBtn.click());
     expect(spy).toHaveBeenCalledTimes(1);
 
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  it('LiveOperationScreen merges echo pings by targetId, shows confidence percentage, shrinks halo, and matches reservoir ellipse scale', () => {
+    const parcel = generateCaldera7Parcels(42)[0];
+    const targetRes = parcel.reservoirs[0];
+
+    const lowConfMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={parcel}
+        discoveredReservoirIds={[targetRes.id]}
+        echoScans={[
+          {
+            id: 'scan-1',
+            parcelId: parcel.id,
+            scanX: 40,
+            radiusX: 28,
+            cost: 35,
+            timestamp: 1,
+            pings: [
+              {
+                id: 'ping-res-1',
+                targetId: 'res-1',
+                kind: 'thermal',
+                approxX: 40,
+                approxY: 70,
+                radius: 12,
+                strength: 0.7,
+                scanCount: 1,
+                confidence: 0.42,
+                tempBand: '260–320°C',
+              },
+            ],
+          },
+        ]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+
+    const mergedHighConfMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={parcel}
+        echoScans={[
+          {
+            id: 'scan-1',
+            parcelId: parcel.id,
+            scanX: 40,
+            radiusX: 28,
+            cost: 35,
+            timestamp: 1,
+            pings: [
+              {
+                id: 'ping-res-1',
+                targetId: 'res-1',
+                kind: 'thermal',
+                approxX: 43,
+                approxY: 73,
+                radius: 12,
+                strength: 0.7,
+                scanCount: 1,
+                confidence: 0.42,
+                tempBand: '260–320°C',
+              },
+            ],
+          },
+          {
+            id: 'scan-2',
+            parcelId: parcel.id,
+            scanX: 41,
+            radiusX: 28,
+            cost: 35,
+            timestamp: 2,
+            pings: [
+              {
+                id: 'ping-res-2',
+                targetId: 'res-1',
+                kind: 'thermal',
+                approxX: 41,
+                approxY: 71,
+                radius: 12,
+                strength: 0.85,
+                scanCount: 2,
+                confidence: 0.7,
+                tempBand: '260–320°C',
+              },
+              {
+                id: 'ping-min-2',
+                targetId: 'min-1',
+                kind: 'mineral',
+                approxX: 55,
+                approxY: 50,
+                radius: 9,
+                strength: 0.8,
+                scanCount: 2,
+                confidence: 0.7,
+              },
+              {
+                id: 'ping-fault-2',
+                targetId: 'fault-1',
+                kind: 'fault',
+                approxX: 60,
+                approxY: 45,
+                radius: 8,
+                strength: 0.75,
+                scanCount: 2,
+                confidence: 0.7,
+              },
+            ],
+          },
+        ]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+
+    // Merged: only 1 thermal ping for res-1 (never stacked duplicates)
+    expect(mergedHighConfMarkup.match(/tf-echo-ping--thermal/g)?.length).toBe(1);
+    expect(mergedHighConfMarkup).toContain('~260–320°C · 70%');
+    expect(mergedHighConfMarkup).toContain('◆ Mineral · 70%');
+    expect(mergedHighConfMarkup).toContain('⚠ Fault · 70%');
+    expect(mergedHighConfMarkup).not.toContain('· 42%');
+
+    // Halo radius shrinks as confidence grows
+    const lowR = parseFloat(
+      lowConfMarkup.match(/class="tf-echo-ping tf-echo-ping--thermal"[^>]*><circle[^>]*r="([^"]+)"/)?.[1] ?? '0',
+    );
+    const highR = parseFloat(
+      mergedHighConfMarkup.match(/class="tf-echo-ping tf-echo-ping--thermal"[^>]*><circle[^>]*r="([^"]+)"/)?.[1] ?? '0',
+    );
+    expect(lowR).toBeGreaterThan(highR);
+
+    // Exact reservoir ellipse scaling: rx = r * (150 / 100), ry = r * 0.72 * (74 / 82)
+    const expectedRx = targetRes.radius * 1.5;
+    const expectedRy = targetRes.radius * 0.72 * (74 / 82);
+    const ellipseMatch = lowConfMarkup.match(
+      /class="tf-magma-chamber"[^>]*><ellipse[^>]*rx="([^"]+)" ry="([^"]+)"/,
+    );
+    expect(ellipseMatch).toBeTruthy();
+    if (ellipseMatch) {
+      expect(parseFloat(ellipseMatch[1])).toBeCloseTo(expectedRx, 4);
+      expect(parseFloat(ellipseMatch[2])).toBeCloseTo(expectedRy, 4);
+    }
+  });
+
+  it('LiveOperationScreen drops the molten lava fill level inside revealed reservoirs as remainingHeat drains', () => {
+    const baseParcel = generateCaldera7Parcels(42)[0];
+    const baseRes = baseParcel.reservoirs[0];
+
+    const renderWithHeat = (remainingHeat: number) => {
+      const parcel = {
+        ...baseParcel,
+        reservoirs: [
+          { ...baseRes, initialHeat: 1_000, remainingHeat },
+          ...baseParcel.reservoirs.slice(1),
+        ],
+      };
+      return renderToStaticMarkup(
+        <LiveOperationScreen
+          cash={1000}
+          parcel={parcel}
+          discoveredReservoirIds={[baseRes.id]}
+          isPaused={false}
+          speed={1}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      );
+    };
+
+    const fullMarkup = renderWithHeat(1_000);
+    const halfMarkup = renderWithHeat(500);
+    const emptyMarkup = renderWithHeat(0);
+
+    const fullRect = fullMarkup.match(/class="tf-magma-level-fill"[^>]*y="([^"]+)"[^>]*height="([^"]+)"/);
+    const halfRect = halfMarkup.match(/class="tf-magma-level-fill"[^>]*y="([^"]+)"[^>]*height="([^"]+)"/);
+    expect(fullRect).toBeTruthy();
+    expect(halfRect).toBeTruthy();
+
+    if (fullRect && halfRect) {
+      const fullY = parseFloat(fullRect[1]);
+      const fullH = parseFloat(fullRect[2]);
+      const halfY = parseFloat(halfRect[1]);
+      const halfH = parseFloat(halfRect[2]);
+      expect(halfY).toBeGreaterThan(fullY);
+      expect(halfH).toBeLessThan(fullH);
+    }
+
+    expect(fullMarkup).toContain('100%');
+    expect(halfMarkup).toContain('50%');
+    expect(halfMarkup).toContain('tf-magma-surface');
+    expect(emptyMarkup).toContain('EMPTY');
+    expect(emptyMarkup).toContain('0%');
+    expect(emptyMarkup).not.toContain('tf-magma-level-fill');
   });
 });

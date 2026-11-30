@@ -285,7 +285,7 @@ export function resetGame(seed = 42, options?: SessionOptions): RoundSession {
 /** Add testing/sandbox credits without distorting round sales revenue or profit. */
 export function addTestCredits(
   session: RoundSession,
-  amount = 1_000_000,
+  amount = 1_000,
 ): RoundSession {
   if (!Number.isFinite(amount) || amount <= 0) return session;
   const grantAmount = Math.round(amount * 100) / 100;
@@ -1004,6 +1004,8 @@ export function deployEchoScanCar(session: RoundSession, scanX = 50): RoundSessi
     scanX,
     cost,
     session.seed + existingScans.length * 37,
+    undefined,
+    existingScans,
   );
   const nextCash = session.cash - cost;
   const ledger = appendLedger(
@@ -1724,13 +1726,13 @@ export function setMarketVehicleAllocation(
       Math.floor(Number.isFinite(currentAllocations[otherSide]) ? currentAllocations[otherSide] : 0),
     ),
   );
-  const maxForSide = Math.max(0, currentRovers.length - otherCount);
   const requested = Number.isFinite(count) ? Math.floor(count) : 0;
-  const clamped = Math.max(0, Math.min(maxForSide, requested));
+  const clamped = Math.max(0, Math.min(currentRovers.length, requested));
+  const adjustedOther = Math.min(otherCount, Math.max(0, currentRovers.length - clamped));
 
   const nextAllocations = {
-    west: side === 'west' ? clamped : otherCount,
-    east: side === 'east' ? clamped : otherCount,
+    west: side === 'west' ? clamped : adjustedOther,
+    east: side === 'east' ? clamped : adjustedOther,
   };
   const nextRovers = reconcileRoverDuties(currentRovers, nextAllocations);
   const depotFallbackCount = Math.max(
@@ -2295,6 +2297,9 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
   });
   const firstParcelId = nextParcels[0]?.id ?? null;
 
+  const nextRoundDuration =
+    session.planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
+
   const freshPlant = createInitialPlantChainState({
     pipeType: session.pipeType,
     networkLength: 0,
@@ -2305,7 +2310,7 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
       SIMULATION_DEFAULTS.exchangerBaseEfficiency + session.upgrades.exchanger * 0.03,
     exchangerUpgradeLevel: session.upgrades.exchanger,
     returnLoopActive: true,
-    roundDurationSeconds: session.roundDurationSeconds,
+    roundDurationSeconds: nextRoundDuration,
   });
 
   return {
@@ -2350,8 +2355,9 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
       returnFluidLoopFlow: 0,
       closedLoopPressureBar: 0,
       storageTankCapacityTH: session.storageCapacity,
-      roundTimeRemainingSeconds: session.roundDurationSeconds,
+      roundTimeRemainingSeconds: nextRoundDuration,
     },
+    roundDurationSeconds: nextRoundDuration,
     resourceDepletion: { ...ZERO_DEPLETION },
     storageTherm: 0,
     networkLength: 0,
