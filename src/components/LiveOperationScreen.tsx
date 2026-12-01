@@ -724,6 +724,11 @@ export function LiveOperationScreen({
     const byTarget = new Map<string, EchoPing>();
     for (const scan of echoScans) {
       for (const ping of scan.pings) {
+        if (ping.targetId) {
+          if (ping.kind === 'thermal' && revealedSets.reservoirIds.has(ping.targetId)) continue;
+          if (ping.kind === 'mineral' && revealedSets.mineralIds.has(ping.targetId)) continue;
+          if (ping.kind === 'fault' && revealedSets.faultIds.has(ping.targetId)) continue;
+        }
         const key = ping.targetId ?? ping.id;
         const existing = byTarget.get(key);
         if (!existing) {
@@ -743,7 +748,7 @@ export function LiveOperationScreen({
       }
     }
     return Array.from(byTarget.values());
-  }, [echoScans]);
+  }, [echoScans, revealedSets]);
 
   const surfaceClues = useMemo(() => {
     const thermal: Array<{ id: string; x: number }> = [];
@@ -822,8 +827,8 @@ export function LiveOperationScreen({
           ? 'Scan Car patrolling sector surface (Free) — click Stop Patrol to park.'
           : `Scan Car patrolling ($${scanCarCost} deploy, free sweeps) — click Stop Patrol to park.`
         : willReuseTarget
-          ? `Scan Car redirected to X=${Math.round(clampedX)} (Free)`
-          : `Scan Car dispatched to X=${Math.round(clampedX)} ($${scanCarCost})`,
+          ? `Scan Car dropped near X=${Math.round(clampedX)} — running 4–6 random sweeps (Free)`
+          : `Scan Car dropped near X=${Math.round(clampedX)} — running 4–6 random sweeps ($${scanCarCost})`,
     });
   };
 
@@ -2067,14 +2072,15 @@ export function LiveOperationScreen({
               .map((car) => {
                 const p = Math.max(0.05, Math.min(1, car.pulseProgress || 0.25));
                 const safeCarX = Number.isFinite(car.x) ? Math.max(4, Math.min(96, car.x)) : 50;
+                const liveRadiusX = SIMULATION_DEFAULTS.scanCarEchoRadiusX;
                 const carWorldX = simXToWorldX(safeCarX, vbWidth);
                 const leftConeX = Math.max(
                   0,
-                  simXToWorldX(safeCarX - SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
+                  simXToWorldX(safeCarX - liveRadiusX, vbWidth),
                 );
                 const rightConeX = Math.min(
                   vbWidth,
-                  simXToWorldX(safeCarX + SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
+                  simXToWorldX(safeCarX + liveRadiusX, vbWidth),
                 );
                 return (
                   <g key={`sonar-${car.id}`} className="tf-echo-sweep">
@@ -2091,7 +2097,7 @@ export function LiveOperationScreen({
                           key={`ring-${car.id}-${idx}`}
                           cx={carWorldX}
                           cy={WORLD_SURFACE_Y + 1.5}
-                          rx={ringP * SIMULATION_DEFAULTS.echoScanRadiusX * (worldParcelWidth / 100)}
+                          rx={ringP * liveRadiusX * (worldParcelWidth / 100)}
                           ry={ringP * 62}
                           fill="none"
                           stroke="#38bdf8"

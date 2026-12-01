@@ -359,16 +359,21 @@ export function TurmoilDrillingScreen({
     };
   }, [surveyScans, roverScans]);
 
-  // Deduplicated fuzzy echo pings from all deployed Scan Car sweeps
+  // Deduplicated fuzzy echo pings from all deployed Scan Car sweeps (hiding already-revealed formations)
   const visibleEchoPings = useMemo(() => {
     const map = new Map<string, EchoScanRecord['pings'][number]>();
     for (const scan of effectiveEchoScans) {
       for (const ping of scan.pings) {
-        map.set(ping.id, ping);
+        if (ping.targetId) {
+          if (ping.kind === 'thermal' && revealedSets.reservoirIds.has(ping.targetId)) continue;
+          if (ping.kind === 'mineral' && revealedSets.mineralIds.has(ping.targetId)) continue;
+          if (ping.kind === 'fault' && revealedSets.faultIds.has(ping.targetId)) continue;
+        }
+        map.set(ping.targetId ?? ping.id, ping);
       }
     }
     return Array.from(map.values());
-  }, [effectiveEchoScans]);
+  }, [effectiveEchoScans, revealedSets]);
 
   const drillOptions: DrillingOptions = useMemo(
     () => ({

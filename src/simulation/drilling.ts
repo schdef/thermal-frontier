@@ -1425,6 +1425,26 @@ export function clearWaypoints(
   return [{ ...startingSurfacePoint }];
 }
 
+export interface EchoScanOptions {
+  /** Override horizontal scan cone radius (defaults to `SIMULATION_DEFAULTS.echoScanRadiusX`). */
+  radiusX?: number;
+  /**
+   * Probability scaling in `[0, 1]` for detecting in-range targets.
+   * When `< 1`, each formation rolls a distance-attenuated detection check so scans have a realistic
+   * chance of returning no signal (higher near dead zones or cone edges). Defaults to `1`.
+   */
+  detectionScale?: number;
+}
+
+function hashTargetId(targetId: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < targetId.length; i += 1) {
+    h ^= targetId.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
 function computeEchoScanConfidence(
   targetId: string,
   priorPingCounts: Map<string, number>,
@@ -1437,10 +1457,12 @@ function computeEchoScanConfidence(
   const prevCount = priorPingCounts.get(targetId) ?? 0;
   const scanCount = prevCount + 1;
   const confidence = Math.round(Math.min(0.98, 1 - 0.58 * Math.pow(0.52, scanCount - 1)) * 100) / 100;
+  // Smoothly shrinks toward 0 as confidence approaches 1.0 (1.0 at scan 1 -> ~0.03 at max confidence)
+  const jitterScale = Math.max(0.02, (1 - confidence) / 0.58);
   return {
     scanCount,
     confidence,
-    jitterScale: 1 - confidence * 0.72,
+    jitterScale,
     radiusScale: 1.65 - confidence * 0.72,
   };
 }
@@ -1449,6 +1471,9 @@ function computeEchoScanConfidence(
  * Perform a subsurface echo scan from a surface scan-car position `scanX` (0..100).
  * Returns approximate jittered echoes for formations within horizontal sweep radius
  * without ever exposing exact reservoir coordinates, IDs, or heat inventory.
+ *
+ * Repeated scans of the same target use a deterministic per-target offset direction and
+ * monotonically shrink jitter toward the true center so echoes converge instead of jumping.
  */
 export function performUndergroundEchoScan(
   parcel: Parcel,
@@ -1457,10 +1482,15 @@ export function performUndergroundEchoScan(
   seed = 42,
   timestamp = Date.now(),
   existingEchoScans?: EchoScanRecord[],
+  options?: EchoScanOptions,
 ): EchoScanRecord {
   const clampedX = Math.max(0, Math.min(100, scanX));
-  const radiusX = SIMULATION_DEFAULTS.echoScanRadiusX;
-  const rng = seededRandom((seed ^ Math.round(clampedX * 131) ^ 0x9e3779b9) >>> 0);
+  const radiusX = Math.max(4, options?.radiusX ?? SIMULATION_DEFAULTS.echoScanRadiusX);
+  const detectionScale =
+    typeof options?.detectionScale === 'number' && Number.isFinite(options.detectionScale)
+      ? Math.max(0, Math.min(1, options.detectionScale))
+      : 1;
+  const detectRng = seededRandom((seed ^ Math.round(clampedX * 131) ^ 0x9e3779b9) >>> 0);
   const priorPingCounts = new Map<string, number>();
   for (const record of existingEchoScans ?? []) {
     for (const ping of record.pings ?? []) {
@@ -1471,15 +1501,29 @@ export function performUndergroundEchoScan(
   }
   const pings: EchoPing[] = [];
 
+  const passesDetectionRoll = (dx: number): boolean => {
+    if (detectionScale >= 1) return true;
+    const proximity = Math.max(0.1, 1 - dx / (radiusX + 2));
+    // Distance-attenuated chance: e.g. with detectionScale=0.42 -> ~18% at edge up to ~42% overhead
+    const chance = Math.min(0.95, detectionScale * (0.38 + proximity * 0.62));
+    return detectRng() <= chance;
+  };
+
   (parcel.reservoirs ?? []).forEach((res, idx) => {
     const dx = Math.abs(res.center.x - clampedX);
-    if (dx <= radiusX) {
+    if (dx <= radiusX && passesDetectionRoll(dx)) {
       const { scanCount, confidence, jitterScale, radiusScale } = computeEchoScanConfidence(
         res.id,
         priorPingCounts,
       );
-      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 3.5, 8.5) * jitterScale;
-      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 4.0, 9.5) * jitterScale;
+      // Deterministic per-target jitter ray: converges steadily inward instead of jumping around
+      const targetRng = seededRandom((hashTargetId(res.id) ^ 0x51f15e1d) >>> 0);
+      const dirX = targetRng() >= 0.5 ? 1 : -1;
+      const dirY = targetRng() >= 0.5 ? 1 : -1;
+      const maxBaseX = Math.max(1.2, Math.min(3.2, res.radius * 0.45));
+      const maxBaseY = Math.max(1.2, Math.min(3.0, res.radius * 0.72 * 0.45));
+      const jitterX = dirX * randomBetween(targetRng, maxBaseX * 0.5, maxBaseX) * jitterScale;
+      const jitterY = dirY * randomBetween(targetRng, maxBaseY * 0.5, maxBaseY) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, res.center.x + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(24, Math.min(94, res.center.y + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.25, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;
@@ -1502,13 +1546,16 @@ export function performUndergroundEchoScan(
 
   (parcel.minerals ?? []).forEach((mineral, idx) => {
     const dx = Math.abs(mineral.position.x - clampedX);
-    if (dx <= radiusX) {
+    if (dx <= radiusX && passesDetectionRoll(dx)) {
       const { scanCount, confidence, jitterScale, radiusScale } = computeEchoScanConfidence(
         mineral.id,
         priorPingCounts,
       );
-      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.5, 6.5) * jitterScale;
-      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 3.0, 7.5) * jitterScale;
+      const targetRng = seededRandom((hashTargetId(mineral.id) ^ 0x3b8d9a21) >>> 0);
+      const dirX = targetRng() >= 0.5 ? 1 : -1;
+      const dirY = targetRng() >= 0.5 ? 1 : -1;
+      const jitterX = dirX * randomBetween(targetRng, 1.4, 3.0) * jitterScale;
+      const jitterY = dirY * randomBetween(targetRng, 1.4, 3.0) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, mineral.position.x + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(22, Math.min(92, mineral.position.y + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.25, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;
@@ -1534,15 +1581,18 @@ export function performUndergroundEchoScan(
       clampedX >= minX && clampedX <= maxX
         ? 0
         : Math.min(Math.abs(clampedX - minX), Math.abs(clampedX - maxX));
-    if (dx <= radiusX) {
+    if (dx <= radiusX && passesDetectionRoll(dx)) {
       const { scanCount, confidence, jitterScale, radiusScale } = computeEchoScanConfidence(
         fault.id,
         priorPingCounts,
       );
       const midX = (fault.start.x + fault.end.x) / 2;
       const midY = (fault.start.y + fault.end.y) / 2;
-      const jitterX = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.0, 5.5) * jitterScale;
-      const jitterY = (rng() >= 0.5 ? 1 : -1) * randomBetween(rng, 2.5, 6.0) * jitterScale;
+      const targetRng = seededRandom((hashTargetId(fault.id) ^ 0x7c4e2b19) >>> 0);
+      const dirX = targetRng() >= 0.5 ? 1 : -1;
+      const dirY = targetRng() >= 0.5 ? 1 : -1;
+      const jitterX = dirX * randomBetween(targetRng, 1.2, 2.8) * jitterScale;
+      const jitterY = dirY * randomBetween(targetRng, 1.2, 2.8) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, midX + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(22, Math.min(92, midY + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.3, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;

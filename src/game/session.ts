@@ -56,6 +56,7 @@ import type {
   WellRecord,
 } from '../simulation/types';
 import {
+  buildDropOffScanTargets,
   createInitialPlantChainState,
   createTransportRover,
   getDepotUpgradeTier,
@@ -1060,6 +1061,14 @@ export function dispatchScanCar(
     Math.max(4, Math.min(96, Number.isFinite(targetX) ? targetX : 50)) * 10,
   ) / 10;
   const currentCars = session.plant.scanCars ?? session.scanCars ?? [];
+  const dropSeed =
+    (session.seed ?? 42) +
+    Math.round(session.elapsedSeconds * 31) +
+    (session.echoScans?.length ?? 0) * 53 +
+    currentCars.length * 19;
+  const dropStops = patrol ? [] : buildDropOffScanTargets(clampedX, dropSeed);
+  const firstStop = dropStops[0] ?? clampedX;
+  const remainingStops = dropStops.slice(1);
 
   const reusableIdx = patrol
     ? currentCars.findIndex(
@@ -1078,7 +1087,8 @@ export function dispatchScanCar(
   if (reusableIdx >= 0) {
     const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
       if (idx !== reusableIdx) return car;
-      const dir: 1 | -1 = clampedX >= car.x ? 1 : -1;
+      const destX = patrol ? clampedX : firstStop;
+      const dir: 1 | -1 = destX >= car.x ? 1 : -1;
       return patrol
         ? {
             ...car,
@@ -1086,14 +1096,18 @@ export function dispatchScanCar(
             state: 'patrolling',
             patrolDir: dir,
             scanCooldownSec: 0,
+            dropOffX: undefined,
+            pendingScanTargets: [],
           }
         : {
             ...car,
-            targetX: clampedX,
+            targetX: firstStop,
             state: 'driving',
             patrolDir: dir,
             scanCooldownSec: 0,
             pulseProgress: 0,
+            dropOffX: clampedX,
+            pendingScanTargets: remainingStops,
           };
     });
 
@@ -1106,7 +1120,7 @@ export function dispatchScanCar(
       },
       notice: patrol
         ? `Scan Car ${reusableIdx + 1} switched to surface patrol sweep.`
-        : `Scan Car ${reusableIdx + 1} dispatched to X=${Math.round(clampedX)}.`,
+        : `Scan Car ${reusableIdx + 1} dropped near X=${Math.round(clampedX)} (${dropStops.length} random sweeps).`,
     };
   }
 
@@ -1114,14 +1128,17 @@ export function dispatchScanCar(
     const fallbackIdx = 0;
     const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
       if (idx !== fallbackIdx) return car;
-      const dir: 1 | -1 = clampedX >= car.x ? 1 : -1;
+      const destX = patrol ? clampedX : firstStop;
+      const dir: 1 | -1 = destX >= car.x ? 1 : -1;
       return {
         ...car,
-        targetX: clampedX,
+        targetX: destX,
         state: patrol ? 'patrolling' : 'driving',
         patrolDir: dir,
         scanCooldownSec: 0,
         pulseProgress: 0,
+        dropOffX: patrol ? undefined : clampedX,
+        pendingScanTargets: patrol ? [] : remainingStops,
       };
     });
     return {
@@ -1133,7 +1150,7 @@ export function dispatchScanCar(
       },
       notice: patrol
         ? 'All 3 Scan Cars active; Scan Car 1 switched to patrol.'
-        : `All 3 Scan Cars active; Scan Car 1 redirected to X=${Math.round(clampedX)}.`,
+        : `All 3 Scan Cars active; Scan Car 1 dropped near X=${Math.round(clampedX)} (${dropStops.length} sweeps).`,
     };
   }
 
@@ -1146,15 +1163,19 @@ export function dispatchScanCar(
   }
 
   const depotX = session.plant.depotX ?? SIMULATION_DEFAULTS.depotX;
+  const startTargetX = patrol ? clampedX : firstStop;
   const newCar: ScanCarEntity = {
     id: `scan-car-${currentCars.length + 1}`,
     x: depotX,
-    targetX: clampedX,
+    targetX: startTargetX,
     state: patrol ? 'patrolling' : 'driving',
-    patrolDir: clampedX >= depotX ? 1 : -1,
+    patrolDir: startTargetX >= depotX ? 1 : -1,
     scanCooldownSec: 0,
     pulseProgress: 0,
     totalScansDone: 0,
+    ...(patrol
+      ? { pendingScanTargets: [] }
+      : { dropOffX: clampedX, pendingScanTargets: remainingStops }),
   };
 
   const nextCars = [...currentCars, newCar];
@@ -1167,7 +1188,7 @@ export function dispatchScanCar(
     nextCash,
     patrol
       ? `Deployed Scan Car #${nextCars.length} on patrol`
-      : `Dispatched Scan Car #${nextCars.length} to X=${Math.round(clampedX)}`,
+      : `Dispatched Scan Car #${nextCars.length} near X=${Math.round(clampedX)} (${dropStops.length} sweeps)`,
     session.elapsedSeconds,
   );
 
@@ -1186,7 +1207,7 @@ export function dispatchScanCar(
     },
     notice: patrol
       ? `Scan Car #${nextCars.length} deployed on continuous patrol ($${cost} deploy; sweeps are free).`
-      : `Scan Car #${nextCars.length} dispatched toward X=${Math.round(clampedX)} ($${cost}).`,
+      : `Scan Car #${nextCars.length} dropped near X=${Math.round(clampedX)} — ${dropStops.length} random sweeps ($${cost}).`,
   };
 }
 

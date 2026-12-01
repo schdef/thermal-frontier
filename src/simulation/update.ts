@@ -13,6 +13,7 @@ import {
   selectTargetMarketSide,
 } from './market';
 import { evaluateCirculationNetwork } from './pipes';
+import { randomBetween, seededRandom } from './random';
 import { deriveReservoirTemperature, produceFromReservoir } from './reservoir';
 import { settleGameState } from './settlement';
 import type {
@@ -42,6 +43,7 @@ export const ROVER_MIN_DISPATCH_LOAD_FRACTION = 0.25;
 export const WELLHEAD_FLOOD_BUFFER_SECONDS = SIMULATION_DEFAULTS.wellheadFloodBufferSeconds;
 export const WELLHEAD_FLOOD_WARN_RATIO = SIMULATION_DEFAULTS.wellheadFloodWarnRatio;
 export const FLOOD_CLEANUP_COST_PER_SECOND = 1.25;
+export const SCAN_CAR_LIVE_DETECTION_SCALE = 0.42;
 export const SIM_MAX_SUBSTEP_SECONDS = 0.25;
 
 export interface CreateInitialPlantChainOptions {
@@ -457,6 +459,16 @@ export function sanitizeScanCarEntity(
       ? Math.max(0, Math.floor(car.totalScansDone))
       : 0;
 
+  const dropOffX =
+    typeof car?.dropOffX === 'number' && Number.isFinite(car.dropOffX)
+      ? Math.round(Math.max(4, Math.min(96, car.dropOffX)) * 10) / 10
+      : undefined;
+  const pendingScanTargets = Array.isArray(car?.pendingScanTargets)
+    ? car.pendingScanTargets
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        .map((v) => Math.round(Math.max(6, Math.min(94, v)) * 10) / 10)
+    : undefined;
+
   return {
     id:
       typeof car?.id === 'string' && car.id.trim().length > 0
@@ -469,7 +481,47 @@ export function sanitizeScanCarEntity(
     scanCooldownSec,
     pulseProgress,
     totalScansDone,
+    ...(dropOffX !== undefined ? { dropOffX } : {}),
+    ...(pendingScanTargets !== undefined ? { pendingScanTargets } : {}),
   };
+}
+
+/**
+ * Builds 4 to 6 distinct random surface scan locations clustered around a drop-off X coordinate
+ * (clamped to `[6, 94]`) so a dispatched Scan Car roams and runs multiple sweeps around the area.
+ */
+export function buildDropOffScanTargets(dropOffX: number, seed = 42): number[] {
+  const anchor = Math.max(6, Math.min(94, Number.isFinite(dropOffX) ? dropOffX : 50));
+  const minScans = SIMULATION_DEFAULTS.scanCarDropOffMinScans;
+  const maxScans = SIMULATION_DEFAULTS.scanCarDropOffMaxScans;
+  const spread = SIMULATION_DEFAULTS.scanCarDropOffSpreadX;
+  const rng = seededRandom((seed ^ Math.round(anchor * 257) ^ 0x6c8e9cf5) >>> 0);
+  const count = minScans + Math.floor(rng() * (maxScans - minScans + 1));
+
+  const lo = Math.max(6, anchor - spread);
+  const hi = Math.min(94, anchor + spread);
+  const targets: number[] = [];
+
+  for (let i = 0; i < count; i += 1) {
+    let candidate = anchor;
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const raw =
+        i === 0
+          ? Math.max(lo, Math.min(hi, anchor + randomBetween(rng, -5, 5)))
+          : randomBetween(rng, lo, hi);
+      const rounded = Math.round(Math.max(6, Math.min(94, raw)) * 10) / 10;
+      const prev = targets[targets.length - 1];
+      const farEnoughFromPrev = prev === undefined || Math.abs(rounded - prev) >= 6;
+      const distinctFromAll = targets.every((t) => Math.abs(rounded - t) >= 3.5);
+      candidate = rounded;
+      if (farEnoughFromPrev && distinctFromAll) {
+        break;
+      }
+    }
+    targets.push(candidate);
+  }
+
+  return targets;
 }
 
 export function sanitizeScanCarEntities(
@@ -586,16 +638,47 @@ function stepScanCarEntities(
           scanSeed,
           Math.round(elapsedAfter * 1000),
           [...existingEchoScans, ...addedScans],
+          {
+            radiusX: SIMULATION_DEFAULTS.scanCarEchoRadiusX,
+            detectionScale: SCAN_CAR_LIVE_DETECTION_SCALE,
+          },
         );
         addedScans.push(scan);
       }
 
       const resumePatrol = car.scanCooldownSec > 0;
+      if (resumePatrol) {
+        return {
+          ...car,
+          state: 'patrolling' as const,
+          pulseProgress: 0,
+          scanCooldownSec: cooldown,
+          totalScansDone: car.totalScansDone + 1,
+        };
+      }
+
+      const queue = car.pendingScanTargets ?? [];
+      if (queue.length > 0) {
+        const [nextTargetX, ...restTargets] = queue;
+        const clampedNext = Math.max(6, Math.min(94, nextTargetX));
+        return {
+          ...car,
+          targetX: clampedNext,
+          patrolDir: clampedNext >= car.x ? (1 as const) : (-1 as const),
+          state: 'driving' as const,
+          pulseProgress: 0,
+          scanCooldownSec: 0,
+          pendingScanTargets: restTargets,
+          totalScansDone: car.totalScansDone + 1,
+        };
+      }
+
       return {
         ...car,
-        state: resumePatrol ? ('patrolling' as const) : ('idle' as const),
+        state: 'idle' as const,
         pulseProgress: 0,
-        scanCooldownSec: resumePatrol ? cooldown : 0,
+        scanCooldownSec: 0,
+        pendingScanTargets: [],
         totalScansDone: car.totalScansDone + 1,
       };
     }

@@ -800,5 +800,47 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(leftMarkup).toContain('Scan (Free)');
     expect(leftMarkup).toContain('⏹ Stop Patrol');
     expect(leftMarkup).not.toContain('scale(-1, 1)');
+
+    // Already-revealed reservoirs hide their stale/jittering echo ping halo
+    const parcelForHide = generateCaldera7Parcels(42)[0];
+    const revealedRes = parcelForHide.reservoirs[0];
+    const hiddenPingMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={parcelForHide}
+        discoveredReservoirIds={[revealedRes.id]}
+        echoScans={[
+          {
+            id: 'scan-revealed',
+            parcelId: parcelForHide.id,
+            scanX: revealedRes.center.x,
+            radiusX: 18,
+            cost: 0,
+            timestamp: 1,
+            pings: [
+              {
+                id: 'ping-revealed',
+                targetId: revealedRes.id,
+                kind: 'thermal',
+                approxX: revealedRes.center.x + 2,
+                approxY: revealedRes.center.y + 2,
+                radius: 12,
+                strength: 0.9,
+                scanCount: 2,
+                confidence: 0.7,
+                tempBand: '240–300°C',
+              },
+            ],
+          },
+        ]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(hiddenPingMarkup).toContain('tf-magma-chamber');
+    expect(hiddenPingMarkup).not.toContain('tf-echo-ping--thermal');
   });
 });

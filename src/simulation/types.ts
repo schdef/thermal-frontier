@@ -326,6 +326,10 @@ export interface ScanCarEntity {
   scanCooldownSec: number;
   pulseProgress: number;
   totalScansDone: number;
+  /** Surface X anchor where the scan car was dropped off for a multi-stop random sweep. */
+  dropOffX?: number;
+  /** Remaining queued random surface X locations to scan around `dropOffX`. */
+  pendingScanTargets?: number[];
 }
 
 export type MarketExchangeSide = 'west' | 'east';

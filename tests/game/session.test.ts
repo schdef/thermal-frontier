@@ -202,19 +202,25 @@ describe('playable round session', () => {
     expect(session.phase).toBe('operate');
     expect(session.plant.operatingState).toBe('running');
 
-    // Dispatch first Scan Car to primary reservoir X -> costs $35, drives & scans via tickSession
+    // Dispatch first Scan Car to drop-off point -> costs $35, queues 4-6 random scans around drop-off
     const res1 = parcel.reservoirs[0];
     session = dispatchScanCar(session, res1.center.x, false);
     expect(session.plant.scanCars).toHaveLength(1);
     expect(session.costs.survey).toBe(35);
     expect(session.ledger.at(-1)?.category).toBe('survey');
+    const plannedStops = 1 + (session.plant.scanCars[0].pendingScanTargets?.length ?? 0);
+    expect(plannedStops).toBeGreaterThanOrEqual(4);
+    expect(plannedStops).toBeLessThanOrEqual(6);
 
-    // Advance enough ticks for car to arrive & finish sonar pulse -> appends EchoScanRecord and goes idle
-    for (let i = 0; i < 40; i++) {
+    // Advance enough ticks for car to finish all 4-6 random sweeps around drop-off and park idle
+    for (let i = 0; i < 160; i++) {
       session = tickSession(session, 0.25);
     }
-    expect((session.echoScans ?? []).length).toBeGreaterThanOrEqual(1);
-    expect(session.plant.scanCars[0].totalScansDone).toBeGreaterThanOrEqual(1);
+    expect(session.plant.scanCars[0].state).toBe('idle');
+    expect(session.plant.scanCars[0].totalScansDone).toBe(plannedStops);
+    expect((session.echoScans ?? []).length).toBe(plannedStops);
+    const uniqueScanPositions = new Set((session.echoScans ?? []).map((s) => s.scanX));
+    expect(uniqueScanPositions.size).toBeGreaterThanOrEqual(4);
 
     // Retargeting idle scan car is free, and patrol mode sets patrolling
     const cashBeforeRetarget = session.cash;

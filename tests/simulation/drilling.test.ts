@@ -31,7 +31,7 @@ import {
   undoWaypoint,
   validateDrillingPath,
 } from '../../src/simulation/drilling';
-import { LAVA_RISE_DURATION_SECONDS } from '../../src/simulation/constants';
+import { LAVA_RISE_DURATION_SECONDS, SIMULATION_DEFAULTS } from '../../src/simulation/constants';
 import { generateCaldera7Parcels } from '../../src/simulation/generation';
 import type { Parcel } from '../../src/simulation/types';
 
@@ -472,10 +472,42 @@ describe('manual drilling & segment-aware geometry', () => {
     expect(pings[2].radius).toBeLessThan(pings[1].radius);
     expect(pings[3].radius).toBeLessThan(pings[2].radius);
 
-    // Same seed at scan 4 has strictly tighter jitter offset than at scan 1
-    const dist1 = Math.hypot(pings[0].approxX - primaryRes.center.x, pings[0].approxY - primaryRes.center.y);
-    const dist4 = Math.hypot(pings[3].approxX - primaryRes.center.x, pings[3].approxY - primaryRes.center.y);
+    // Same seed at scan 4 has strictly tighter jitter offset than at scan 1,
+    // and converges monotonically along the same quadrant without jumping across the reservoir
+    const dx1 = pings[0].approxX - primaryRes.center.x;
+    const dy1 = pings[0].approxY - primaryRes.center.y;
+    const dx4 = pings[3].approxX - primaryRes.center.x;
+    const dy4 = pings[3].approxY - primaryRes.center.y;
+    const dist1 = Math.hypot(dx1, dy1);
+    const dist4 = Math.hypot(dx4, dy4);
     expect(dist4).toBeLessThan(dist1);
+    expect(Math.sign(dx4) === 0 || Math.sign(dx4) === Math.sign(dx1)).toBe(true);
+    expect(Math.sign(dy4) === 0 || Math.sign(dy4) === Math.sign(dy1)).toBe(true);
+    // Even on scan 1, drilling straight to the echo center lands inside the reservoir hitbox
+    expect(
+      checkReservoirCollisions(parcel, [
+        { x: 50, y: 18 },
+        { x: pings[0].approxX, y: pings[0].approxY },
+      ]).some((r) => r.id === primaryRes.id),
+    ).toBe(true);
+
+    // Live scan car detectionScale produces a realistic high chance of finding nothing on individual sweeps
+    let emptyScans = 0;
+    const totalTrials = 25;
+    for (let i = 0; i < totalTrials; i += 1) {
+      const sweep = performUndergroundEchoScan(
+        parcel,
+        55 + (i % 5) * 3,
+        0,
+        100 + i * 37,
+        2000 + i * 100,
+        [],
+        { radiusX: SIMULATION_DEFAULTS.scanCarEchoRadiusX, detectionScale: 0.42 },
+      );
+      if (sweep.pings.length === 0) emptyScans += 1;
+    }
+    expect(emptyScans).toBeGreaterThanOrEqual(5);
+    expect(emptyScans).toBeLessThan(totalTrials);
   });
 
   it('computes progressive drilling durations across upgrade tiers and interpolates drill head state', () => {
