@@ -79,6 +79,7 @@ export interface LiveOperationScreenProps {
   initialPath?: Point[];
 
   onDispatchScanCar?: (targetX: number, patrol?: boolean) => void;
+  onStopScanCarPatrol?: () => void;
   onToggleSnap?: () => void;
   onStartDrilling?: (path: Point[]) => void;
   onUpgradeDrillSpeed?: () => void;
@@ -303,6 +304,7 @@ export function LiveOperationScreen({
   speed,
   initialPath,
   onDispatchScanCar,
+  onStopScanCarPatrol,
   onToggleSnap,
   onStartDrilling,
   onUpgradeDrillSpeed,
@@ -790,6 +792,24 @@ export function LiveOperationScreen({
 
   const dispatchScanAt = (targetX: number, patrol = false) => {
     const clampedX = Math.round(Math.max(4, Math.min(96, targetX)) * 10) / 10;
+    const willReusePatrol =
+      patrol &&
+      (scanCarsAtMax ||
+        activePlant.scanCars.some(
+          (c) =>
+            c.state === 'idle' ||
+            c.state === 'driving' ||
+            (c.state === 'scanning' && c.scanCooldownSec <= 0),
+        ));
+    const willReuseTarget =
+      !patrol &&
+      (scanCarsAtMax ||
+        activePlant.scanCars.some(
+          (c) =>
+            c.state === 'idle' ||
+            c.state === 'patrolling' ||
+            (c.state === 'scanning' && c.scanCooldownSec > 0),
+        ));
     setScanTargetMode(false);
     if (onDispatchScanCar) {
       onDispatchScanCar(clampedX, patrol);
@@ -798,8 +818,22 @@ export function LiveOperationScreen({
       id: `scan-sent-${Date.now()}`,
       tone: 'scan',
       text: patrol
-        ? `Scan Car patrolling sector surface!`
-        : `Scan Car dispatched to X=${Math.round(clampedX)}`,
+        ? willReusePatrol
+          ? 'Scan Car patrolling sector surface (Free) — click Stop Patrol to park.'
+          : `Scan Car patrolling ($${scanCarCost} deploy, free sweeps) — click Stop Patrol to park.`
+        : willReuseTarget
+          ? `Scan Car redirected to X=${Math.round(clampedX)} (Free)`
+          : `Scan Car dispatched to X=${Math.round(clampedX)} ($${scanCarCost})`,
+    });
+  };
+
+  const handleStopPatrol = () => {
+    setScanTargetMode(false);
+    onStopScanCarPatrol?.();
+    setStageToast({
+      id: `scan-stop-${Date.now()}`,
+      tone: 'scan',
+      text: 'Scan Car patrol stopped — parked on surface (restart free).',
     });
   };
 
@@ -1014,8 +1048,27 @@ export function LiveOperationScreen({
   const scanCarCost = SIMULATION_DEFAULTS.scanCarDeployCost;
   const maxScanCars = SIMULATION_DEFAULTS.maxScanCars;
   const scanCarsAtMax = activePlant.scanCars.length >= maxScanCars;
-  const canUseScanCar = scanCarsAtMax || effectiveCash >= scanCarCost;
-  const anyScanCarPatrolling = activePlant.scanCars.some((c) => c.state === 'patrolling');
+  const anyScanCarPatrolling = activePlant.scanCars.some(
+    (c) => c.state === 'patrolling' || (c.state === 'scanning' && c.scanCooldownSec > 0),
+  );
+  const hasReusableScanCarForTarget =
+    scanCarsAtMax ||
+    activePlant.scanCars.some(
+      (c) =>
+        c.state === 'idle' ||
+        c.state === 'patrolling' ||
+        (c.state === 'scanning' && c.scanCooldownSec > 0),
+    );
+  const hasReusableScanCarForPatrol =
+    scanCarsAtMax ||
+    activePlant.scanCars.some(
+      (c) =>
+        c.state === 'idle' ||
+        c.state === 'driving' ||
+        (c.state === 'scanning' && c.scanCooldownSec <= 0),
+    );
+  const canUseScanCar = hasReusableScanCarForTarget || effectiveCash >= scanCarCost;
+  const canStartPatrol = hasReusableScanCarForPatrol || effectiveCash >= scanCarCost;
 
   const nextRoverNum = activePlant.rovers.length + 1;
   const canBuyMoreRovers = activePlant.rovers.length < ROVER_FLEET_COSTS.maxRovers;
@@ -1046,6 +1099,13 @@ export function LiveOperationScreen({
   const wellheadFill01 = Math.min(1, wellheadBufferTH / wellheadCapacityTH);
   const isWellheadOverflowing =
     wellheadFill01 >= 0.96 || activePlant.overflowTH > 0;
+  const floodTimerSec = Math.max(0, activePlant.wellheadFloodTimerSec ?? 0);
+  const floodMaxSec = Math.max(
+    1,
+    activePlant.wellheadFloodMaxSec ?? SIMULATION_DEFAULTS.wellheadFloodBufferSeconds,
+  );
+  const isLavaFlooding = Boolean(activePlant.isLavaFlooding);
+  const floodProgress01 = Math.min(1, floodTimerSec / floodMaxSec);
 
   const westHub = activePlant.markets.west;
   const eastHub = activePlant.markets.east;
@@ -1360,19 +1420,43 @@ export function LiveOperationScreen({
               className={`tf-dock-pill tf-dock-pill--scan ${scanTargetMode ? 'is-active' : ''}`}
               disabled={!canUseScanCar}
               onClick={() => setScanTargetMode((prev) => !prev)}
-              title="Click surface spot to send Scan Car"
+              title={
+                hasReusableScanCarForTarget
+                  ? 'Click surface spot to redirect existing Scan Car (Free)'
+                  : `Click surface spot to deploy Scan Car ($${scanCarCost})`
+              }
             >
-              🚗 {scanCarsAtMax ? `Scan (${activePlant.scanCars.length}/${maxScanCars})` : `Scan Car ($${scanCarCost})`}
+              🚗{' '}
+              {scanCarsAtMax
+                ? `Scan (${activePlant.scanCars.length}/${maxScanCars})`
+                : hasReusableScanCarForTarget
+                  ? 'Scan (Free)'
+                  : `Scan Car ($${scanCarCost})`}
             </button>
-            <button
-              type="button"
-              className={`tf-dock-pill tf-dock-pill--scan ${anyScanCarPatrolling ? 'is-active' : ''}`}
-              disabled={!canUseScanCar}
-              onClick={() => dispatchScanAt(hoverPoint?.x ?? 50, true)}
-              title="Auto-patrol surface for subsurface echoes"
-            >
-              Patrol
-            </button>
+            {anyScanCarPatrolling ? (
+              <button
+                type="button"
+                className="tf-dock-pill tf-dock-pill--scan-stop is-active"
+                onClick={handleStopPatrol}
+                title="Stop patrolling Scan Car(s) and park on surface (free to restart)"
+              >
+                ⏹ Stop Patrol
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="tf-dock-pill tf-dock-pill--scan"
+                disabled={!canStartPatrol}
+                onClick={() => dispatchScanAt(hoverPoint?.x ?? 50, true)}
+                title={
+                  hasReusableScanCarForPatrol
+                    ? 'Resume surface echo patrol using existing Scan Car ($0)'
+                    : `Deploy Scan Car on continuous patrol ($${scanCarCost} one-time deploy; periodic sweeps are free)`
+                }
+              >
+                {hasReusableScanCarForPatrol ? 'Patrol (Free)' : `Patrol ($${scanCarCost})`}
+              </button>
+            )}
             <button
               type="button"
               className="tf-dock-pill tf-dock-pill--upgrade"
@@ -1576,7 +1660,21 @@ export function LiveOperationScreen({
             </div>
           )}
 
-          {!scanTargetMode && !isDepleted && stageToast && (
+          {!scanTargetMode && !isDepleted && isLavaFlooding && (
+            <div className="tf-world-banner tf-world-banner--danger" role="status">
+              <span>🌋 Lava flooding at drill hole! Send transport vehicles to pick it up!</span>
+            </div>
+          )}
+
+          {!scanTargetMode && !isDepleted && !isLavaFlooding && floodTimerSec > 0.05 && (
+            <div className="tf-world-banner tf-world-banner--warning" role="status">
+              <span>
+                🔥 Lava rising at drill hole ({floodTimerSec.toFixed(1)}s / {Math.round(floodMaxSec)}s) — send transporters!
+              </span>
+            </div>
+          )}
+
+          {!scanTargetMode && !isDepleted && !isLavaFlooding && floodTimerSec <= 0.05 && stageToast && (
             <div
               className={`tf-world-banner tf-world-banner--${stageToast.tone}`}
               role="status"
@@ -1968,14 +2066,15 @@ export function LiveOperationScreen({
               .filter((car) => car.state === 'scanning' || car.pulseProgress > 0)
               .map((car) => {
                 const p = Math.max(0.05, Math.min(1, car.pulseProgress || 0.25));
-                const carWorldX = simXToWorldX(car.x, vbWidth);
+                const safeCarX = Number.isFinite(car.x) ? Math.max(4, Math.min(96, car.x)) : 50;
+                const carWorldX = simXToWorldX(safeCarX, vbWidth);
                 const leftConeX = Math.max(
                   0,
-                  simXToWorldX(car.x - SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
+                  simXToWorldX(safeCarX - SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
                 );
                 const rightConeX = Math.min(
                   vbWidth,
-                  simXToWorldX(car.x + SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
+                  simXToWorldX(safeCarX + SIMULATION_DEFAULTS.echoScanRadiusX, vbWidth),
                 );
                 return (
                   <g key={`sonar-${car.id}`} className="tf-echo-sweep">
@@ -2880,6 +2979,72 @@ export function LiveOperationScreen({
               stroke="#081426"
               strokeWidth="0.35"
             />
+            {(floodTimerSec > 0.01 || isLavaFlooding) && (
+              <g className="tf-wellhead-flood-group">
+                <ellipse
+                  className={isLavaFlooding ? 'tf-lava-flood-pool is-flooding' : 'tf-lava-flood-pool'}
+                  cx={wellheadWorldX}
+                  cy={WORLD_SURFACE_Y - 0.15}
+                  rx={2.2 + floodProgress01 * (isLavaFlooding ? 7.5 : 4.0)}
+                  ry={0.85 + floodProgress01 * (isLavaFlooding ? 1.5 : 0.7)}
+                  fill="url(#exitVatFillGrad)"
+                  stroke="#fef08a"
+                  strokeWidth="0.32"
+                />
+                {isLavaFlooding && (
+                  <g className="tf-lava-flood-spray">
+                    <circle cx={wellheadWorldX - 1.6} cy={WORLD_SURFACE_Y - 1.9} r="0.6" fill="#fef08a" />
+                    <circle cx={wellheadWorldX + 1.5} cy={WORLD_SURFACE_Y - 2.3} r="0.55" fill="#fb923c" />
+                    <circle cx={wellheadWorldX + 0.2} cy={WORLD_SURFACE_Y - 2.8} r="0.5" fill="#fde047" />
+                  </g>
+                )}
+                <g
+                  className={isLavaFlooding ? 'tf-lava-flood-clock is-flooding' : 'tf-lava-flood-clock'}
+                  transform={`translate(${wellheadWorldX}, 10.6)`}
+                >
+                  {(() => {
+                    const r = 2.9;
+                    const circ = 2 * Math.PI * r;
+                    const dashOffset = circ * (1 - floodProgress01);
+                    return (
+                      <>
+                        <circle
+                          cx="0"
+                          cy="0"
+                          r={r}
+                          fill="#081426"
+                          stroke="#334155"
+                          strokeWidth="0.7"
+                        />
+                        <circle
+                          cx="0"
+                          cy="0"
+                          r={r}
+                          fill="none"
+                          stroke={isLavaFlooding ? '#ef4444' : '#f97316'}
+                          strokeWidth="0.75"
+                          strokeDasharray={circ}
+                          strokeDashoffset={dashOffset}
+                          strokeLinecap="round"
+                          transform="rotate(-90)"
+                        />
+                        <text
+                          x="0"
+                          y="0.7"
+                          textAnchor="middle"
+                          fill={isLavaFlooding ? '#fecaca' : '#fef08a'}
+                          fontSize={isLavaFlooding ? '1.35' : '1.6'}
+                          fontWeight="900"
+                          fontFamily="ui-monospace, monospace"
+                        >
+                          {isLavaFlooding ? 'FLOOD!' : `${floodTimerSec.toFixed(1)}s`}
+                        </text>
+                      </>
+                    );
+                  })()}
+                </g>
+              </g>
+            )}
             <g transform={`translate(${vatWorldX}, 0)`}>
               {/* Vat cylinder */}
               <rect
@@ -2980,67 +3145,88 @@ export function LiveOperationScreen({
                   : wellheadX >= rover.x;
             const beaconColor = dutyBadgeColor(rover.duty);
 
+            const cargoWidth =
+              2.6 * Math.max(0.18, Math.min(1, rover.cargoTH / Math.max(1, rover.capacityTH)));
+            const cargoBayX = facingRight ? -3.2 : -0.2;
+            const cargoCanisterX = facingRight ? -2.8 : 2.8 - cargoWidth;
+            const cabX = facingRight ? 0.2 : -2.6;
+            const windowX = facingRight ? 1.2 : -2.3;
+            const beaconX = facingRight ? 0.9 : -0.9;
+            const wheelRearX = facingRight ? -1.9 : 1.9;
+            const wheelFrontX = facingRight ? 1.5 : -1.5;
+
             return (
               <g
                 key={rover.id}
                 className="tf-surface-rover"
                 transform={`translate(${roverWorldX}, ${laneY})`}
               >
-                <g transform={facingRight ? undefined : 'scale(-1, 1)'}>
-                  {/* Cargo bay */}
+                {/* Cargo bay */}
+                <rect
+                  x={cargoBayX}
+                  y="-1.1"
+                  width="3.4"
+                  height="2.1"
+                  rx="0.4"
+                  fill="#334155"
+                  stroke="#94a3b8"
+                  strokeWidth="0.25"
+                />
+                {/* Glowing orange thermal canister scaled to cargo fraction */}
+                {hasCargo && (
                   <rect
-                    x="-3.2"
-                    y="-1.1"
-                    width="3.4"
-                    height="2.1"
-                    rx="0.4"
-                    fill="#334155"
-                    stroke="#94a3b8"
+                    x={cargoCanisterX}
+                    y="-1.8"
+                    width={cargoWidth}
+                    height="1.2"
+                    rx="0.35"
+                    fill="#f97316"
+                    stroke="#fef08a"
                     strokeWidth="0.25"
                   />
-                  {/* Glowing orange thermal canister scaled to cargo fraction */}
-                  {hasCargo && (
-                    <rect
-                      x="-2.8"
-                      y="-1.8"
-                      width={2.6 * Math.max(0.18, Math.min(1, rover.cargoTH / Math.max(1, rover.capacityTH)))}
-                      height="1.2"
-                      rx="0.35"
-                      fill="#f97316"
-                      stroke="#fef08a"
-                      strokeWidth="0.25"
-                    />
-                  )}
-                  {/* Cab */}
-                  <rect
-                    x="0.2"
-                    y="-1.5"
-                    width="2.4"
-                    height="2.5"
-                    rx="0.5"
-                    fill="#f59e0b"
-                    stroke="#fef3c7"
-                    strokeWidth="0.25"
-                  />
-                  <rect x="1.2" y="-1.1" width="1.1" height="1" rx="0.2" fill="#0f172a" />
-                  {/* Duty beacon */}
-                  <circle cx="0.9" cy="-1.75" r="0.42" fill={beaconColor} />
-                  {/* Round Wheels */}
-                  <circle cx="-1.9" cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
-                  <circle cx="1.5" cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
-                </g>
+                )}
+                {/* Cab */}
+                <rect
+                  x={cabX}
+                  y="-1.5"
+                  width="2.4"
+                  height="2.5"
+                  rx="0.5"
+                  fill="#f59e0b"
+                  stroke="#fef3c7"
+                  strokeWidth="0.25"
+                />
+                <rect x={windowX} y="-1.1" width="1.1" height="1" rx="0.2" fill="#0f172a" />
+                {/* Duty beacon */}
+                <circle cx={beaconX} cy="-1.75" r="0.42" fill={beaconColor} />
+                {/* Round Wheels */}
+                <circle cx={wheelRearX} cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
+                <circle cx={wheelFrontX} cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
               </g>
             );
           })}
 
           {/* SCAN CARS (plant.scanCars) driving/scanning/patrolling */}
-          {activePlant.scanCars.map((car: ScanCarEntity) => (
-            <g
-              key={car.id}
-              className="tf-surface-scan-car"
-              transform={`translate(${simXToWorldX(car.x, vbWidth)}, 13.8)`}
-            >
-              <g transform={car.patrolDir >= 0 ? undefined : 'scale(-1, 1)'}>
+          {activePlant.scanCars.map((car: ScanCarEntity) => {
+            const safeCarX = Number.isFinite(car.x) ? Math.max(4, Math.min(96, car.x)) : 50;
+            const facingLeft = car.patrolDir < 0;
+            const cabX = facingLeft ? -2.5 : 0.4;
+            const mastPath = facingLeft
+              ? 'M 2.2 -0.6 L 1.2 -2 L 0.2 -0.6'
+              : 'M -2.2 -0.6 L -1.2 -2 L -0.2 -0.6';
+            const beaconX = facingLeft ? 1.2 : -1.2;
+            const beaconFill =
+              car.state === 'scanning'
+                ? '#4ade80'
+                : car.state === 'idle'
+                  ? '#fbbf24'
+                  : '#38bdf8';
+            return (
+              <g
+                key={car.id}
+                className="tf-surface-scan-car"
+                transform={`translate(${simXToWorldX(safeCarX, vbWidth)}, 13.8)`}
+              >
                 <rect
                   x="-3.2"
                   y="-0.6"
@@ -3049,21 +3235,16 @@ export function LiveOperationScreen({
                   rx="0.6"
                   fill="#0284c7"
                   stroke="#bae6fd"
-                  strokeWidth="0.28"
+                  strokeWidth="0.32"
                 />
-                <rect x="0.4" y="-1.4" width="2.1" height="1.2" rx="0.3" fill="#e0f2fe" />
-                <path d="M -2.2 -0.6 L -1.2 -2 L -0.2 -0.6" fill="none" stroke="#fbbf24" strokeWidth="0.35" />
-                <circle
-                  cx="-1.2"
-                  cy="-2.1"
-                  r="0.5"
-                  fill={car.state === 'scanning' ? '#4ade80' : '#38bdf8'}
-                />
+                <rect x={cabX} y="-1.4" width="2.1" height="1.2" rx="0.3" fill="#e0f2fe" />
+                <path d={mastPath} fill="none" stroke="#fbbf24" strokeWidth="0.38" />
+                <circle cx={beaconX} cy="-2.1" r="0.55" fill={beaconFill} />
                 <circle cx="-1.8" cy="1.75" r="0.6" fill="#0f172a" stroke="#94a3b8" strokeWidth="0.24" />
                 <circle cx="1.8" cy="1.75" r="0.6" fill="#0f172a" stroke="#94a3b8" strokeWidth="0.24" />
               </g>
-            </g>
-          ))}
+            );
+          })}
 
           {/* Floating +$ Revenue Popups on Rover Arrival */}
           {cashPopups.map((pop) => {

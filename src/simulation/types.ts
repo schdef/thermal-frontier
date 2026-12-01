@@ -496,6 +496,10 @@ export interface PlantChainState {
     east: number;
   };
   overflowTH: number;
+  wellheadFloodTimerSec: number;
+  wellheadFloodMaxSec: number;
+  isLavaFlooding: boolean;
+  floodPenaltyTotal: number;
 }
 
 export interface ProductionSnapshot {

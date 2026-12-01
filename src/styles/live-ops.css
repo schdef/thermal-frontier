@@ -110,6 +110,13 @@
   color: var(--tf-bg-navy-deep);
 }
 
+.tf-dock-pill--scan-stop {
+  border-color: rgba(248, 113, 113, 0.75);
+  background: linear-gradient(180deg, rgba(220, 38, 38, 0.92) 0%, rgba(153, 27, 27, 0.92) 100%);
+  color: #fef2f2;
+  box-shadow: 0 2px 10px rgba(239, 68, 68, 0.32);
+}
+
 .tf-dock-pill--snap.is-active {
   border-color: var(--tf-return);
   background: rgba(56, 189, 248, 0.2);
@@ -373,10 +380,10 @@
   cursor: pointer;
 }
 
-/* Smooth Surface Vehicle Gliding */
+/* Surface Vehicles (20fps simulation ticks drive smooth motion directly without conflicting CSS SVG transitions) */
 .tf-surface-scan-car,
 .tf-surface-rover {
-  transition: transform 0.26s linear;
+  pointer-events: none;
 }
 
 /* Floating HUD Overlays inside World Stage */
@@ -592,6 +599,26 @@
   100% {
     opacity: 1;
     transform: scale(1.12);
+  }
+}
+
+.tf-lava-flood-pool.is-flooding,
+.tf-lava-flood-clock.is-flooding {
+  animation: tfLavaFloodPulse 0.5s ease-in-out infinite alternate;
+}
+
+.tf-lava-flood-spray {
+  animation: tfLiveSparkFlash 0.3s ease-in-out infinite alternate;
+}
+
+@keyframes tfLavaFloodPulse {
+  0% {
+    opacity: 0.85;
+    filter: drop-shadow(0 0 1px rgba(239, 68, 68, 0.65));
+  }
+  100% {
+    opacity: 1;
+    filter: drop-shadow(0 0 3px rgba(251, 146, 60, 0.95));
   }
 }
 

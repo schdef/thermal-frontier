@@ -165,14 +165,29 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App />));
 
-    // 1. Deploy patrolling Scan Car ($35 -> $965)
+    // 1. Deploy patrolling Scan Car ($35 -> $965), verify Stop Patrol & free restart
     const patrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Patrol',
+      (b) => b.textContent?.trim() === 'Patrol ($35)',
     ) as HTMLButtonElement;
     expect(patrolBtn).toBeTruthy();
     await act(async () => patrolBtn.click());
     expect(container.textContent).toContain('$965');
     expect(container.querySelector('.tf-surface-scan-car')).toBeTruthy();
+
+    const stopPatrolBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('Stop Patrol'),
+    ) as HTMLButtonElement;
+    expect(stopPatrolBtn).toBeTruthy();
+    await act(async () => stopPatrolBtn.click());
+    expect(loadSession()?.scanCars?.[0]?.state).toBe('idle');
+
+    const freePatrolBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Patrol (Free)',
+    ) as HTMLButtonElement;
+    expect(freePatrolBtn).toBeTruthy();
+    await act(async () => freePatrolBtn.click());
+    expect(container.textContent).toContain('$965');
+    expect(loadSession()?.scanCars?.[0]?.state).toBe('patrolling');
 
     // 2. Upgrade Drill Speed Mk II ($80 -> $885)
     const drillUpgradeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -441,7 +456,7 @@ describe('playable round controls', () => {
     await act(async () => root.render(<App />));
 
     const patrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Patrol',
+      (b) => b.textContent?.trim() === 'Patrol ($35)',
     ) as HTMLButtonElement;
     expect(patrolBtn).toBeTruthy();
     await act(async () => patrolBtn.click());

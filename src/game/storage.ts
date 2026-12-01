@@ -4,6 +4,7 @@ import {
   createInitialPlantChainState,
   reconcileRoverDuties,
   resolveWellheadX,
+  sanitizeScanCarEntities,
 } from '../simulation/update';
 import { createRoundSession, type RoundSession, ZERO_DEPLETION } from './session';
 import { GAME_SESSION_SCHEMA_VERSION, type RoundPhase, type SaveSlotInfo } from './types';
@@ -173,11 +174,14 @@ export function loadSession(
               ? raw.plant.markets
               : initialPlant.markets,
           rovers: normalizedRovers,
-          scanCars: Array.isArray(raw.plant.scanCars)
-            ? raw.plant.scanCars
-            : Array.isArray(raw.scanCars)
-              ? raw.scanCars
-              : initialPlant.scanCars,
+          scanCars: sanitizeScanCarEntities(
+            Array.isArray(raw.plant.scanCars)
+              ? raw.plant.scanCars
+              : Array.isArray(raw.scanCars)
+                ? raw.scanCars
+                : initialPlant.scanCars,
+            typeof raw.plant.depotX === 'number' ? raw.plant.depotX : initialPlant.depotX,
+          ),
           depotX: typeof raw.plant.depotX === 'number' ? raw.plant.depotX : initialPlant.depotX,
           wellheadBufferTH:
             typeof raw.plant.wellheadBufferTH === 'number' &&
@@ -194,6 +198,26 @@ export function loadSession(
               : initialPlant.wellheadX,
           marketAllocations,
           overflowTH: typeof raw.plant.overflowTH === 'number' ? raw.plant.overflowTH : 0,
+          wellheadFloodTimerSec:
+            typeof raw.plant.wellheadFloodTimerSec === 'number' &&
+            Number.isFinite(raw.plant.wellheadFloodTimerSec)
+              ? Math.max(0, raw.plant.wellheadFloodTimerSec)
+              : initialPlant.wellheadFloodTimerSec,
+          wellheadFloodMaxSec:
+            typeof raw.plant.wellheadFloodMaxSec === 'number' &&
+            Number.isFinite(raw.plant.wellheadFloodMaxSec) &&
+            raw.plant.wellheadFloodMaxSec > 0
+              ? raw.plant.wellheadFloodMaxSec
+              : initialPlant.wellheadFloodMaxSec,
+          isLavaFlooding:
+            typeof raw.plant.isLavaFlooding === 'boolean'
+              ? raw.plant.isLavaFlooding
+              : initialPlant.isLavaFlooding,
+          floodPenaltyTotal:
+            typeof raw.plant.floodPenaltyTotal === 'number' &&
+            Number.isFinite(raw.plant.floodPenaltyTotal)
+              ? Math.max(0, raw.plant.floodPenaltyTotal)
+              : initialPlant.floodPenaltyTotal,
         }
       : initialPlant;
 

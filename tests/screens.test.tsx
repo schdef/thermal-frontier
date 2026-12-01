@@ -271,7 +271,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     }
 
     // Turmoil-style bottom action dock + Vehicle Allocation Wheels
-    expect(markup).toContain('Scan Car ($35)');
+    expect(markup).toContain('Scan (Free)');
     expect(markup).toContain('Patrol');
     expect(markup).toContain('🚚 + Transport ($75)');
     expect(markup).toContain('Snap');
@@ -685,5 +685,120 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(emptyMarkup).toContain('EMPTY');
     expect(emptyMarkup).toContain('0%');
     expect(emptyMarkup).not.toContain('tf-magma-level-fill');
+  });
+
+  it('LiveOperationScreen shows Patrol cost/stop states and renders the 10s lava flood clock & pool', () => {
+    const noCarMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        plant={createInitialPlantChainState()}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(noCarMarkup).toContain('Patrol ($35)');
+    expect(noCarMarkup).not.toContain('Stop Patrol');
+    expect(noCarMarkup).not.toContain('tf-lava-flood-clock');
+
+    const idleCarPlant = createInitialPlantChainState();
+    idleCarPlant.scanCars = [
+      {
+        id: 'scan-1',
+        x: 50,
+        targetX: 50,
+        state: 'idle',
+        patrolDir: 1,
+        scanCooldownSec: 0,
+        pulseProgress: 0,
+        totalScansDone: 1,
+      },
+    ];
+    idleCarPlant.wellheadFloodTimerSec = 5.5;
+    idleCarPlant.wellheadFloodMaxSec = 10;
+    idleCarPlant.isLavaFlooding = false;
+
+    const warningMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={0}
+        plant={idleCarPlant}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(warningMarkup).toContain('Patrol (Free)');
+    expect(warningMarkup).toContain('tf-lava-flood-clock');
+    expect(warningMarkup).toContain('tf-lava-flood-pool');
+    expect(warningMarkup).toContain('5.5s');
+    expect(warningMarkup).not.toContain('tf-lava-flood-spray');
+
+    const floodingPlant = createInitialPlantChainState();
+    floodingPlant.scanCars = [
+      {
+        id: 'scan-1',
+        x: 50,
+        targetX: 94,
+        state: 'patrolling',
+        patrolDir: 1,
+        scanCooldownSec: 3,
+        pulseProgress: 0,
+        totalScansDone: 1,
+      },
+    ];
+    floodingPlant.wellheadFloodTimerSec = 10;
+    floodingPlant.wellheadFloodMaxSec = 10;
+    floodingPlant.isLavaFlooding = true;
+
+    const floodingMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        plant={floodingPlant}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(floodingMarkup).toContain('⏹ Stop Patrol');
+    expect(floodingMarkup).toContain('FLOOD!');
+    expect(floodingMarkup).toContain('tf-lava-flood-spray');
+    expect(floodingMarkup).toContain('Lava flooding at drill hole!');
+
+    // Scan car facing left (patrolDir = -1, mid-scan after right-wall bounce) renders cleanly without scale(-1, 1)
+    const leftScanningPlant = createInitialPlantChainState();
+    leftScanningPlant.scanCars = [
+      {
+        id: 'scan-left',
+        x: 78,
+        targetX: 6,
+        state: 'scanning',
+        patrolDir: -1,
+        scanCooldownSec: 3.6,
+        pulseProgress: 0.5,
+        totalScansDone: 2,
+      },
+    ];
+    const leftMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        plant={leftScanningPlant}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(leftMarkup).toContain('tf-surface-scan-car');
+    expect(leftMarkup).toContain('tf-echo-sweep');
+    expect(leftMarkup).toContain('Scan (Free)');
+    expect(leftMarkup).toContain('⏹ Stop Patrol');
+    expect(leftMarkup).not.toContain('scale(-1, 1)');
   });
 });

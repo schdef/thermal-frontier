@@ -1062,8 +1062,18 @@ export function dispatchScanCar(
   const currentCars = session.plant.scanCars ?? session.scanCars ?? [];
 
   const reusableIdx = patrol
-    ? currentCars.findIndex((c) => c.state === 'idle' || c.state === 'driving')
-    : currentCars.findIndex((c) => c.state === 'idle' || c.state === 'patrolling');
+    ? currentCars.findIndex(
+        (c) =>
+          c.state === 'idle' ||
+          c.state === 'driving' ||
+          (c.state === 'scanning' && c.scanCooldownSec <= 0),
+      )
+    : currentCars.findIndex(
+        (c) =>
+          c.state === 'idle' ||
+          c.state === 'patrolling' ||
+          (c.state === 'scanning' && c.scanCooldownSec > 0),
+      );
 
   if (reusableIdx >= 0) {
     const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
@@ -1175,8 +1185,43 @@ export function dispatchScanCar(
       survey: session.costs.survey + cost,
     },
     notice: patrol
-      ? `Scan Car #${nextCars.length} deployed on continuous patrol ($${cost}).`
+      ? `Scan Car #${nextCars.length} deployed on continuous patrol ($${cost} deploy; sweeps are free).`
       : `Scan Car #${nextCars.length} dispatched toward X=${Math.round(clampedX)} ($${cost}).`,
+  };
+}
+
+/**
+ * Stop any patrolling Scan Cars (including cars currently mid-sweep on a patrol loop)
+ * and park them as idle on the surface so patrol can be resumed for free later.
+ */
+export function stopScanCarPatrol(session: RoundSession): RoundSession {
+  const currentCars = session.plant.scanCars ?? session.scanCars ?? [];
+  const hasPatrolling = currentCars.some(
+    (c) => c.state === 'patrolling' || (c.state === 'scanning' && c.scanCooldownSec > 0),
+  );
+  if (!hasPatrolling) {
+    return session;
+  }
+
+  const nextCars: ScanCarEntity[] = currentCars.map((car) =>
+    car.state === 'patrolling' || (car.state === 'scanning' && car.scanCooldownSec > 0)
+      ? {
+          ...car,
+          state: 'idle',
+          scanCooldownSec: 0,
+          pulseProgress: 0,
+        }
+      : car,
+  );
+
+  return {
+    ...session,
+    scanCars: nextCars,
+    plant: {
+      ...session.plant,
+      scanCars: nextCars,
+    },
+    notice: 'Scan Car patrol stopped. Car parked on surface (restarting patrol is free).',
   };
 }
 
@@ -2043,6 +2088,7 @@ export function tickSession(session: RoundSession, deltaTime: number): RoundSess
     if (next === session) return next;
     return {
       ...next,
+      scanCars: next.plant.scanCars ?? next.scanCars,
       rovers: next.plant.rovers ?? next.rovers,
       marketAllocations: next.plant.marketAllocations ?? next.marketAllocations,
       storageTherm: next.plant.storageTankTH ?? next.storageTherm,

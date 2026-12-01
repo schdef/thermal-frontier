@@ -571,4 +571,167 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(settlement.revenue).toBeGreaterThan(settlement.totalCosts);
     expect(settlement.profit).toBeGreaterThan(1_000);
   });
+
+  it('ticks 10s lava flood clock when lava backs up at drill hole, triggers flooding at 10s, and ticks down to 0 once hauled away', () => {
+    // Co-locate wellhead with a full depot (10/10 TH) and 0 market allocations so lava backs up at wellheadX=20
+    const base = makeOperateState(
+      {
+        storageCapacity: 10,
+        storageTherm: 10,
+      },
+      {
+        pipeType: 'insulated',
+        networkLength: 35,
+        storageCapacityTH: 10,
+        wellheadCapacityTH: 120,
+        marketAllocations: { west: 0, east: 0 },
+        depotX: 20,
+        wellheadX: 20,
+      },
+    );
+    const wellAt20 = {
+      ...base.wells[0],
+      path: [{ x: 20, y: 18 }, base.wells[0].path[1]],
+    };
+    const backedUpStart: GameState = {
+      ...base,
+      wells: [wellAt20],
+      storageCapacity: 10,
+      storageTherm: 10,
+      plant: {
+        ...base.plant,
+        wellheadX: 20,
+        depotX: 20,
+        storageCapacityTH: 10,
+        storageTankTH: 10,
+        wellheadBufferTH: 60, // Above 37.5% warn threshold (45 TH)
+      },
+    };
+
+    // 5 seconds of uncollected lava backup -> ~5s on 10s flood clock, not flooding yet
+    const midClock = updateSimulation(5, backedUpStart);
+    expect(midClock.plant.wellheadFloodTimerSec).toBeCloseTo(5, 1);
+    expect(midClock.plant.isLavaFlooding).toBe(false);
+
+    // 7 more seconds -> reaches 10s cap and enters active flooding with cleanup penalty
+    const flooded = updateSimulation(7, midClock);
+    expect(flooded.plant.wellheadFloodTimerSec).toBeCloseTo(10, 4);
+    expect(flooded.plant.isLavaFlooding).toBe(true);
+    expect(flooded.plant.floodPenaltyTotal).toBeGreaterThan(0);
+
+    // Buy/assign 2 transporters to West market and stop well inflow by marking well depleted or opening depot + fleet
+    // Here we add 3 fast rovers to East & expand depot so haulers drain the wellhead below warn threshold
+    const rescuedInput: GameState = {
+      ...flooded,
+      plant: {
+        ...flooded.plant,
+        marketAllocations: { west: 0, east: 3 },
+        rovers: [
+          { ...flooded.plant.rovers[0], capacityTH: 190, speedUnitsPerSec: 34 },
+          createTransportRover('rover-2', 'Hauler-2', 20, 3, flooded.plant.markets, 'east'),
+          createTransportRover('rover-3', 'Hauler-3', 20, 3, flooded.plant.markets, 'east'),
+        ],
+      },
+    };
+
+    const draining = updateSimulation(6, rescuedInput);
+    expect(draining.plant.isLavaFlooding).toBe(false);
+    expect(draining.plant.wellheadFloodTimerSec).toBeLessThan(10);
+
+    const cleared = updateSimulation(10, draining);
+    expect(cleared.plant.isLavaFlooding).toBe(false);
+    expect(cleared.plant.wellheadFloodTimerSec).toBe(0);
+  });
+
+  it('keeps patrolling Scan Car alive and bounded across 5+ scans and sanitizes corrupted coordinates', () => {
+    const base = makeOperateState();
+    let state: GameState = {
+      ...base,
+      scanCars: [
+        {
+          id: 'scan-car-1',
+          x: 50,
+          targetX: 94,
+          state: 'patrolling',
+          patrolDir: 1,
+          scanCooldownSec: 0,
+          pulseProgress: 0,
+          totalScansDone: 0,
+        },
+      ],
+      plant: {
+        ...base.plant,
+        scanCars: [
+          {
+            id: 'scan-car-1',
+            x: 50,
+            targetX: 94,
+            state: 'patrolling',
+            patrolDir: 1,
+            scanCooldownSec: 0,
+            pulseProgress: 0,
+            totalScansDone: 0,
+          },
+        ],
+      },
+    };
+
+    const scanXs: number[] = [];
+    let seenScans = 0;
+    for (let i = 0; i < 800; i += 1) {
+      state = updateSimulation(0.05, state);
+      expect(state.plant.scanCars).toHaveLength(1);
+      expect(state.scanCars).toHaveLength(1);
+      const car = state.plant.scanCars[0];
+      expect(Number.isFinite(car.x)).toBe(true);
+      expect(car.x).toBeGreaterThanOrEqual(4);
+      expect(car.x).toBeLessThanOrEqual(96);
+      expect(car.patrolDir === 1 || car.patrolDir === -1).toBe(true);
+      if (car.totalScansDone > seenScans) {
+        seenScans = car.totalScansDone;
+        scanXs.push(car.x);
+      }
+    }
+
+    expect(seenScans).toBeGreaterThanOrEqual(6);
+    // Patrol should cover across the sector (west, center, east) rather than bunching at one X
+    expect(Math.min(...scanXs)).toBeLessThan(35);
+    expect(Math.max(...scanXs)).toBeGreaterThan(70);
+
+    // Corrupted saved scan car fields (NaN / invalid patrolDir) self-heal cleanly
+    const corrupted: GameState = {
+      ...state,
+      scanCars: [
+        {
+          id: 'scan-car-corrupt',
+          x: Number.NaN,
+          targetX: Number.NaN,
+          state: 'patrolling',
+          patrolDir: 0 as unknown as 1 | -1,
+          scanCooldownSec: Number.NaN,
+          pulseProgress: Number.NaN,
+          totalScansDone: 2,
+        },
+      ],
+      plant: {
+        ...state.plant,
+        scanCars: [
+          {
+            id: 'scan-car-corrupt',
+            x: Number.NaN,
+            targetX: Number.NaN,
+            state: 'patrolling',
+            patrolDir: 0 as unknown as 1 | -1,
+            scanCooldownSec: Number.NaN,
+            pulseProgress: Number.NaN,
+            totalScansDone: 2,
+          },
+        ],
+      },
+    };
+    const healed = updateSimulation(0.1, corrupted);
+    expect(healed.plant.scanCars).toHaveLength(1);
+    expect(Number.isFinite(healed.plant.scanCars[0].x)).toBe(true);
+    expect(healed.plant.scanCars[0].patrolDir).toBe(1);
+  });
 });

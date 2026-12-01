@@ -39,6 +39,9 @@ export const MW_PER_TH_PER_SEC = 108;
 export const BASE_OPERATING_COST_PER_SECOND = 0.15;
 export const RETURN_LOOP_OPERATING_COST_PER_SECOND = 0.05;
 export const ROVER_MIN_DISPATCH_LOAD_FRACTION = 0.25;
+export const WELLHEAD_FLOOD_BUFFER_SECONDS = SIMULATION_DEFAULTS.wellheadFloodBufferSeconds;
+export const WELLHEAD_FLOOD_WARN_RATIO = SIMULATION_DEFAULTS.wellheadFloodWarnRatio;
+export const FLOOD_CLEANUP_COST_PER_SECOND = 1.25;
 export const SIM_MAX_SUBSTEP_SECONDS = 0.25;
 
 export interface CreateInitialPlantChainOptions {
@@ -248,6 +251,10 @@ export function createInitialPlantChainState(
     wellheadX,
     marketAllocations,
     overflowTH: 0,
+    wellheadFloodTimerSec: 0,
+    wellheadFloodMaxSec: WELLHEAD_FLOOD_BUFFER_SECONDS,
+    isLavaFlooding: false,
+    floodPenaltyTotal: 0,
   };
 }
 
@@ -415,6 +422,68 @@ function stepLiveDrillingWells(
   };
 }
 
+const VALID_SCAN_CAR_STATES = new Set(['driving', 'scanning', 'patrolling', 'idle']);
+
+/**
+ * Normalizes a ScanCarEntity so corrupted, partial, or legacy saved values
+ * can never introduce NaN coordinates or invalid directions that hide the SVG car.
+ */
+export function sanitizeScanCarEntity(
+  car: Partial<ScanCarEntity> | null | undefined,
+  index: number,
+  fallbackX: number = SIMULATION_DEFAULTS.depotX,
+): ScanCarEntity {
+  const safeFallbackX = Math.max(4, Math.min(96, Number.isFinite(fallbackX) ? fallbackX : 50));
+  const rawX = typeof car?.x === 'number' && Number.isFinite(car.x) ? car.x : safeFallbackX;
+  const x = Math.round(Math.max(4, Math.min(96, rawX)) * 100) / 100;
+  const rawTargetX =
+    typeof car?.targetX === 'number' && Number.isFinite(car.targetX) ? car.targetX : x;
+  const targetX = Math.round(Math.max(4, Math.min(96, rawTargetX)) * 100) / 100;
+  const state =
+    typeof car?.state === 'string' && VALID_SCAN_CAR_STATES.has(car.state)
+      ? (car.state as ScanCarEntity['state'])
+      : 'idle';
+  const patrolDir: 1 | -1 = car?.patrolDir === -1 ? -1 : 1;
+  const scanCooldownSec =
+    typeof car?.scanCooldownSec === 'number' && Number.isFinite(car.scanCooldownSec)
+      ? Math.max(0, car.scanCooldownSec)
+      : 0;
+  const pulseProgress =
+    typeof car?.pulseProgress === 'number' && Number.isFinite(car.pulseProgress)
+      ? Math.max(0, Math.min(1, car.pulseProgress))
+      : 0;
+  const totalScansDone =
+    typeof car?.totalScansDone === 'number' && Number.isFinite(car.totalScansDone)
+      ? Math.max(0, Math.floor(car.totalScansDone))
+      : 0;
+
+  return {
+    id:
+      typeof car?.id === 'string' && car.id.trim().length > 0
+        ? car.id
+        : `scan-car-${index + 1}`,
+    x,
+    targetX,
+    state,
+    patrolDir,
+    scanCooldownSec,
+    pulseProgress,
+    totalScansDone,
+  };
+}
+
+export function sanitizeScanCarEntities(
+  cars: unknown,
+  fallbackX: number = SIMULATION_DEFAULTS.depotX,
+): ScanCarEntity[] {
+  if (!Array.isArray(cars) || cars.length === 0) {
+    return [];
+  }
+  return cars.map((car, index) =>
+    sanitizeScanCarEntity(car as Partial<ScanCarEntity>, index, fallbackX),
+  );
+}
+
 function stepScanCarEntities(
   scanCars: ScanCarEntity[],
   parcel: Parcel | undefined,
@@ -434,9 +503,11 @@ function stepScanCarEntities(
   const pulseDuration = Math.max(0.1, SIMULATION_DEFAULTS.scanCarPulseDurationSec);
   const addedScans: EchoScanRecord[] = [];
 
-  const nextScanCars = scanCars.map((car) => {
+  const nextScanCars = scanCars.map((rawCar, idx) => {
+    const car = sanitizeScanCarEntity(rawCar, idx);
+
     if (car.state === 'driving') {
-      const clampedTarget = Math.max(0, Math.min(100, car.targetX));
+      const clampedTarget = Math.max(4, Math.min(96, car.targetX));
       const dist = Math.abs(clampedTarget - car.x);
       const step = speed * dt;
       const dir: 1 | -1 = clampedTarget >= car.x ? 1 : -1;
@@ -462,7 +533,7 @@ function stepScanCarEntities(
 
     if (car.state === 'patrolling') {
       const nextCooldown = Math.max(0, car.scanCooldownSec - dt);
-      let nextDir: 1 | -1 = car.patrolDir;
+      let nextDir: 1 | -1 = car.patrolDir === -1 ? -1 : 1;
       let nextX = car.x + nextDir * speed * dt;
 
       if (nextX >= maxX) {
@@ -904,12 +975,13 @@ function resolveCurrentPlant(state: GameState): PlantChainState {
     base.marketAllocations ?? state.marketAllocations,
   );
   const markets = base.markets ?? state.markets ?? cloneDualMarketDefaults();
-  const scanCars =
+  const rawScanCars =
     state.scanCars && state.scanCars.length > (base.scanCars?.length ?? 0)
       ? state.scanCars
       : (base.scanCars?.length ?? 0) > 0
         ? base.scanCars
         : (state.scanCars ?? []);
+  const scanCars = sanitizeScanCarEntities(rawScanCars, depotX);
   const rawRovers =
     state.rovers && state.rovers.length > (base.rovers?.length ?? 0)
       ? state.rovers
@@ -934,6 +1006,11 @@ function resolveCurrentPlant(state: GameState): PlantChainState {
     wellheadX,
     marketAllocations,
     overflowTH: base.overflowTH ?? 0,
+    wellheadFloodTimerSec: Math.max(0, base.wellheadFloodTimerSec ?? 0),
+    wellheadFloodMaxSec:
+      base.wellheadFloodMaxSec > 0 ? base.wellheadFloodMaxSec : WELLHEAD_FLOOD_BUFFER_SECONDS,
+    isLavaFlooding: Boolean(base.isLavaFlooding),
+    floodPenaltyTotal: Math.max(0, base.floodPenaltyTotal ?? 0),
   };
 }
 
@@ -1131,6 +1208,30 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   const mwhExported = roverStep.exportedMWh;
   const revenueDelta = roverStep.revenue;
 
+  // 3b. Wellhead lava flood buffer clock (10s grace while lava backs up at drill exit hole)
+  const floodMaxSec =
+    currentPlant.wellheadFloodMaxSec > 0
+      ? currentPlant.wellheadFloodMaxSec
+      : WELLHEAD_FLOOD_BUFFER_SECONDS;
+  const floodWarnThresholdTH = wellheadCapacityTH * WELLHEAD_FLOOD_WARN_RATIO;
+  const prevFloodTimer = Math.max(0, currentPlant.wellheadFloodTimerSec ?? 0);
+  const lavaBackingUp =
+    (nextWellheadBufferTH >= floodWarnThresholdTH && exchangerOutputTH > 0) ||
+    stepOverflowTH > 0;
+  let nextFloodTimer: number;
+  if (lavaBackingUp) {
+    nextFloodTimer = Math.min(floodMaxSec, prevFloodTimer + stepDt);
+  } else if (prevFloodTimer > 0) {
+    // Transporter cleared enough lava (or inflow stopped): clock slowly ticks back down to 0
+    const drainRate = nextWellheadBufferTH < floodWarnThresholdTH * 0.35 ? 1.5 : 1.0;
+    nextFloodTimer = Math.max(0, prevFloodTimer - stepDt * drainRate);
+  } else {
+    nextFloodTimer = 0;
+  }
+  const isLavaFlooding = nextFloodTimer >= floodMaxSec - 1e-6 && lavaBackingUp;
+  const floodPenaltyDelta = isLavaFlooding ? FLOOD_CLEANUP_COST_PER_SECOND * stepDt : 0;
+  const nextFloodPenaltyTotal = (currentPlant.floodPenaltyTotal ?? 0) + floodPenaltyDelta;
+
   const exportCapacityMW = currentPlant.exportCapacityMW || SIMULATION_DEFAULTS.exportCapacityMW;
   const electricalOutputMW = (exchangerOutputTH * MW_PER_TH_PER_SEC) / stepDt;
   const deliveredRateMW = (roverStep.deliveredTH * MW_PER_TH_PER_SEC) / stepDt;
@@ -1161,7 +1262,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
       ? activeWellCount * BASE_OPERATING_COST_PER_SECOND +
         (returnLoopActive ? RETURN_LOOP_OPERATING_COST_PER_SECOND : 0.05)
       : 0;
-  const operatingCostDelta = operatingCostPerSecond * stepDt;
+  const operatingCostDelta = operatingCostPerSecond * stepDt + floodPenaltyDelta;
 
   const hasDrillingWell = drillResult.wells.some((w) => w.status === 'drilling');
   const hasLavaRisingWell = drillResult.wells.some(
@@ -1288,6 +1389,10 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     wellheadX,
     marketAllocations: currentPlant.marketAllocations,
     overflowTH: nextOverflowTH,
+    wellheadFloodTimerSec: nextFloodTimer,
+    wellheadFloodMaxSec: floodMaxSec,
+    isLavaFlooding,
+    floodPenaltyTotal: nextFloodPenaltyTotal,
   };
 
   const nextTelemetry: PlantTelemetry = {
@@ -1322,6 +1427,10 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
       'Scan subsurface or drill a borehole to tap thermal reservoirs.';
   } else if (!returnLoopActive) {
     notice = 'Return fluid pipe disconnected: continuous circulation heavily throttled.';
+  } else if (isLavaFlooding) {
+    notice = 'Lava flooding out at the drill hole! Send transport vehicles to haul it away!';
+  } else if (nextFloodTimer > 0 && lavaBackingUp) {
+    notice = `Lava rising at drill hole (${nextFloodTimer.toFixed(1)}s / ${Math.round(floodMaxSec)}s) — send transporters!`;
   } else if (stepOverflowTH > 0) {
     notice = 'Drill exit hole buffer full; excess heat vented while vehicles haul.';
   } else if (!hasMarketAllocation) {

@@ -27,6 +27,7 @@ import {
   settleSession,
   startLiveWellDrilling,
   startNewGame,
+  stopScanCarPatrol,
   submitBid,
   tickSession,
   toggleDrillSnapToLayer,
@@ -466,6 +467,9 @@ function App({ initialPhase }: AppProps) {
         }
         onDispatchScanCar={(targetX, patrol) =>
           setSession((current) => dispatchScanCar(current, targetX, patrol))
+        }
+        onStopScanCarPatrol={() =>
+          setSession((current) => stopScanCarPatrol(current))
         }
         onToggleSnap={() =>
           setSession((current) => toggleDrillSnapToLayer(current))
