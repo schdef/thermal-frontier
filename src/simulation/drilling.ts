@@ -398,8 +398,8 @@ export function checkReservoirCollisions(parcel: Parcel, path: Point[]): Reservo
         path[index],
         point,
         reservoir.center,
-        reservoir.radius * 0.9,
-        reservoir.radius * 0.72 * 0.9,
+        reservoir.radius,
+        reservoir.radius * 0.72,
       ),
     ),
   );
@@ -417,6 +417,120 @@ export function checkMineralCollisions(
       segmentIntersectsCircle(path[index], point, mineral.position, hitRadius),
     ),
   );
+}
+
+export interface DiamondBonusClaim {
+  parcelId: string;
+  wellId: string;
+  wellName: string;
+  mineral: MineralDeposit;
+  bonusCash: number;
+}
+
+/**
+ * Return the one-time bonus payout ($1,000 or $2,000) for drilling into a diamond deposit,
+ * or `0` for non-diamond minerals.
+ */
+export function getMineralDiamondBonus(mineral: MineralDeposit): number {
+  const isDiamond =
+    mineral.type === 'diamond' || /diamond/i.test(mineral.name);
+  if (!isDiamond) return 0;
+  if (mineral.bonusCash === 2_000 || mineral.bonusCash === 1_000) {
+    return mineral.bonusCash;
+  }
+  return mineral.value >= 1_500 ? 2_000 : 1_000;
+}
+
+/**
+ * Inspect completed unblocked boreholes across parcels and claim any previously uncollected
+ * diamond veins they intersect, returning updated parcels and claim records.
+ */
+export function collectDiamondBonusesForWells(
+  parcels: Parcel[],
+  wells: WellRecord[],
+): { parcels: Parcel[]; claims: DiamondBonusClaim[]; totalBonus: number } {
+  const completedWells = wells.filter(
+    (w) =>
+      (w.status === 'active' || w.status === 'dry' || w.status === 'depleted') &&
+      (w.drillProgress01 === undefined || w.drillProgress01 >= 1) &&
+      w.path.length >= 2,
+  );
+  if (completedWells.length === 0 || parcels.length === 0) {
+    return { parcels, claims: [], totalBonus: 0 };
+  }
+
+  const claims: DiamondBonusClaim[] = [];
+  let parcelsChanged = false;
+
+  const nextParcels = parcels.map((parcel) => {
+    const parcelWells = completedWells.filter((w) => w.parcelId === parcel.id);
+    if (parcelWells.length === 0 || !parcel.minerals || parcel.minerals.length === 0) {
+      return parcel;
+    }
+
+    let parcelChanged = false;
+    const nextMinerals = parcel.minerals.map((mineral) => {
+      if (mineral.claimedByWellId || (mineral.depletedAmount ?? 0) >= 100) {
+        return mineral;
+      }
+      const bonusCash = getMineralDiamondBonus(mineral);
+      if (bonusCash <= 0) {
+        return mineral;
+      }
+
+      const hittingWell = parcelWells.find((well) =>
+        well.path.slice(1).some((pt, idx) =>
+          segmentIntersectsCircle(well.path[idx], pt, mineral.position, DEFAULT_MINERAL_HIT_RADIUS),
+        ),
+      );
+      if (!hittingWell) {
+        return mineral;
+      }
+
+      parcelChanged = true;
+      parcelsChanged = true;
+      const updatedMineral: MineralDeposit = {
+        ...mineral,
+        claimedByWellId: hittingWell.id,
+        depletedAmount: 100,
+      };
+      claims.push({
+        parcelId: parcel.id,
+        wellId: hittingWell.id,
+        wellName: hittingWell.name,
+        mineral: updatedMineral,
+        bonusCash,
+      });
+      return updatedMineral;
+    });
+
+    if (!parcelChanged) {
+      return parcel;
+    }
+
+    const updatedFeatures = parcel.surfaceFeatures
+      ? {
+          ...parcel.surfaceFeatures,
+          mineralHints: parcel.surfaceFeatures.mineralHints.map((hint) => {
+            const match = nextMinerals.find((m) => m.id === hint.id);
+            return match ?? hint;
+          }),
+        }
+      : undefined;
+
+    return {
+      ...parcel,
+      minerals: nextMinerals,
+      ...(updatedFeatures ? { surfaceFeatures: updatedFeatures } : {}),
+    };
+  });
+
+  const totalBonus = claims.reduce((sum, c) => sum + c.bonusCash, 0);
+  return {
+    parcels: parcelsChanged ? nextParcels : parcels,
+    claims,
+    totalBonus,
+  };
 }
 
 export function checkStableZoneCollisions(parcel: Parcel, path: Point[]): StableGroundZone[] {
@@ -1463,7 +1577,7 @@ function computeEchoScanConfidence(
     scanCount,
     confidence,
     jitterScale,
-    radiusScale: 1.65 - confidence * 0.72,
+    radiusScale: 1.25 - confidence * 0.45,
   };
 }
 
@@ -1516,14 +1630,14 @@ export function performUndergroundEchoScan(
         res.id,
         priorPingCounts,
       );
-      // Deterministic per-target jitter ray: converges steadily inward instead of jumping around
+      // Deterministic per-target jitter ray: converges steadily inward and stays tightly inside reservoir
       const targetRng = seededRandom((hashTargetId(res.id) ^ 0x51f15e1d) >>> 0);
       const dirX = targetRng() >= 0.5 ? 1 : -1;
       const dirY = targetRng() >= 0.5 ? 1 : -1;
-      const maxBaseX = Math.max(1.2, Math.min(3.2, res.radius * 0.45));
-      const maxBaseY = Math.max(1.2, Math.min(3.0, res.radius * 0.72 * 0.45));
-      const jitterX = dirX * randomBetween(targetRng, maxBaseX * 0.5, maxBaseX) * jitterScale;
-      const jitterY = dirY * randomBetween(targetRng, maxBaseY * 0.5, maxBaseY) * jitterScale;
+      const maxBaseX = Math.max(0.5, Math.min(1.4, res.radius * 0.18));
+      const maxBaseY = Math.max(0.5, Math.min(1.1, res.radius * 0.72 * 0.18));
+      const jitterX = dirX * randomBetween(targetRng, maxBaseX * 0.55, maxBaseX) * jitterScale;
+      const jitterY = dirY * randomBetween(targetRng, maxBaseY * 0.55, maxBaseY) * jitterScale;
       const approxX = Math.round(Math.max(4, Math.min(96, res.center.x + jitterX)) * 10) / 10;
       const approxY = Math.round(Math.max(24, Math.min(94, res.center.y + jitterY)) * 10) / 10;
       const strength = Math.round(Math.max(0.25, Math.min(1, 1 - dx / (radiusX + 4))) * 100) / 100;
@@ -1534,7 +1648,7 @@ export function performUndergroundEchoScan(
         kind: 'thermal',
         approxX,
         approxY,
-        radius: Math.round(Math.max(10, res.radius * 1.45) * radiusScale * 10) / 10,
+        radius: Math.round(Math.max(6, res.radius * 1.05) * radiusScale * 10) / 10,
         strength,
         scanCount,
         confidence,
@@ -1569,7 +1683,7 @@ export function performUndergroundEchoScan(
         strength,
         scanCount,
         confidence,
-        label: 'Mineral Vein Resonance',
+        label: mineral.type === 'diamond' ? 'Diamond Vein Resonance' : 'Mineral Vein Resonance',
       });
     }
   });

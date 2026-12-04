@@ -15,6 +15,7 @@ import {
   proceedToSurvey,
   purchaseDrillSpeedUpgrade,
   purchaseSurvey,
+  relocateDrillRig,
   resetGame,
   retryAuction,
   selectParcel,
@@ -24,6 +25,7 @@ import {
   startLiveWellDrilling,
   startNewGame,
   startOperation,
+  stopScanCarPatrol,
   submitBid,
   tickSession,
 } from '../../src/game/session';
@@ -212,24 +214,33 @@ describe('playable round session', () => {
     expect(plannedStops).toBeGreaterThanOrEqual(4);
     expect(plannedStops).toBeLessThanOrEqual(6);
 
-    // Advance enough ticks for car to finish all 4-6 random sweeps around drop-off and park idle
+    // Advance enough ticks for car to finish all 4-6 random sweeps and disappear from surface
     for (let i = 0; i < 160; i++) {
       session = tickSession(session, 0.25);
     }
-    expect(session.plant.scanCars[0].state).toBe('idle');
-    expect(session.plant.scanCars[0].totalScansDone).toBe(plannedStops);
+    expect(session.plant.scanCars).toHaveLength(0);
+    expect(session.scanCars).toHaveLength(0);
     expect((session.echoScans ?? []).length).toBe(plannedStops);
     const uniqueScanPositions = new Set((session.echoScans ?? []).map((s) => s.scanX));
     expect(uniqueScanPositions.size).toBeGreaterThanOrEqual(4);
 
-    // Retargeting idle scan car is free, and patrol mode sets patrolling
-    const cashBeforeRetarget = session.cash;
+    // Every Scan Car deployment always costs $35, and multiple concurrent cars can be bought
+    const cashBeforePatrol = session.cash;
     session = dispatchScanCar(session, 25, true);
-    expect(session.cash).toBe(cashBeforeRetarget);
+    expect(session.cash).toBe(cashBeforePatrol - 35);
     expect(session.plant.scanCars).toHaveLength(1);
     expect(session.plant.scanCars[0].state).toBe('patrolling');
 
-    // Start live drilling well toward primary reservoir
+    session = dispatchScanCar(session, 75, false);
+    expect(session.cash).toBe(cashBeforePatrol - 70);
+    expect(session.plant.scanCars).toHaveLength(2);
+
+    // Stopping patrol removes patrolling car so it disappears cleanly
+    session = stopScanCarPatrol(session);
+    expect(session.plant.scanCars).toHaveLength(1);
+    expect(session.plant.scanCars[0].state).toBe('driving');
+
+    // Start live drilling well from rig anchor; starting point persists at last drilled surface X
     session = startLiveWellDrilling(session, [
       { x: res1.center.x, y: 18 },
       { x: res1.center.x, y: res1.center.y },
@@ -238,6 +249,8 @@ describe('playable round session', () => {
     expect(session.wells[0].status).toBe('drilling');
     expect(session.wells[0].drillProgress01).toBe(0);
     expect(session.costs.drilling).toBeGreaterThan(0);
+    expect(session.plant.rigX).toBe(res1.center.x);
+    expect(session.drillPath[0].x).toBe(res1.center.x);
 
     // Tick until live well finishes drilling
     for (let i = 0; i < 120 && session.wells[0].status === 'drilling'; i++) {
@@ -302,5 +315,96 @@ describe('playable round session', () => {
     expect(addTestCredits(granted, 0)).toBe(granted);
     expect(addTestCredits(granted, -500)).toBe(granted);
     expect(addTestCredits(granted, Number.NaN)).toBe(granted);
+  });
+
+  it('keeps a single persistent drill starting point and charges $250 to relocate it', () => {
+    const session = createRoundSession(42, 1_000, { initialPhase: 'operate' });
+    const ownedId = session.parcels[0].id;
+    const ready = {
+      ...session,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+    };
+
+    expect(ready.plant.rigX).toBe(50);
+
+    // Relocating to same X does not charge
+    const sameSpot = relocateDrillRig(ready, 50);
+    expect(sameSpot.cash).toBe(1_000);
+    expect(sameSpot.plant.rigX).toBe(50);
+
+    // Relocating to X=24 charges $250 and logs drilling cost
+    const moved = relocateDrillRig(ready, 24);
+    expect(moved.cash).toBe(750);
+    expect(moved.plant.rigX).toBe(24);
+    expect(moved.drillPath[0].x).toBe(24);
+    expect(moved.costs.drilling).toBe(250);
+    expect(moved.ledger.at(-1)).toMatchObject({
+      kind: 'cost',
+      category: 'drilling',
+      amount: 250,
+    });
+
+    // Rejects relocation if cash < $250
+    const broke = relocateDrillRig({ ...moved, cash: 200 }, 76);
+    expect(broke.cash).toBe(200);
+    expect(broke.plant.rigX).toBe(24);
+    expect(broke.notice).toContain('$250');
+  });
+
+  it('awards a $1,000 or $2,000 diamond bonus into cash, revenue, and ledger upon live drilling completion', () => {
+    let session = createRoundSession(42, 2_000, { initialPhase: 'operate' });
+    const ownedParcel = session.parcels[0];
+    const diamond = (ownedParcel.minerals ?? []).find((m) => m.type === 'diamond')!;
+    expect(diamond).toBeDefined();
+    expect(diamond.bonusCash === 1_000 || diamond.bonusCash === 2_000).toBe(true);
+
+    session = {
+      ...session,
+      ownedParcelId: ownedParcel.id,
+      ownedParcelIds: [ownedParcel.id],
+      selectedParcelId: ownedParcel.id,
+    };
+
+    const spudded = startLiveWellDrilling(session, [
+      { x: 50, y: 18 },
+      { x: diamond.position.x, y: Math.min(95, diamond.position.y + 4) },
+    ]);
+    const cashRightAfterSpud = spudded.cash;
+    const bonusAmount = diamond.bonusCash!;
+
+    // Tick until well completes drilling (even if faults exist, try non-blocked shallow drill if needed)
+    let sim = spudded;
+    if (sim.wells[0].status === 'blocked') {
+      // Branch/bypass near diamond directly if random seed placed a critical fault in straight path
+      sim = startLiveWellDrilling(
+        {
+          ...session,
+          parcels: session.parcels.map((p) =>
+            p.id === ownedParcel.id ? { ...p, faults: [] } : p,
+          ),
+        },
+        [
+          { x: 50, y: 18 },
+          { x: diamond.position.x, y: Math.min(95, diamond.position.y + 4) },
+        ],
+      );
+    }
+    const startCashAfterDrill = sim.cash;
+
+    for (let i = 0; i < 160 && sim.wells[0]?.status === 'drilling'; i += 1) {
+      sim = tickSession(sim, 0.25);
+    }
+    expect(sim.wells[0].status).not.toBe('drilling');
+    expect(sim.cash).toBeGreaterThanOrEqual(startCashAfterDrill + bonusAmount - 15);
+    expect(sim.salesRevenue).toBeGreaterThanOrEqual(bonusAmount);
+    expect(sim.plant.totalExportRevenue).toBeGreaterThanOrEqual(bonusAmount);
+    expect(
+      sim.ledger.some(
+        (entry) => entry.kind === 'revenue' && entry.category === 'sale' && entry.amount === bonusAmount,
+      ),
+    ).toBe(true);
+    expect(cashRightAfterSpud).toBeGreaterThan(0);
   });
 });

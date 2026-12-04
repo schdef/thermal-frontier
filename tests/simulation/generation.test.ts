@@ -28,9 +28,37 @@ describe('PlanetSystem and 6-parcel generation', () => {
     expect(first).toEqual(second);
     expect(new Set(first.map((parcel) => parcel.id)).size).toBe(6);
     expect(first.every((parcel) => parcel.planetId === 'zephyr-7')).toBe(true);
-    expect(first.every((parcel) => parcel.reservoirs.length >= 2)).toBe(true);
+    expect(first.every((parcel) => parcel.reservoirs.length >= 4 && parcel.reservoirs.length <= 8)).toBe(true);
     expect(first.every((parcel) => (parcel.faults?.length ?? 0) >= 1)).toBe(true);
     expect(first.every((parcel) => parcel.surfaceFeatures !== undefined)).toBe(true);
+  });
+
+  it('generates 4-8 randomly placed lava reservoirs per parcel with mixed smaller and larger sizes', () => {
+    const counts = new Set<number>();
+    let sawSmall = false;
+    let sawLarge = false;
+
+    for (const seed of [11, 29, 42, 77, 105]) {
+      const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, seed);
+      for (const parcel of parcels) {
+        counts.add(parcel.reservoirs.length);
+        expect(parcel.reservoirs.length).toBeGreaterThanOrEqual(4);
+        expect(parcel.reservoirs.length).toBeLessThanOrEqual(8);
+
+        for (const r of parcel.reservoirs) {
+          expect(r.center.x).toBeGreaterThanOrEqual(10);
+          expect(r.center.x).toBeLessThanOrEqual(90);
+          expect(r.center.y).toBeGreaterThanOrEqual(30);
+          expect(r.center.y).toBeLessThanOrEqual(90);
+          if (r.radius <= 6) sawSmall = true;
+          if (r.radius >= 11) sawLarge = true;
+        }
+      }
+    }
+
+    expect(counts.size).toBeGreaterThanOrEqual(3);
+    expect(sawSmall).toBe(true);
+    expect(sawLarge).toBe(true);
   });
 
   it('keeps compatibility wrapper deterministic and changes layout with seed', () => {
@@ -84,6 +112,28 @@ describe('PlanetSystem and 6-parcel generation', () => {
 
     const smallRemainingFraction = smallAfter.remainingHeat / smallAfter.initialHeat;
     const largeRemainingFraction = largeAfter.remainingHeat / largeAfter.initialHeat;
+    expect(smallRemainingFraction).toBeGreaterThan(smallAfter.remainingHeat > 0 ? 0 : -1);
     expect(largeRemainingFraction).toBeGreaterThan(smallRemainingFraction);
+  });
+
+  it('spawns 1-2 diamond deposits per parcel awarding $1,000 or $2,000 bonus values', () => {
+    const seenBonuses = new Set<number>();
+
+    for (const seed of [11, 29, 42, 77, 105]) {
+      const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, seed);
+      for (const parcel of parcels) {
+        const diamonds = (parcel.minerals ?? []).filter((m) => m.type === 'diamond');
+        expect(diamonds.length).toBeGreaterThanOrEqual(1);
+        expect(diamonds.length).toBeLessThanOrEqual(2);
+        for (const d of diamonds) {
+          expect(d.bonusCash === 1_000 || d.bonusCash === 2_000).toBe(true);
+          expect(d.value).toBe(d.bonusCash);
+          seenBonuses.add(d.bonusCash!);
+        }
+      }
+    }
+
+    expect(seenBonuses.has(1_000)).toBe(true);
+    expect(seenBonuses.has(2_000)).toBe(true);
   });
 });

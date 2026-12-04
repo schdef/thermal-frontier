@@ -260,12 +260,13 @@
 
 .tf-btn-start-round {
   width: 100%;
-  padding: 10px 16px;
+  min-height: 44px;
+  padding: 12px 18px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid var(--tf-accent-cta-bright);
   background: linear-gradient(180deg, var(--tf-accent-cta-bright) 0%, var(--tf-accent-cta) 100%);
   color: var(--tf-accent-cta-ink);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 900;
   cursor: pointer;
   box-shadow: 0 4px 14px rgba(245, 158, 11, 0.35);
@@ -294,8 +295,9 @@
 
 .tf-planet-save-actions .tf-btn {
   flex: 1;
-  padding: 6px 8px;
-  font-size: 11px;
+  min-height: 34px;
+  padding: 8px 12px;
+  font-size: 12px;
 }
 
 .tf-pagination-dots {

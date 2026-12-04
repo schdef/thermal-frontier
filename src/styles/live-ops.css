@@ -23,8 +23,8 @@
 .tf-ops-toolbar {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 4px 10px;
+  gap: 6px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--tf-border);
   border-radius: 0;
   background: linear-gradient(180deg, rgba(16, 35, 62, 0.98) 0%, rgba(10, 23, 42, 0.98) 100%);
@@ -38,7 +38,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
 }
@@ -46,8 +46,8 @@
 .tf-dock-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 5px;
+  gap: 6px;
+  padding: 3px 7px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid rgba(55, 92, 138, 0.55);
   background: rgba(8, 20, 38, 0.72);
@@ -57,12 +57,12 @@
 }
 
 .tf-dock-group-tag {
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 900;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--tf-text-muted);
-  padding: 0 4px 0 3px;
+  padding: 0 5px 0 3px;
   white-space: nowrap;
 }
 
@@ -70,15 +70,16 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 4px 9px;
+  gap: 5px;
+  min-height: 32px;
+  padding: 6px 13px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid var(--tf-border-strong);
   background: var(--tf-bg-panel-elevated);
   color: var(--tf-text);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 800;
-  line-height: 1.1;
+  line-height: 1.15;
   cursor: pointer;
   white-space: nowrap;
   transition: transform 120ms ease, filter 120ms ease, background-color 120ms ease, border-color 120ms ease;
@@ -244,12 +245,13 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
+  min-height: 28px;
+  padding: 4px 10px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid rgba(52, 211, 153, 0.45);
   background: rgba(16, 185, 129, 0.14);
   color: #a7f3d0;
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 800;
   white-space: nowrap;
 }
@@ -258,16 +260,17 @@
 .tf-dispatch-segment {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
 }
 
 .tf-dispatch-btn {
   border: 1px solid transparent;
   border-radius: var(--tf-radius-pill);
-  padding: 3px 7px;
+  min-height: 30px;
+  padding: 5px 11px;
   background: transparent;
   color: var(--tf-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 800;
   cursor: pointer;
   white-space: nowrap;
@@ -293,13 +296,13 @@
 .tf-clock-play {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 32px;
+  height: 32px;
   border: 0;
   border-radius: 50%;
   background: var(--tf-return);
   color: var(--tf-bg-navy-deep);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 900;
   cursor: pointer;
   flex-shrink: 0;
@@ -311,16 +314,17 @@
 
 .tf-clock-speeds {
   display: inline-flex;
-  gap: 2px;
+  gap: 4px;
 }
 
 .tf-clock-speed-btn {
   border: 1px solid transparent;
   border-radius: var(--tf-radius-pill);
-  padding: 3px 6px;
+  min-height: 30px;
+  padding: 5px 10px;
   background: transparent;
   color: var(--tf-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 800;
   cursor: pointer;
 }
@@ -655,18 +659,18 @@
   }
 
   .tf-ops-toolbar {
-    padding: 3px 5px;
-    gap: 3px;
+    padding: 5px 6px;
+    gap: 4px;
   }
 
   .tf-dock-row {
-    gap: 3px;
+    gap: 4px;
     justify-content: flex-start;
   }
 
   .tf-dock-group {
-    padding: 2px 3px;
-    gap: 2px;
+    padding: 3px 4px;
+    gap: 4px;
     flex-wrap: wrap;
     border-radius: var(--tf-radius-md);
   }
@@ -676,9 +680,10 @@
   }
 
   .tf-dock-pill {
-    padding: 3px 5px;
-    font-size: 9.5px;
-    gap: 2px;
+    min-height: 28px;
+    padding: 5px 9px;
+    font-size: 11px;
+    gap: 4px;
   }
 
   .tf-wheel-control {
@@ -691,9 +696,9 @@
   }
 
   .tf-wheel-step-btn {
-    width: 17px;
-    height: 17px;
-    font-size: 10px;
+    width: 22px;
+    height: 22px;
+    font-size: 11px;
   }
 
   .tf-wheel-drum {
@@ -710,13 +715,15 @@
   }
 
   .tf-depot-fallback-badge {
-    padding: 2px 5px;
-    font-size: 9px;
+    min-height: 26px;
+    padding: 3px 7px;
+    font-size: 10.5px;
   }
 
   .tf-dispatch-btn {
-    padding: 2px 5px;
-    font-size: 9px;
+    min-height: 26px;
+    padding: 4px 8px;
+    font-size: 10.5px;
   }
 
   .tf-clock-group {
@@ -726,14 +733,15 @@
   }
 
   .tf-clock-play {
-    width: 21px;
-    height: 21px;
-    font-size: 10px;
+    width: 28px;
+    height: 28px;
+    font-size: 11px;
   }
 
   .tf-clock-speed-btn {
-    padding: 2px 5px;
-    font-size: 10px;
+    min-height: 26px;
+    padding: 4px 8px;
+    font-size: 11px;
   }
 
   .tf-clock-timer {

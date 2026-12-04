@@ -270,17 +270,20 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       expect(sy - hy).toBeLessThanOrEqual(-4);
     }
 
-    // Turmoil-style bottom action dock + Vehicle Allocation Wheels
-    expect(markup).toContain('Scan (Free)');
-    expect(markup).toContain('Patrol');
+    // Turmoil-style left/right Exchange Vehicle Allocation Wheels (redundant top-bar Routes menu removed)
+    expect(markup).toContain('Scan Car ($35) [1]');
+    expect(markup).toContain('⏹ Stop Patrol');
+    expect(markup).toContain('Move Rig ($250)');
     expect(markup).toContain('🚚 + Transport ($75)');
     expect(markup).toContain('Snap');
     expect(markup).toContain('Undo');
     expect(markup).toContain('Clear');
     expect(markup).toContain('Drill ($0)');
     expect(markup).toContain('⚡ Drill Mk II ($80)');
-    expect(markup).toContain('tf-wheel-control--west');
-    expect(markup).toContain('tf-wheel-control--east');
+    expect(markup).not.toContain('tf-wheel-control--west');
+    expect(markup).not.toContain('tf-wheel-control--east');
+    expect(markup).toContain('tf-svg-wheel--west');
+    expect(markup).toContain('tf-svg-wheel--east');
     expect(markup).toContain('Decrease West vehicles');
     expect(markup).toContain('Increase West vehicles');
     expect(markup).toContain('Decrease East vehicles');
@@ -731,7 +734,9 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         onFinishRound={() => undefined}
       />,
     );
-    expect(warningMarkup).toContain('Patrol (Free)');
+    expect(warningMarkup).toContain('Patrol ($35)');
+    expect(warningMarkup).toContain('Scan Car ($35)');
+    expect(warningMarkup).not.toContain('tf-surface-scan-car');
     expect(warningMarkup).toContain('tf-lava-flood-clock');
     expect(warningMarkup).toContain('tf-lava-flood-pool');
     expect(warningMarkup).toContain('5.5s');
@@ -769,6 +774,46 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(floodingMarkup).toContain('FLOOD!');
     expect(floodingMarkup).toContain('tf-lava-flood-spray');
     expect(floodingMarkup).toContain('Lava flooding at drill hole!');
+    expect(floodingMarkup).toContain('−$8/s minus credits');
+
+    // Multiple active wellheads render individual 10s countdown clocks cleanly
+    const multiHolePlant = createInitialPlantChainState();
+    multiHolePlant.isLavaFlooding = true;
+    multiHolePlant.wellheadFloodTimerSec = 10;
+    multiHolePlant.wellheads = [
+      {
+        id: 'hole-240',
+        x: 24,
+        bufferTH: 45,
+        capacityTH: 120,
+        floodTimerSec: 4.2,
+        floodMaxSec: 10,
+        isLavaFlooding: false,
+      },
+      {
+        id: 'hole-760',
+        x: 76,
+        bufferTH: 120,
+        capacityTH: 120,
+        floodTimerSec: 10,
+        floodMaxSec: 10,
+        isLavaFlooding: true,
+      },
+    ];
+    const multiHoleMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={500}
+        plant={multiHolePlant}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(multiHoleMarkup.match(/tf-lava-flood-clock/g)?.length).toBe(2);
+    expect(multiHoleMarkup).toContain('4.2s');
+    expect(multiHoleMarkup).toContain('FLOOD!');
 
     // Scan car facing left (patrolDir = -1, mid-scan after right-wall bounce) renders cleanly without scale(-1, 1)
     const leftScanningPlant = createInitialPlantChainState();
@@ -797,7 +842,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     );
     expect(leftMarkup).toContain('tf-surface-scan-car');
     expect(leftMarkup).toContain('tf-echo-sweep');
-    expect(leftMarkup).toContain('Scan (Free)');
+    expect(leftMarkup).toContain('Scan Car ($35) [1]');
     expect(leftMarkup).toContain('⏹ Stop Patrol');
     expect(leftMarkup).not.toContain('scale(-1, 1)');
 
@@ -841,6 +886,60 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       />,
     );
     expect(hiddenPingMarkup).toContain('tf-magma-chamber');
+
+    // Drilled diamond renders distinct diamond crystal artwork and +$ bonus label
+    const diamondParcel = {
+      ...parcelForHide,
+      minerals: [
+        ...(parcelForHide.minerals ?? []),
+        {
+          id: 'diamond-test-1',
+          type: 'diamond' as const,
+          name: 'Flawless Diamond Vein',
+          position: { x: 42, y: 54 },
+          depthMeters: 270,
+          abundance: 95,
+          value: 2_000,
+          bonusCash: 2_000,
+          claimedByWellId: 'well-diamond',
+        },
+      ],
+    };
+    const diamondMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={3000}
+        parcel={diamondParcel}
+        wells={[
+          {
+            id: 'well-diamond',
+            name: 'W-01',
+            parcelId: diamondParcel.id,
+            path: [
+              { x: 42, y: 18 },
+              { x: 42, y: 60 },
+            ],
+            totalLength: 42,
+            maxDepth: 300,
+            cost: 70,
+            crossedLayers: ['ashstone'],
+            intersectedFaults: [],
+            intersectedAquifers: [],
+            tappedReservoirIds: [],
+            flowContribution: 0,
+            wellheadTempC: 0,
+            status: 'dry',
+            drillProgress01: 1,
+          },
+        ]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(diamondMarkup).toContain('tf-diamond-cluster');
+    expect(diamondMarkup).toContain('Flawless Diamond Vein (+$2,000)');
     expect(hiddenPingMarkup).not.toContain('tf-echo-ping--thermal');
   });
 });

@@ -56,7 +56,7 @@ export interface FaultHint {
 
 export interface MineralDeposit {
   id: string;
-  type: 'lithium' | 'quartz' | 'silica' | 'rare-earth' | 'copper';
+  type: 'lithium' | 'quartz' | 'silica' | 'rare-earth' | 'copper' | 'diamond';
   name: string;
   /** Subsurface position (x: 0..100, y: 0..100 depth axis). */
   position: Point;
@@ -65,6 +65,10 @@ export interface MineralDeposit {
   depthMeters: number;
   abundance: number;
   value: number;
+  /** Instant cash bonus awarded when a borehole drills into this diamond vein ($1,000 or $2,000). */
+  bonusCash?: number;
+  /** Well ID that claimed this vein's one-time drilling bonus. */
+  claimedByWellId?: string;
   depletedAmount?: number;
 }
 
@@ -351,6 +355,8 @@ export interface MarketExchangeHub {
 
 export type TransportRoverDuty = 'west' | 'east' | 'depot';
 
+export type TransportRoverRouteRole = 'hole_to_depot' | 'hole_to_market' | 'depot_to_market';
+
 export type TransportRoverState =
   | 'idle'
   | 'to_wellhead'
@@ -364,13 +370,29 @@ export interface TransportRoverEntity {
   name: string;
   x: number;
   targetSide: MarketExchangeSide;
+  /** Surface X of the specific drilling hole currently targeted during pickup/queuing. */
+  targetWellheadX?: number;
   duty?: TransportRoverDuty;
+  /** Assigned organizational route role (`hole_to_depot`, `hole_to_market`, or `depot_to_market`). */
+  routeRole?: TransportRoverRouteRole;
+  /** Stable assigned surface drill-hole X coordinate preventing all rovers from piling onto 1 hole. */
+  assignedWellheadX?: number;
   state: TransportRoverState;
   cargoTH: number;
   capacityTH: number;
   speedUnitsPerSec: number;
   tripsCompleted: number;
   totalRevenueEarned: number;
+}
+
+export interface WellheadExitState {
+  id: string;
+  x: number;
+  bufferTH: number;
+  capacityTH: number;
+  floodTimerSec: number;
+  floodMaxSec: number;
+  isLavaFlooding: boolean;
 }
 
 export type DispatchPolicy = 'auto' | 'west' | 'east' | 'hold';
@@ -492,9 +514,12 @@ export interface PlantChainState {
   rovers: TransportRoverEntity[];
   scanCars: ScanCarEntity[];
   depotX: number;
+  /** Persistent drill rig starting point on the surface (moves only when relocated for a fee). */
+  rigX?: number;
   wellheadBufferTH: number;
   wellheadCapacityTH: number;
   wellheadX: number;
+  wellheads?: WellheadExitState[];
   marketAllocations: {
     west: number;
     east: number;

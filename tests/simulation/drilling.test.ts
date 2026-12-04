@@ -9,6 +9,7 @@ import {
   checkMineralCollisions,
   checkReservoirCollisions,
   clearWaypoints,
+  collectDiamondBonusesForWells,
   createLiveWellOrder,
   depthFromMeters,
   depthInMeters,
@@ -20,6 +21,7 @@ import {
   getDrillSpeedTier,
   getFullWellPathWithParent,
   getLavaFillPolylinePoints,
+  getMineralDiamondBonus,
   getRevealedWellHeadState,
   performUndergroundEchoScan,
   segmentIntersectsCircle,
@@ -196,6 +198,13 @@ describe('manual drilling & segment-aware geometry', () => {
       { x: res.center.x + res.radius, y: res.center.y + res.radius * 0.5 },
     ];
     expect(checkReservoirCollisions(parcel, interiorPath).map((r) => r.id)).toContain(res.id);
+
+    // Pipe reaching inside the outer 95% edge of the drawn ellipse still taps the reservoir
+    const edgeRimPath = [
+      { x: 50, y: 18 },
+      { x: res.center.x + res.radius * 0.95, y: res.center.y },
+    ];
+    expect(checkReservoirCollisions(parcel, edgeRimPath).map((r) => r.id)).toContain(res.id);
   });
 
   it('validates surface start, parcel bounds, hairpin reversals, disconnected segments, and blocking faults', () => {
@@ -480,6 +489,7 @@ describe('manual drilling & segment-aware geometry', () => {
     const dy4 = pings[3].approxY - primaryRes.center.y;
     const dist1 = Math.hypot(dx1, dy1);
     const dist4 = Math.hypot(dx4, dy4);
+    expect(dist1).toBeLessThanOrEqual(1.8);
     expect(dist4).toBeLessThan(dist1);
     expect(Math.sign(dx4) === 0 || Math.sign(dx4) === Math.sign(dx1)).toBe(true);
     expect(Math.sign(dy4) === 0 || Math.sign(dy4) === Math.sign(dy1)).toBe(true);
@@ -860,5 +870,84 @@ describe('manual drilling & segment-aware geometry', () => {
     ]);
     // At 100%: full spliced polyline from surface to bottom tip
     expect(getLavaFillPolylinePoints(spliced, 1)).toEqual(spliced);
+  });
+
+  it('claims $1,000 or $2,000 one-time diamond bonus when completed unblocked wells drill through diamonds', () => {
+    const baseParcel = makeDeterministicTestParcel();
+    const parcelWithDiamonds = {
+      ...baseParcel,
+      minerals: [
+        ...baseParcel.minerals!,
+        {
+          id: 'diamond-1k',
+          type: 'diamond' as const,
+          name: 'Diamond Deposit',
+          position: { x: 25, y: 50 },
+          depthMeters: 250,
+          abundance: 75,
+          value: 1_000,
+          bonusCash: 1_000,
+        },
+        {
+          id: 'diamond-2k',
+          type: 'diamond' as const,
+          name: 'Flawless Diamond Vein',
+          position: { x: 88, y: 55 },
+          depthMeters: 275,
+          abundance: 95,
+          value: 2_000,
+          bonusCash: 2_000,
+        },
+      ],
+    };
+
+    expect(getMineralDiamondBonus(parcelWithDiamonds.minerals![0])).toBe(0);
+    expect(getMineralDiamondBonus(parcelWithDiamonds.minerals![1])).toBe(1_000);
+    expect(getMineralDiamondBonus(parcelWithDiamonds.minerals![2])).toBe(2_000);
+
+    const hittingWell = executeWellDrilling(
+      'well-d1',
+      'W-01',
+      [
+        { x: 25, y: 18 },
+        { x: 25, y: 55 },
+      ],
+      parcelWithDiamonds,
+    );
+    const secondHitSameDiamond = executeWellDrilling(
+      'well-d2',
+      'W-02',
+      [
+        { x: 25, y: 18 },
+        { x: 25, y: 56 },
+      ],
+      parcelWithDiamonds,
+    );
+
+    const firstPass = collectDiamondBonusesForWells([parcelWithDiamonds], [hittingWell]);
+    expect(firstPass.totalBonus).toBe(1_000);
+    expect(firstPass.claims).toHaveLength(1);
+    expect(firstPass.claims[0].mineral.claimedByWellId).toBe('well-d1');
+
+    // Re-drilling the same diamond does not double-pay
+    const repeatPass = collectDiamondBonusesForWells(firstPass.parcels, [
+      hittingWell,
+      secondHitSameDiamond,
+    ]);
+    expect(repeatPass.totalBonus).toBe(0);
+    expect(repeatPass.claims).toHaveLength(0);
+
+    // Hitting the 2k diamond yields $2,000
+    const hit2k = executeWellDrilling(
+      'well-d3',
+      'W-03',
+      [
+        { x: 88, y: 18 },
+        { x: 88, y: 60 },
+      ],
+      repeatPass.parcels[0],
+    );
+    const secondDiamondPass = collectDiamondBonusesForWells(repeatPass.parcels, [hit2k]);
+    expect(secondDiamondPass.totalBonus).toBe(2_000);
   });
 });

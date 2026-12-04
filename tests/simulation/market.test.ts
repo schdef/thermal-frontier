@@ -19,6 +19,7 @@ import {
 import {
   createInitialPlantChainState,
   createTransportRover,
+  FLOOD_CLEANUP_COST_PER_SECOND,
   isDepletionStopCondition,
   isRoundEnded,
   MW_PER_TH_PER_SEC,
@@ -489,15 +490,16 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(mid.wells[0].drillProgress01).toBeLessThan(1);
     expect(mid.scanCars![0].x).toBeCloseTo(20 + SIMULATION_DEFAULTS.scanCarSpeedUnitsPerSec * 1.0, 2);
 
-    // Step long enough for drilling to finalize and both scan cars to complete echo scans
+    // Step long enough for drilling to finalize and both scan cars to complete echo scans:
+    // consumable single-drop car disappears after completing its scan, while patrol car keeps roaming
     const finished = updateSimulation(20, mid);
     expect(finished.wells[0].status).toBe('active');
     expect(finished.wells[0].drillProgress01).toBe(1);
     expect(finished.discoveredReservoirIds).toContain(targetRes.id);
-    expect(finished.scanCars![0].state).toBe('idle');
-    expect(finished.scanCars![0].totalScansDone).toBe(1);
-    expect(finished.scanCars![1].state).toBe('patrolling');
-    expect(finished.scanCars![1].totalScansDone).toBeGreaterThanOrEqual(1);
+    expect(finished.scanCars).toHaveLength(1);
+    expect(finished.scanCars![0].id).toBe('car-patrol');
+    expect(finished.scanCars![0].state).toBe('patrolling');
+    expect(finished.scanCars![0].totalScansDone).toBeGreaterThanOrEqual(1);
     expect((finished.echoScans ?? []).length).toBeGreaterThanOrEqual(2);
   });
 
@@ -733,5 +735,265 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(healed.plant.scanCars).toHaveLength(1);
     expect(Number.isFinite(healed.plant.scanCars[0].x)).toBe(true);
     expect(healed.plant.scanCars[0].patrolDir).toBe(1);
+  });
+
+  it('fills one vehicle rapidly at the wellhead spout (~0.5s) while queueing the next vehicle cleanly', () => {
+    const base = makeOperateState(undefined, {
+      marketAllocations: { west: 0, east: 2 },
+      depotX: 50,
+      wellheadX: 50,
+    });
+    const r1 = createTransportRover('rover-1', 'Hauler-1', 50, 1, base.plant.markets, 'east');
+    const r2 = createTransportRover('rover-2', 'Hauler-2', 50, 1, base.plant.markets, 'east');
+
+    const startState: GameState = {
+      ...base,
+      wells: [],
+      discoveredReservoirIds: [],
+      activeReservoir: undefined,
+      storageTherm: 0,
+      plant: {
+        ...base.plant,
+        wellheadX: 50,
+        depotX: 50,
+        wellheadBufferTH: 120,
+        storageTankTH: 0,
+        marketAllocations: { west: 0, east: 2 },
+        rovers: [r1, r2],
+      },
+    };
+
+    // After 0.25s (~40 TH @ 160 TH/s): Rover 1 loads at spout, Rover 2 waits in queue with 0 cargo
+    const midFill = updateSimulation(0.25, startState);
+    expect(midFill.plant.rovers[0].state).toBe('idle');
+    expect(midFill.plant.rovers[0].cargoTH).toBeCloseTo(40, 2);
+    expect(midFill.plant.rovers[1].state).toBe('idle');
+    expect(midFill.plant.rovers[1].cargoTH).toBe(0);
+    expect(midFill.plant.wellheadBufferTH).toBeCloseTo(80, 2);
+
+    // After another 0.25s (total 0.5s): Rover 1 finishes filling 80 TH and departs outbound,
+    // clearing the spout so Rover 2 can immediately step up and begin filling
+    const r1Departed = updateSimulation(0.25, midFill);
+    expect(r1Departed.plant.rovers[0].state).toBe('outbound');
+    expect(r1Departed.plant.rovers[0].cargoTH).toBeCloseTo(80, 2);
+    expect(r1Departed.plant.wellheadBufferTH).toBeCloseTo(40, 2);
+
+    // Next 0.25s: Rover 2 immediately claims the spout and fills the remaining 40 TH and departs
+    const r2Filled = updateSimulation(0.25, r1Departed);
+    expect(r2Filled.plant.rovers[1].state).toBe('outbound');
+    expect(r2Filled.plant.rovers[1].cargoTH).toBeCloseTo(40, 2);
+    expect(r2Filled.plant.wellheadBufferTH).toBe(0);
+  });
+
+  it('prioritizes drilling holes strictly before depot, supports multi-hole clearing, and deducts minus credits after 10s without transporter', () => {
+    const base = makeOperateState(undefined, {
+      marketAllocations: { west: 1, east: 0 },
+      depotX: 50,
+      wellheadX: 24,
+    });
+    const holeA = {
+      id: 'hole-a',
+      x: 24,
+      bufferTH: 50,
+      capacityTH: 120,
+      floodTimerSec: 0,
+      floodMaxSec: 10,
+      isLavaFlooding: false,
+    };
+    const holeB = {
+      id: 'hole-b',
+      x: 76,
+      bufferTH: 25,
+      capacityTH: 120,
+      floodTimerSec: 0,
+      floodMaxSec: 10,
+      isLavaFlooding: false,
+    };
+    const startAtDepot = createTransportRover('rover-1', 'Hauler-1', 50, 1, base.plant.markets, 'west');
+
+    const startState: GameState = {
+      ...base,
+      wells: [],
+      discoveredReservoirIds: [],
+      activeReservoir: undefined,
+      cash: 100,
+      storageTherm: 200,
+      plant: {
+        ...base.plant,
+        wellheadX: 24,
+        depotX: 50,
+        wellheadBufferTH: 75,
+        wellheads: [holeA, holeB],
+        storageTankTH: 200,
+        marketAllocations: { west: 1, east: 0 },
+        rovers: [startAtDepot],
+      },
+    };
+
+    // Rover starts at depotX=50 with 200 TH in depot, but drives FIRST to drilling hole A (x=24)
+    const drivingToHoleA = updateSimulation(0.5, startState);
+    expect(drivingToHoleA.plant.rovers[0].state).toBe('to_wellhead');
+    expect(drivingToHoleA.plant.rovers[0].x).toBeLessThan(50);
+    expect(drivingToHoleA.plant.storageTankTH).toBe(200);
+
+    // Reaches hole A (26u / 16u/s = 1.625s), drains all 50 TH at hole A, then heads to hole B BEFORE depot
+    const afterHoleA = updateSimulation(2.25, drivingToHoleA);
+    expect(afterHoleA.plant.wellheads?.[0].bufferTH).toBe(0);
+    expect(afterHoleA.plant.rovers[0].cargoTH).toBeCloseTo(50, 2);
+    expect(afterHoleA.plant.rovers[0].state).toBe('to_wellhead');
+    expect(afterHoleA.plant.rovers[0].targetWellheadX).toBe(76);
+    expect(afterHoleA.plant.storageTankTH).toBe(200);
+
+    // Reaches hole B, scoops all 25 TH (75 TH total), then visits depot to top up remaining 5 TH -> 80 TH
+    const afterHoleB = updateSimulation(4.0, afterHoleA);
+    expect(afterHoleB.plant.wellheads?.[1].bufferTH).toBe(0);
+    expect(afterHoleB.plant.wellheadBufferTH).toBe(0);
+
+    const finishedSweep = updateSimulation(6.0, afterHoleB);
+    expect(finishedSweep.plant.rovers[0].tripsCompleted).toBeGreaterThanOrEqual(1);
+    expect(finishedSweep.plant.storageTankTH).toBeLessThan(200);
+
+    // Next: unattended drilling hole with active well & full depot (no unblocked transporter on hole)
+    const unattendedBase = makeOperateState(
+      { cash: 20, storageCapacity: 10, storageTherm: 10 },
+      {
+        storageCapacityTH: 10,
+        wellheadCapacityTH: 120,
+        marketAllocations: { west: 0, east: 0 },
+        depotX: 20,
+        wellheadX: 20,
+      },
+    );
+    const activeWell = {
+      ...unattendedBase.wells[0],
+      path: [{ x: 20, y: 18 }, unattendedBase.wells[0].path[1]],
+    };
+    const noTransporterState: GameState = {
+      ...unattendedBase,
+      cash: 20,
+      wells: [activeWell],
+      storageCapacity: 10,
+      storageTherm: 10,
+      plant: {
+        ...unattendedBase.plant,
+        wellheadX: 20,
+        depotX: 20,
+        storageCapacityTH: 10,
+        storageTankTH: 10,
+        wellheadBufferTH: 0,
+        wellheadFloodTimerSec: 0,
+        wellheads: [
+          {
+            id: 'hole-200',
+            x: 20,
+            bufferTH: 0,
+            capacityTH: 120,
+            floodTimerSec: 0,
+            floodMaxSec: 10,
+            isLavaFlooding: false,
+          },
+        ],
+      },
+    };
+
+    // After 10s with no transporter serving the hole, timer reaches 10s and begins spillover
+    const atTenSec = updateSimulation(10, noTransporterState);
+    expect(atTenSec.plant.wellheadFloodTimerSec).toBeCloseTo(10, 3);
+    expect(atTenSec.plant.isLavaFlooding).toBe(true);
+
+    // After 5 more seconds of spillover @ -$8/s = -$40 penalty -> cash drops below $0 (minus credits!)
+    const afterSpillover = updateSimulation(5, atTenSec);
+    expect(afterSpillover.plant.floodPenaltyTotal).toBeGreaterThanOrEqual(
+      FLOOD_CLEANUP_COST_PER_SECOND * 4.5,
+    );
+    expect(afterSpillover.cash).toBeLessThan(0);
+  });
+
+  it('organizes fleet across all active lava holes with distinct hole->depot, hole->market, and depot->market roles without piling onto 1 hole', () => {
+    const base = makeOperateState(undefined, {
+      marketAllocations: { west: 2, east: 2 },
+      depotX: 50,
+      wellheadX: 20,
+    });
+    const r1 = createTransportRover('rover-1', 'Hauler-1', 50, 1, base.plant.markets, 'west');
+    const r2 = createTransportRover('rover-2', 'Hauler-2', 50, 1, base.plant.markets, 'west');
+    const r3 = createTransportRover('rover-3', 'Hauler-3', 50, 1, base.plant.markets, 'east');
+    const r4 = createTransportRover('rover-4', 'Hauler-4', 50, 1, base.plant.markets, 'east');
+    const r5 = createTransportRover('rover-5', 'Hauler-5', 50, 1, base.plant.markets, 'depot');
+
+    const res = base.parcels[0].reservoirs[0];
+    const mkWell = (id: string, x: number) => ({
+      ...base.wells[0],
+      id,
+      name: id,
+      path: [{ x, y: 18 }, res.center],
+      tappedReservoirIds: [res.id],
+      status: 'active' as const,
+      lavaFillProgress01: 1,
+    });
+    const holes = [
+      { id: 'hole-a', x: 20, bufferTH: 40, capacityTH: 120, floodTimerSec: 0, floodMaxSec: 10, isLavaFlooding: false },
+      { id: 'hole-b', x: 50, bufferTH: 40, capacityTH: 120, floodTimerSec: 0, floodMaxSec: 10, isLavaFlooding: false },
+      { id: 'hole-c', x: 80, bufferTH: 40, capacityTH: 120, floodTimerSec: 0, floodMaxSec: 10, isLavaFlooding: false },
+    ];
+
+    const state3Holes: GameState = {
+      ...base,
+      wells: [mkWell('well-a', 20), mkWell('well-b', 50), mkWell('well-c', 80)],
+      discoveredReservoirIds: [res.id],
+      activeReservoir: res,
+      storageTherm: 90,
+      plant: {
+        ...base.plant,
+        wellheadX: 20,
+        depotX: 50,
+        wellheads: holes,
+        storageTankTH: 90,
+        marketAllocations: { west: 2, east: 2 },
+        rovers: [r1, r2, r3, r4, r5],
+      },
+    };
+
+    const stepped = updateSimulation(0.25, state3Holes);
+    const fleet = stepped.plant.rovers;
+
+    // Distinct roles exist: 1 hole_to_depot, >=2 hole_to_market covering remaining holes, and >=1 depot_to_market
+    expect(fleet.filter((r) => r.routeRole === 'hole_to_depot')).toHaveLength(1);
+    expect(fleet.filter((r) => r.routeRole === 'hole_to_market').length).toBeGreaterThanOrEqual(2);
+    expect(fleet.filter((r) => r.routeRole === 'depot_to_market').length).toBeGreaterThanOrEqual(1);
+
+    // Every single active lava hole (20, 50, 80) is covered by at least 1 transporter
+    const coveredXs = new Set(
+      fleet
+        .filter((r) => r.routeRole !== 'depot_to_market' && r.assignedWellheadX !== undefined)
+        .map((r) => r.assignedWellheadX),
+    );
+    expect(coveredXs.has(20)).toBe(true);
+    expect(coveredXs.has(50)).toBe(true);
+    expect(coveredXs.has(80)).toBe(true);
+
+    // Zero pileups: no single hole has more than 2 rovers assigned out of 5
+    for (const x of [20, 50, 80]) {
+      const countAtX = fleet.filter((r) => r.assignedWellheadX === x).length;
+      expect(countAtX).toBeLessThanOrEqual(2);
+    }
+
+    // Dynamic coverage: when 4 active holes exist with only 4 rovers and depot has stock,
+    // ALL 4 holes get covered first before any depot_to_market shuttle runs
+    const holeD = { id: 'hole-d', x: 88, bufferTH: 35, capacityTH: 120, floodTimerSec: 0, floodMaxSec: 10, isLavaFlooding: false };
+    const state4Holes4Rovers: GameState = {
+      ...state3Holes,
+      wells: [...state3Holes.wells, mkWell('well-d', 88)],
+      plant: {
+        ...state3Holes.plant,
+        wellheads: [...holes, holeD],
+        marketAllocations: { west: 2, east: 1 },
+        rovers: [r1, r2, r3, r5],
+      },
+    };
+    const covered4 = updateSimulation(0.25, state4Holes4Rovers);
+    const covered4Xs = new Set(covered4.plant.rovers.map((r) => r.assignedWellheadX));
+    expect(covered4Xs.size).toBe(4);
+    expect(covered4.plant.rovers.some((r) => r.routeRole === 'depot_to_market')).toBe(false);
   });
 });

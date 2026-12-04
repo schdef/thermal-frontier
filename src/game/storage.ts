@@ -183,6 +183,12 @@ export function loadSession(
             typeof raw.plant.depotX === 'number' ? raw.plant.depotX : initialPlant.depotX,
           ),
           depotX: typeof raw.plant.depotX === 'number' ? raw.plant.depotX : initialPlant.depotX,
+          rigX:
+            typeof raw.plant.rigX === 'number' && Number.isFinite(raw.plant.rigX)
+              ? Math.max(12, Math.min(88, raw.plant.rigX))
+              : wells
+                  .filter((w) => !w.parentWellId && w.path.length > 0)
+                  .slice(-1)[0]?.path[0]?.x ?? initialPlant.rigX,
           wellheadBufferTH:
             typeof raw.plant.wellheadBufferTH === 'number' &&
             Number.isFinite(raw.plant.wellheadBufferTH)
@@ -196,6 +202,37 @@ export function loadSession(
             typeof raw.plant.wellheadX === 'number' && Number.isFinite(raw.plant.wellheadX)
               ? raw.plant.wellheadX
               : initialPlant.wellheadX,
+          ...(Array.isArray(raw.plant.wellheads)
+            ? {
+                wellheads: raw.plant.wellheads
+                  .filter((wh) => wh && typeof wh.x === 'number' && Number.isFinite(wh.x))
+                  .map((wh, idx) => ({
+                    id: typeof wh.id === 'string' && wh.id.trim() ? wh.id : `wellhead-${idx + 1}`,
+                    x: Math.max(4, Math.min(96, wh.x)),
+                    bufferTH:
+                      typeof wh.bufferTH === 'number' && Number.isFinite(wh.bufferTH)
+                        ? Math.max(0, wh.bufferTH)
+                        : 0,
+                    capacityTH:
+                      typeof wh.capacityTH === 'number' &&
+                      Number.isFinite(wh.capacityTH) &&
+                      wh.capacityTH > 0
+                        ? wh.capacityTH
+                        : SIMULATION_DEFAULTS.wellheadCapacityTH,
+                    floodTimerSec:
+                      typeof wh.floodTimerSec === 'number' && Number.isFinite(wh.floodTimerSec)
+                        ? Math.max(0, wh.floodTimerSec)
+                        : 0,
+                    floodMaxSec:
+                      typeof wh.floodMaxSec === 'number' &&
+                      Number.isFinite(wh.floodMaxSec) &&
+                      wh.floodMaxSec > 0
+                        ? wh.floodMaxSec
+                        : SIMULATION_DEFAULTS.wellheadFloodBufferSeconds,
+                    isLavaFlooding: Boolean(wh.isLavaFlooding),
+                  })),
+              }
+            : {}),
           marketAllocations,
           overflowTH: typeof raw.plant.overflowTH === 'number' ? raw.plant.overflowTH : 0,
           wellheadFloodTimerSec:

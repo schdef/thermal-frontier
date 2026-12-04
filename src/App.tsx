@@ -18,6 +18,7 @@ import {
   launchPlanetSession,
   proceedToOperations,
   purchaseDrillSpeedUpgrade,
+  relocateDrillRig,
   resetGame,
   retryAuction,
   selectParcel,
@@ -476,6 +477,9 @@ function App({ initialPhase }: AppProps) {
         }
         onStartDrilling={(points) =>
           setSession((current) => startLiveWellDrilling(current, points))
+        }
+        onRelocateDrillRig={(targetX) =>
+          setSession((current) => relocateDrillRig(current, targetX))
         }
         onUpgradeDrillSpeed={() =>
           setSession((current) => purchaseDrillSpeedUpgrade(current))

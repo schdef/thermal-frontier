@@ -139,8 +139,9 @@ summary:focus-visible {
   gap: 6px;
   border: 1px solid var(--tf-border-strong);
   border-radius: var(--tf-radius-pill);
-  padding: 8px 16px;
-  font-size: 13px;
+  min-height: 38px;
+  padding: 10px 18px;
+  font-size: 14px;
   font-weight: 800;
   cursor: pointer;
   background: var(--tf-bg-panel-elevated);

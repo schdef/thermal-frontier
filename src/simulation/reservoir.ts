@@ -1,7 +1,7 @@
 import { SIMULATION_DEFAULTS } from './constants';
 import type { PlantTelemetry, Reservoir } from './types';
 
-export const EXTRACTION_HEAT_DIVISOR = 450;
+export const EXTRACTION_HEAT_DIVISOR = 240;
 export const MIN_RESERVOIR_TEMP_FRACTION = 0.55;
 
 export interface ProductionRequest {

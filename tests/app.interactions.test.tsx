@@ -165,7 +165,7 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App />));
 
-    // 1. Deploy patrolling Scan Car ($35 -> $965), verify Stop Patrol & free restart
+    // 1. Deploy patrolling Scan Car ($35 -> $965), Stop Patrol removes it, restarting Patrol costs $35 again ($930)
     const patrolBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'Patrol ($35)',
     ) as HTMLButtonElement;
@@ -179,51 +179,59 @@ describe('playable round controls', () => {
     ) as HTMLButtonElement;
     expect(stopPatrolBtn).toBeTruthy();
     await act(async () => stopPatrolBtn.click());
-    expect(loadSession()?.scanCars?.[0]?.state).toBe('idle');
+    expect(loadSession()?.scanCars).toHaveLength(0);
+    expect(container.querySelector('.tf-surface-scan-car')).toBeNull();
 
-    const freePatrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Patrol (Free)',
+    const paidPatrolBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Patrol ($35)',
     ) as HTMLButtonElement;
-    expect(freePatrolBtn).toBeTruthy();
-    await act(async () => freePatrolBtn.click());
-    expect(container.textContent).toContain('$965');
+    expect(paidPatrolBtn).toBeTruthy();
+    await act(async () => paidPatrolBtn.click());
+    expect(container.textContent).toContain('$930');
     expect(loadSession()?.scanCars?.[0]?.state).toBe('patrolling');
 
-    // 2. Upgrade Drill Speed Mk II ($80 -> $885)
+    // 2. Upgrade Drill Speed Mk II ($80 -> $850)
     const drillUpgradeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Drill Mk II ($80)'),
     ) as HTMLButtonElement;
     expect(drillUpgradeBtn).toBeTruthy();
     await act(async () => drillUpgradeBtn.click());
-    expect(container.textContent).toContain('$885');
+    expect(container.textContent).toContain('$850');
     expect(container.textContent).toContain('Drill Mk III ($160)');
 
-    // 3. Buy second Transport vehicle (🚚 + Transport ($75) -> $810)
+    // 3. Buy second Transport vehicle (🚚 + Transport ($75) -> $775)
     const buyTransportBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('+ Transport ($75)'),
     ) as HTMLButtonElement;
     expect(buyTransportBtn).toBeTruthy();
     await act(async () => buyTransportBtn.click());
-    expect(container.textContent).toContain('$810');
+    expect(container.textContent).toContain('$775');
     expect(container.querySelectorAll('.tf-surface-rover').length).toBe(2);
     expect(container.textContent).toContain('🏠 Depot Fallback: 2');
 
-    // 4. Turmoil Market Wheel: West/East auto-steal when all rovers allocated + Depot Fallback release
+    // 4. Left & Right Exchange SVG Vehicle Wheels (no redundant top-bar Routes menu):
+    // West/East auto-steal when all rovers allocated + Depot Fallback release
+    expect(container.querySelector('.tf-ops-toolbar .tf-wheel-control')).toBeNull();
     const incWestBtn = container.querySelector(
-      'button[aria-label="Increase West vehicles"]',
-    ) as HTMLButtonElement;
+      '[aria-label="Increase West vehicles"]',
+    ) as SVGElement;
     const decWestBtn = container.querySelector(
-      'button[aria-label="Decrease West vehicles"]',
-    ) as HTMLButtonElement;
+      '[aria-label="Decrease West vehicles"]',
+    ) as SVGElement;
     const incEastBtn = container.querySelector(
-      'button[aria-label="Increase East vehicles"]',
-    ) as HTMLButtonElement;
+      '[aria-label="Increase East vehicles"]',
+    ) as SVGElement;
     expect(incWestBtn).toBeTruthy();
     expect(decWestBtn).toBeTruthy();
     expect(incEastBtn).toBeTruthy();
 
+    const clickSvgControl = (el: Element) =>
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
     // Start: west=0, east=0, fallback=2 -> +West -> west=1, east=0, fallback=1
-    await act(async () => incWestBtn.click());
+    await act(async () => {
+      clickSvgControl(incWestBtn);
+    });
     expect(container.textContent).toContain('🏠 Depot Fallback: 1');
     expect(
       container.querySelector('[aria-label="West allocated vehicles"] .tf-wheel-drum-current')
@@ -231,7 +239,9 @@ describe('playable round controls', () => {
     ).toBe('1');
 
     // +East -> west=1, east=1, fallback=0
-    await act(async () => incEastBtn.click());
+    await act(async () => {
+      clickSvgControl(incEastBtn);
+    });
     expect(container.textContent).toContain('🏠 Depot Fallback: 0');
     expect(
       container.querySelector('[aria-label="East allocated vehicles"] .tf-wheel-drum-current')
@@ -239,7 +249,9 @@ describe('playable round controls', () => {
     ).toBe('1');
 
     // +West when west=1, east=1 (all 2 allocated) auto-steals from East -> west=2, east=0
-    await act(async () => incWestBtn.click());
+    await act(async () => {
+      clickSvgControl(incWestBtn);
+    });
     expect(container.textContent).toContain('🏠 Depot Fallback: 0');
     expect(
       container.querySelector('[aria-label="West allocated vehicles"] .tf-wheel-drum-current')
@@ -251,26 +263,30 @@ describe('playable round controls', () => {
     ).toBe('0');
 
     // Decrement West twice releases back to Depot Fallback (2 -> 1 -> 0)
-    await act(async () => decWestBtn.click());
-    await act(async () => decWestBtn.click());
+    await act(async () => {
+      clickSvgControl(decWestBtn);
+    });
+    await act(async () => {
+      clickSvgControl(decWestBtn);
+    });
     expect(container.textContent).toContain('🏠 Depot Fallback: 2');
     expect(
       container.querySelector('[aria-label="West allocated vehicles"] .tf-wheel-drum-current')
         ?.textContent,
     ).toBe('0');
 
-    // 5. Upgrade Rover Capacity ($95 -> $715) & Depot Capacity ($90 -> $625)
+    // 5. Upgrade Rover Capacity ($95 -> $680) & Depot Capacity ($90 -> $590)
     const roverUpBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Rover+ ($95)'),
     ) as HTMLButtonElement;
     await act(async () => roverUpBtn.click());
-    expect(container.textContent).toContain('$715');
+    expect(container.textContent).toContain('$680');
 
     const depotUpBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Depot+ ($90)'),
     ) as HTMLButtonElement;
     await act(async () => depotUpBtn.click());
-    expect(container.textContent).toContain('$625');
+    expect(container.textContent).toContain('$590');
     expect(container.textContent).toContain('0/900');
 
     // 6. Switch dispatch policy to West
@@ -477,6 +493,51 @@ describe('playable round controls', () => {
     if (hasBoostedConfidence) {
       expect(container.textContent).toContain('70%');
     }
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('requires Move Rig ($250) to relocate the single persistent drill starting point', async () => {
+    vi.useFakeTimers();
+    const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
+    const ownedId = base.parcels[0].id;
+    saveSession({
+      ...base,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App />));
+
+    // Clicking West Pad (x=24) without Move Rig does NOT move rig for free
+    const westPad = container.querySelector('[data-pad-x="24"]') as SVGGElement;
+    expect(westPad).toBeTruthy();
+    await act(async () => {
+      westPad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+    expect(loadSession()?.cash).toBe(1_000);
+    expect(loadSession()?.plant.rigX).toBe(50);
+
+    // Click Move Rig ($250), then West Pad -> charges $250 and relocates rig to X=24
+    const moveRigBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Move Rig ($250)'),
+    ) as HTMLButtonElement;
+    expect(moveRigBtn).toBeTruthy();
+    await act(async () => moveRigBtn.click());
+    await act(async () => {
+      westPad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+
+    expect(loadSession()?.cash).toBe(750);
+    expect(loadSession()?.plant.rigX).toBe(24);
+    expect(loadSession()?.drillPath[0].x).toBe(24);
+    expect(container.textContent).toContain('$750');
 
     await act(async () => root.unmount());
     container.remove();

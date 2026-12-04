@@ -25,6 +25,7 @@ import {
   getDrillSpeedTier,
   getFullWellPathWithParent,
   getLavaFillPolylinePoints,
+  getMineralDiamondBonus,
   resolveDrillingPath,
   segmentDistance,
   snapDrillPoint,
@@ -53,8 +54,10 @@ import type {
   TransportRoverDuty,
   TransportRoverEntity,
   WellRecord,
+  WellheadExitState,
 } from '../simulation/types';
 import {
+  FLOOD_CLEANUP_COST_PER_SECOND,
   createInitialPlantChainState,
   getDepotUpgradeTier,
   getRoverUpgradeTier,
@@ -82,6 +85,7 @@ export interface LiveOperationScreenProps {
   onStopScanCarPatrol?: () => void;
   onToggleSnap?: () => void;
   onStartDrilling?: (path: Point[]) => void;
+  onRelocateDrillRig?: (targetX: number) => void;
   onUpgradeDrillSpeed?: () => void;
   onSetDispatchPolicy?: (policy: DispatchPolicy) => void;
   onSetMarketVehicleAllocation?: (side: MarketExchangeSide, count: number) => void;
@@ -202,6 +206,19 @@ interface CashPopup {
   label: string;
 }
 
+interface FloodPenaltyPopup {
+  id: string;
+  x: number;
+  label: string;
+}
+
+interface DiamondPopup {
+  id: string;
+  x: number;
+  y: number;
+  label: string;
+}
+
 interface StageToast {
   id: string;
   tone: 'positive' | 'warning' | 'danger' | 'scan';
@@ -307,6 +324,7 @@ export function LiveOperationScreen({
   onStopScanCarPatrol,
   onToggleSnap,
   onStartDrilling,
+  onRelocateDrillRig,
   onUpgradeDrillSpeed,
   onSetDispatchPolicy,
   onSetMarketVehicleAllocation,
@@ -435,25 +453,61 @@ export function LiveOperationScreen({
     handleStepMarketAllocation(side, deltaY < 0 ? 1 : -1);
   };
 
+  const lastSurfaceWellX = useMemo(() => {
+    const surfaceWells = allWells.filter((w) => !w.parentWellId && w.path.length > 0);
+    return surfaceWells.length > 0 ? surfaceWells[surfaceWells.length - 1].path[0].x : undefined;
+  }, [allWells]);
+
+  const [localRigX, setLocalRigX] = useState<number>(() => {
+    if (initialPath && initialPath[0] && initialPath[0].y <= SURFACE_Y + 2) {
+      return initialPath[0].x;
+    }
+    return activePlant.rigX ?? lastSurfaceWellX ?? SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+  });
+
+  const lockedRigX = onRelocateDrillRig
+    ? activePlant.rigX ?? lastSurfaceWellX ?? SIMULATION_DEFAULTS.wellHeadStartPoint.x
+    : localRigX;
+
   const defaultStart = useMemo<Point[]>(() => {
     if (initialPath && initialPath.length > 0) {
       return initialPath.map((pt, i) =>
-        i === 0 ? { x: pt.x, y: Math.max(SURFACE_Y, pt.y) } : pt,
+        i === 0 ? { x: lockedRigX, y: Math.max(SURFACE_Y, pt.y) } : pt,
       );
     }
-    return [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }];
-  }, [initialPath]);
+    return [{ x: lockedRigX, y: SURFACE_Y }];
+  }, [initialPath, lockedRigX]);
 
   const [pathPoints, setPathPoints] = useState<Point[]>(defaultStart);
   const [hoverPoint, setHoverPoint] = useState<Point | null>(null);
   const [scanTargetMode, setScanTargetMode] = useState(false);
+  const [moveRigMode, setMoveRigMode] = useState(false);
   const [stageToast, setStageToast] = useState<StageToast | null>(null);
+
+  useEffect(() => {
+    setPathPoints((prev) => {
+      if (prev.length === 0) return [{ x: lockedRigX, y: SURFACE_Y }];
+      if (prev[0].y > SURFACE_Y + 2) return prev;
+      if (Math.abs(prev[0].x - lockedRigX) < 0.05) return prev;
+      return [{ x: lockedRigX, y: SURFACE_Y }, ...prev.slice(1)];
+    });
+  }, [lockedRigX]);
   const [cashPopups, setCashPopups] = useState<CashPopup[]>([]);
+  const [penaltyPopups, setPenaltyPopups] = useState<FloodPenaltyPopup[]>([]);
+  const [diamondPopups, setDiamondPopups] = useState<DiamondPopup[]>([]);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const prevTripsRef = useRef<Record<string, { trips: number; revenue: number }>>({});
+  const prevFloodPenaltyRef = useRef<number>(activePlant.floodPenaltyTotal ?? 0);
   const prevWellStatusRef = useRef<Record<string, string>>({});
+  const prevClaimedDiamondIdsRef = useRef<Set<string>>(
+    new Set(
+      (activeParcel.minerals ?? [])
+        .filter((m) => m.claimedByWellId)
+        .map((m) => m.id),
+    ),
+  );
 
   // Smooth 60fps visual progress interpolation for drilling wells & rising lava between simulation ticks
   const smoothDrillRef = useRef<Record<string, { progress: number; updatedAt: number }>>({});
@@ -572,12 +626,36 @@ export function LiveOperationScreen({
     return () => window.clearInterval(timer);
   }, [isWellsControlled, isPaused, localWells, activeParcel, speed, effectiveDrillLevel]);
 
-  // Detect well completion notifications
+  // Detect well completion notifications & standalone diamond bonus claims
   useEffect(() => {
     const prevMap = prevWellStatusRef.current;
     for (const well of allWells) {
       const prev = prevMap[well.id];
       if (prev === 'drilling' && well.status !== 'drilling') {
+        if (!isWellsControlled && well.status !== 'blocked') {
+          const est = estimateDrillCost(activeParcel, well.path, { snapEnabled: false });
+          for (const hit of est.mineralHits) {
+            const bonus = getMineralDiamondBonus(hit);
+            if (bonus > 0 && !prevClaimedDiamondIdsRef.current.has(hit.id)) {
+              prevClaimedDiamondIdsRef.current.add(hit.id);
+              setLocalBonusCredits((b) => b + bonus);
+              setDiamondPopups((curr) => [
+                ...curr.slice(-4),
+                {
+                  id: `diamond-${hit.id}-${Date.now()}`,
+                  x: hit.position.x,
+                  y: hit.position.y,
+                  label: `+$${bonus.toLocaleString()}`,
+                },
+              ]);
+              setStageToast({
+                id: `diamond-hit-${hit.id}`,
+                tone: 'positive',
+                text: `💎 ${hit.name} drilled! +$${bonus.toLocaleString()} bonus!`,
+              });
+            }
+          }
+        }
         if (well.status === 'active') {
           setStageToast({
             id: `well-done-${well.id}`,
@@ -600,7 +678,44 @@ export function LiveOperationScreen({
       }
       prevMap[well.id] = well.status;
     }
-  }, [allWells]);
+  }, [allWells, activeParcel, isWellsControlled]);
+
+  // Detect newly claimed diamond deposits in controlled simulation sessions
+  useEffect(() => {
+    const newlyClaimed: DiamondPopup[] = [];
+    const claimedNames: string[] = [];
+    let totalBonus = 0;
+
+    for (const mineral of activeParcel.minerals ?? []) {
+      const bonus = getMineralDiamondBonus(mineral);
+      if (bonus > 0 && mineral.claimedByWellId && !prevClaimedDiamondIdsRef.current.has(mineral.id)) {
+        prevClaimedDiamondIdsRef.current.add(mineral.id);
+        totalBonus += bonus;
+        claimedNames.push(mineral.name);
+        newlyClaimed.push({
+          id: `diamond-${mineral.id}-${Date.now()}`,
+          x: mineral.position.x,
+          y: mineral.position.y,
+          label: `+$${bonus.toLocaleString()}`,
+        });
+      }
+    }
+
+    if (newlyClaimed.length > 0) {
+      setDiamondPopups((curr) => [...curr.slice(-4), ...newlyClaimed]);
+      setStageToast({
+        id: `diamond-toast-${Date.now()}`,
+        tone: 'positive',
+        text: `💎 ${claimedNames.join(', ')} drilled! +$${totalBonus.toLocaleString()} bonus!`,
+      });
+      const ids = new Set(newlyClaimed.map((p) => p.id));
+      const timer = window.setTimeout(() => {
+        setDiamondPopups((curr) => curr.filter((p) => !ids.has(p.id)));
+      }, 2200);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [activeParcel.minerals]);
 
   // Detect transport rover arrivals to pop +$ revenue badges over Exchanges
   useEffect(() => {
@@ -683,10 +798,10 @@ export function LiveOperationScreen({
 
   // Branch snap target while hovering before plotting segment 2
   const branchHoverTarget: BranchSnapResult | null = useMemo(() => {
-    if (!hoverPoint || pathPoints.length > 1 || scanTargetMode) return null;
+    if (!hoverPoint || pathPoints.length > 1 || scanTargetMode || moveRigMode) return null;
     if (hoverPoint.y <= SURFACE_Y + 2) return null;
     return findBranchSnapTarget(hoverPoint, completedWells, DEFAULT_BRANCH_SNAP_TOLERANCE);
-  }, [hoverPoint, pathPoints.length, scanTargetMode, completedWells]);
+  }, [hoverPoint, pathPoints.length, scanTargetMode, moveRigMode, completedWells]);
 
   const isBranchedStart = useMemo(() => {
     if (pathPoints.length === 0) return false;
@@ -797,25 +912,8 @@ export function LiveOperationScreen({
 
   const dispatchScanAt = (targetX: number, patrol = false) => {
     const clampedX = Math.round(Math.max(4, Math.min(96, targetX)) * 10) / 10;
-    const willReusePatrol =
-      patrol &&
-      (scanCarsAtMax ||
-        activePlant.scanCars.some(
-          (c) =>
-            c.state === 'idle' ||
-            c.state === 'driving' ||
-            (c.state === 'scanning' && c.scanCooldownSec <= 0),
-        ));
-    const willReuseTarget =
-      !patrol &&
-      (scanCarsAtMax ||
-        activePlant.scanCars.some(
-          (c) =>
-            c.state === 'idle' ||
-            c.state === 'patrolling' ||
-            (c.state === 'scanning' && c.scanCooldownSec > 0),
-        ));
     setScanTargetMode(false);
+    setMoveRigMode(false);
     if (onDispatchScanCar) {
       onDispatchScanCar(clampedX, patrol);
     }
@@ -823,26 +921,57 @@ export function LiveOperationScreen({
       id: `scan-sent-${Date.now()}`,
       tone: 'scan',
       text: patrol
-        ? willReusePatrol
-          ? 'Scan Car patrolling sector surface (Free) — click Stop Patrol to park.'
-          : `Scan Car patrolling ($${scanCarCost} deploy, free sweeps) — click Stop Patrol to park.`
-        : willReuseTarget
-          ? `Scan Car dropped near X=${Math.round(clampedX)} — running 4–6 random sweeps (Free)`
-          : `Scan Car dropped near X=${Math.round(clampedX)} — running 4–6 random sweeps ($${scanCarCost})`,
+        ? `Scan Car #${activeScanCars.length + 1} deployed on patrol ($${scanCarCost}) — click Stop Patrol to recall.`
+        : `Scan Car #${activeScanCars.length + 1} deployed near X=${Math.round(clampedX)} ($${scanCarCost}) — disappears after 4–6 sweeps.`,
     });
   };
 
   const handleStopPatrol = () => {
     setScanTargetMode(false);
+    setMoveRigMode(false);
     onStopScanCarPatrol?.();
     setStageToast({
       id: `scan-stop-${Date.now()}`,
       tone: 'scan',
-      text: 'Scan Car patrol stopped — parked on surface (restart free).',
+      text: 'Scan Car patrol stopped — Scan Car recalled.',
     });
   };
 
-  // SVG Pointer Handlers (Drilling + Branching + Scan Car Surface Click)
+  const rigRelocateCost = SIMULATION_DEFAULTS.rigRelocateCost;
+
+  const handleRelocateRigAt = (targetX: number) => {
+    const clampedX = Math.round(Math.max(12, Math.min(88, targetX)));
+    setMoveRigMode(false);
+    if (Math.abs(clampedX - lockedRigX) < 1) {
+      setStageToast({
+        id: `rig-same-${Date.now()}`,
+        tone: 'scan',
+        text: `Drill starting point is already at X=${Math.round(lockedRigX)}.`,
+      });
+      return;
+    }
+    if (effectiveCash < rigRelocateCost) {
+      setStageToast({
+        id: `rig-cash-${Date.now()}`,
+        tone: 'warning',
+        text: `Insufficient credits to relocate drill starting point ($${rigRelocateCost} required).`,
+      });
+      return;
+    }
+    if (onRelocateDrillRig) {
+      onRelocateDrillRig(clampedX);
+    } else {
+      setLocalRigX(clampedX);
+    }
+    setPathPoints([{ x: clampedX, y: SURFACE_Y }]);
+    setStageToast({
+      id: `rig-moved-${Date.now()}`,
+      tone: 'positive',
+      text: `Drill starting point moved to X=${clampedX} (-$${rigRelocateCost}).`,
+    });
+  };
+
+  // SVG Pointer Handlers (Drilling + Branching + Scan Car Surface Click + Rig Relocation)
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     const svg = svgRef.current;
     if (!svg) return;
@@ -850,6 +979,11 @@ export function LiveOperationScreen({
 
     if (scanTargetMode) {
       dispatchScanAt(raw.x, false);
+      return;
+    }
+
+    if (moveRigMode) {
+      handleRelocateRigAt(raw.x);
       return;
     }
 
@@ -892,7 +1026,7 @@ export function LiveOperationScreen({
     setHoverPoint(processed);
 
     const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId || scanTargetMode) return;
+    if (!drag || drag.pointerId !== e.pointerId || scanTargetMode || moveRigMode) return;
 
     const screenDist = Math.hypot(
       e.clientX - drag.startClientX,
@@ -941,16 +1075,19 @@ export function LiveOperationScreen({
       // Ignore in test environments
     }
 
-    if (!svg || scanTargetMode) return;
+    if (!svg || scanTargetMode || moveRigMode) return;
 
     const raw = clientToSimPoint(svg, e.clientX, e.clientY, vbWidth);
     const processed = getProcessedPlotPoint(raw);
 
     if (!drag.isDragging) {
-      // If user tapped on sky/surface road before plotting, allow moving surface pad
+      // Drill starting point is locked to a single surface spot; do not move it for free on surface click
       if (raw.y <= SURFACE_Y + 2 && pathPoints.length <= 1) {
-        const clampedX = Math.max(12, Math.min(88, Math.round(raw.x)));
-        setPathPoints([{ x: clampedX, y: SURFACE_Y }]);
+        setStageToast({
+          id: `rig-locked-${Date.now()}`,
+          tone: 'scan',
+          text: `Drill starting point stays at X=${Math.round(lockedRigX)}. Click 'Move Rig ($${rigRelocateCost})' to relocate.`,
+        });
         return;
       }
 
@@ -989,18 +1126,26 @@ export function LiveOperationScreen({
       dispatchScanAt(padX, false);
       return;
     }
-    if (pathPoints.length <= 1) {
-      setPathPoints([{ x: padX, y: SURFACE_Y }]);
-    } else {
-      setPathPoints((prev) => [{ x: padX, y: SURFACE_Y }, ...prev.slice(1)]);
+    if (moveRigMode) {
+      handleRelocateRigAt(padX);
+      return;
     }
+    if (Math.abs(padX - lockedRigX) < 1) {
+      setPathPoints((prev) =>
+        prev.length <= 1 ? [{ x: lockedRigX, y: SURFACE_Y }] : [{ x: lockedRigX, y: SURFACE_Y }, ...prev.slice(1)],
+      );
+      return;
+    }
+    setStageToast({
+      id: `pad-locked-${Date.now()}`,
+      tone: 'scan',
+      text: `Drill starting point is at X=${Math.round(lockedRigX)}. Click 'Move Rig ($${rigRelocateCost})' to relocate.`,
+    });
   };
 
   const handleUndo = () => setPathPoints((prev) => undoWaypoint(prev));
   const handleClear = () => {
-    const startX =
-      pathPoints[0]?.y <= SURFACE_Y + 2 ? pathPoints[0].x : SIMULATION_DEFAULTS.wellHeadStartPoint.x;
-    setPathPoints(clearWaypoints({ x: startX, y: SURFACE_Y }));
+    setPathPoints(clearWaypoints({ x: lockedRigX, y: SURFACE_Y }));
   };
 
   const canConfirmDrill =
@@ -1026,10 +1171,14 @@ export function LiveOperationScreen({
         },
       );
       setLocalWells((prev) => [...prev, liveWell]);
+      if (!liveWell.parentWellId && resolvedPath[0]) {
+        setLocalRigX(resolvedPath[0].x);
+      }
     }
 
-    const nextPad = SURFACE_PADS[(allWells.length + 1) % SURFACE_PADS.length].x;
-    setPathPoints([{ x: nextPad, y: SURFACE_Y }]);
+    const nextAnchorX =
+      !isBranchedStart && resolvedPath[0] ? resolvedPath[0].x : lockedRigX;
+    setPathPoints([{ x: nextAnchorX, y: SURFACE_Y }]);
   };
 
   const handleAddTestCredits = () => {
@@ -1052,28 +1201,13 @@ export function LiveOperationScreen({
 
   const scanCarCost = SIMULATION_DEFAULTS.scanCarDeployCost;
   const maxScanCars = SIMULATION_DEFAULTS.maxScanCars;
-  const scanCarsAtMax = activePlant.scanCars.length >= maxScanCars;
-  const anyScanCarPatrolling = activePlant.scanCars.some(
+  const activeScanCars = activePlant.scanCars.filter((c) => c.state !== 'idle');
+  const scanCarsAtMax = activeScanCars.length >= maxScanCars;
+  const anyScanCarPatrolling = activeScanCars.some(
     (c) => c.state === 'patrolling' || (c.state === 'scanning' && c.scanCooldownSec > 0),
   );
-  const hasReusableScanCarForTarget =
-    scanCarsAtMax ||
-    activePlant.scanCars.some(
-      (c) =>
-        c.state === 'idle' ||
-        c.state === 'patrolling' ||
-        (c.state === 'scanning' && c.scanCooldownSec > 0),
-    );
-  const hasReusableScanCarForPatrol =
-    scanCarsAtMax ||
-    activePlant.scanCars.some(
-      (c) =>
-        c.state === 'idle' ||
-        c.state === 'driving' ||
-        (c.state === 'scanning' && c.scanCooldownSec <= 0),
-    );
-  const canUseScanCar = hasReusableScanCarForTarget || effectiveCash >= scanCarCost;
-  const canStartPatrol = hasReusableScanCarForPatrol || effectiveCash >= scanCarCost;
+  const canUseScanCar = !scanCarsAtMax && effectiveCash >= scanCarCost;
+  const canStartPatrol = !scanCarsAtMax && effectiveCash >= scanCarCost;
 
   const nextRoverNum = activePlant.rovers.length + 1;
   const canBuyMoreRovers = activePlant.rovers.length < ROVER_FLEET_COSTS.maxRovers;
@@ -1110,7 +1244,52 @@ export function LiveOperationScreen({
     activePlant.wellheadFloodMaxSec ?? SIMULATION_DEFAULTS.wellheadFloodBufferSeconds,
   );
   const isLavaFlooding = Boolean(activePlant.isLavaFlooding);
-  const floodProgress01 = Math.min(1, floodTimerSec / floodMaxSec);
+  const rawWellheads = activePlant.wellheads ?? [];
+  const singleHoleDesynced =
+    rawWellheads.length === 1 &&
+    (Math.abs((rawWellheads[0].floodTimerSec ?? 0) - floodTimerSec) > 0.01 ||
+      Boolean(rawWellheads[0].isLavaFlooding) !== isLavaFlooding ||
+      Math.abs((rawWellheads[0].bufferTH ?? 0) - wellheadBufferTH) > 0.01);
+  const activeWellheads: WellheadExitState[] =
+    rawWellheads.length > 0 && !singleHoleDesynced
+      ? rawWellheads
+      : [
+          {
+            id: `hole-${Math.round(wellheadX * 10)}`,
+            x: wellheadX,
+            bufferTH: wellheadBufferTH,
+            capacityTH: wellheadCapacityTH,
+            floodTimerSec,
+            floodMaxSec,
+            isLavaFlooding,
+          },
+        ];
+
+  useEffect(() => {
+    const total = Math.max(0, activePlant.floodPenaltyTotal ?? 0);
+    const prev = prevFloodPenaltyRef.current;
+    const step = FLOOD_CLEANUP_COST_PER_SECOND;
+    if (Math.floor(total / step) > Math.floor(prev / step)) {
+      const floodingHoles = activeWellheads.filter((wh) => wh.isLavaFlooding);
+      const targets = floodingHoles.length > 0 ? floodingHoles : activeWellheads.slice(0, 1);
+      const spawned = targets.map((wh, idx) => ({
+        id: `penalty-${wh.id}-${Math.floor(total)}-${idx}-${Date.now()}`,
+        x: wh.x,
+        label: `-$${step}`,
+      }));
+      if (spawned.length > 0) {
+        setPenaltyPopups((curr) => [...curr.slice(-6), ...spawned]);
+        const ids = new Set(spawned.map((s) => s.id));
+        const timer = window.setTimeout(() => {
+          setPenaltyPopups((curr) => curr.filter((p) => !ids.has(p.id)));
+        }, 1400);
+        prevFloodPenaltyRef.current = total;
+        return () => window.clearTimeout(timer);
+      }
+    }
+    prevFloodPenaltyRef.current = total;
+    return undefined;
+  }, [activePlant.floodPenaltyTotal, activeWellheads]);
 
   const westHub = activePlant.markets.west;
   const eastHub = activePlant.markets.east;
@@ -1137,11 +1316,8 @@ export function LiveOperationScreen({
         return activeDrill.path[0].x;
       }
     }
-    if (!isBranchedStart && pathPoints[0]) {
-      return pathPoints[0].x;
-    }
-    return SIMULATION_DEFAULTS.wellHeadStartPoint.x;
-  }, [drillingWells, isBranchedStart, pathPoints]);
+    return lockedRigX;
+  }, [drillingWells, lockedRigX]);
 
   const rigWorldX = simXToWorldX(rigX, vbWidth);
   // Keep Depot Silo cleanly separated from Pads and Center Rig
@@ -1200,205 +1376,183 @@ export function LiveOperationScreen({
     count: number,
     accentColor: string,
   ) => {
+    const sideLabel = side === 'west' ? 'West' : 'East';
     const prevLabel = count > 0 ? String(count - 1) : '·';
     const nextLabel = count < totalVehicles ? String(count + 1) : '·';
     return (
       <g
         className={`tf-svg-wheel tf-svg-wheel--${side}`}
-        transform="translate(0, 21.5)"
+        transform="translate(0, 20.8)"
         onWheel={(ev) => {
           ev.stopPropagation();
           handleWheelAllocation(side, ev.deltaY);
         }}
         onPointerDown={(ev) => ev.stopPropagation()}
       >
-        {/* Housing */}
+        {/* Housing (enlarged left/right touch target) */}
         <rect
-          x="-5.4"
+          x="-6.8"
           y="0"
-          width="10.8"
-          height="13.8"
-          rx="1.3"
+          width="13.6"
+          height="15.4"
+          rx="1.5"
           fill="#081426"
           stroke={accentColor}
-          strokeWidth="0.36"
-          opacity="0.96"
+          strokeWidth="0.42"
+          opacity="0.97"
         />
         <text
           x="0"
-          y="2.2"
+          y="2.4"
           textAnchor="middle"
           fill="#94a3b8"
-          fontSize="1.35"
+          fontSize="1.45"
           fontWeight="800"
         >
           TRUCKS
         </text>
         {/* Rotary Drum Window */}
-        <rect
-          x="-2.2"
-          y="3.0"
-          width="4.4"
-          height="9.4"
-          rx="0.8"
-          fill="#0f213a"
-          stroke="#334155"
-          strokeWidth="0.3"
-        />
-        {/* Prev count */}
-        <text
-          x="0"
-          y="5.1"
-          textAnchor="middle"
-          fill="#64748b"
-          fontSize="1.7"
-          fontWeight="700"
-          fontFamily="ui-monospace, monospace"
-        >
-          {prevLabel}
-        </text>
-        {/* Center highlighted band */}
-        <rect
-          x="-1.9"
-          y="6.0"
-          width="3.8"
-          height="3.3"
-          rx="0.5"
-          fill={accentColor}
-          opacity="0.22"
-        />
-        <text
-          x="0"
-          y="8.5"
-          textAnchor="middle"
-          fill="#ffffff"
-          fontSize="2.6"
-          fontWeight="900"
-          fontFamily="ui-monospace, monospace"
-        >
-          {count}
-        </text>
-        {/* Next count */}
-        <text
-          x="0"
-          y="11.4"
-          textAnchor="middle"
-          fill="#64748b"
-          fontSize="1.7"
-          fontWeight="700"
-          fontFamily="ui-monospace, monospace"
-        >
-          {nextLabel}
-        </text>
+        <g aria-label={`${sideLabel} allocated vehicles`}>
+          <rect
+            x="-2.4"
+            y="3.2"
+            width="4.8"
+            height="10.6"
+            rx="0.9"
+            fill="#0f213a"
+            stroke="#334155"
+            strokeWidth="0.32"
+          />
+          {/* Prev count */}
+          <text
+            x="0"
+            y="5.5"
+            textAnchor="middle"
+            fill="#64748b"
+            fontSize="1.85"
+            fontWeight="700"
+            fontFamily="ui-monospace, monospace"
+          >
+            {prevLabel}
+          </text>
+          {/* Center highlighted band */}
+          <rect
+            x="-2.05"
+            y="6.7"
+            width="4.1"
+            height="3.6"
+            rx="0.55"
+            fill={accentColor}
+            opacity="0.24"
+          />
+          <text
+            x="0"
+            y="9.45"
+            textAnchor="middle"
+            className="tf-wheel-drum-current"
+            fill="#ffffff"
+            fontSize="2.85"
+            fontWeight="900"
+            fontFamily="ui-monospace, monospace"
+          >
+            {count}
+          </text>
+          {/* Next count */}
+          <text
+            x="0"
+            y="12.6"
+            textAnchor="middle"
+            fill="#64748b"
+            fontSize="1.85"
+            fontWeight="700"
+            fontFamily="ui-monospace, monospace"
+          >
+            {nextLabel}
+          </text>
+        </g>
 
-        {/* Decrement (-) button */}
+        {/* Decrement (-) enlarged tap button */}
         <g
           className="tf-world-clickable"
+          role="button"
+          tabIndex={count <= 0 ? -1 : 0}
+          aria-label={`Decrease ${sideLabel} vehicles`}
+          aria-disabled={count <= 0}
           opacity={count <= 0 ? 0.35 : 1}
           onClick={(ev) => {
             ev.stopPropagation();
             if (count > 0) handleStepMarketAllocation(side, -1);
           }}
+          onKeyDown={(ev) => {
+            if ((ev.key === 'Enter' || ev.key === ' ') && count > 0) {
+              ev.preventDefault();
+              handleStepMarketAllocation(side, -1);
+            }
+          }}
         >
           <rect
-            x="-4.9"
-            y="5.0"
-            width="2.3"
-            height="5.2"
-            rx="0.6"
+            x="-6.4"
+            y="4.2"
+            width="3.7"
+            height="8.6"
+            rx="0.8"
             fill="#162d4e"
             stroke="#475569"
-            strokeWidth="0.26"
+            strokeWidth="0.34"
           />
           <text
-            x="-3.75"
-            y="8.45"
+            x="-4.55"
+            y="9.6"
             textAnchor="middle"
             fill="#e2e8f0"
-            fontSize="2.4"
+            fontSize="3.2"
             fontWeight="900"
           >
             −
           </text>
         </g>
 
-        {/* Increment (+) button */}
+        {/* Increment (+) enlarged tap button */}
         <g
           className="tf-world-clickable"
+          role="button"
+          tabIndex={count >= totalVehicles ? -1 : 0}
+          aria-label={`Increase ${sideLabel} vehicles`}
+          aria-disabled={count >= totalVehicles}
           opacity={count >= totalVehicles ? 0.35 : 1}
           onClick={(ev) => {
             ev.stopPropagation();
             if (count < totalVehicles) handleStepMarketAllocation(side, 1);
           }}
+          onKeyDown={(ev) => {
+            if ((ev.key === 'Enter' || ev.key === ' ') && count < totalVehicles) {
+              ev.preventDefault();
+              handleStepMarketAllocation(side, 1);
+            }
+          }}
         >
           <rect
-            x="2.6"
-            y="5.0"
-            width="2.3"
-            height="5.2"
-            rx="0.6"
+            x="2.7"
+            y="4.2"
+            width="3.7"
+            height="8.6"
+            rx="0.8"
             fill="#162d4e"
             stroke={accentColor}
-            strokeWidth="0.26"
+            strokeWidth="0.34"
           />
           <text
-            x="3.75"
-            y="8.45"
+            x="4.55"
+            y="9.6"
             textAnchor="middle"
             fill="#ffffff"
-            fontSize="2.4"
+            fontSize="3.2"
             fontWeight="900"
           >
             +
           </text>
         </g>
       </g>
-    );
-  };
-
-  const renderDockWheel = (
-    side: MarketExchangeSide,
-    label: string,
-    count: number,
-  ) => {
-    const prevLabel = count > 0 ? String(count - 1) : '·';
-    const nextLabel = count < totalVehicles ? String(count + 1) : '·';
-    return (
-      <div
-        className={`tf-wheel-control tf-wheel-control--${side}`}
-        onWheel={(ev) => {
-          ev.stopPropagation();
-          handleWheelAllocation(side, ev.deltaY);
-        }}
-        title={`Scroll or tap −/+ to assign transport vehicles to ${
-          side === 'west' ? 'West Rim Exchange' : 'East Basin Exchange'
-        }`}
-      >
-        <span className="tf-wheel-label">{label}</span>
-        <button
-          type="button"
-          className="tf-wheel-step-btn"
-          disabled={count <= 0}
-          onClick={() => handleStepMarketAllocation(side, -1)}
-          aria-label={`Decrease ${label} vehicles`}
-        >
-          −
-        </button>
-        <div className="tf-wheel-drum" aria-label={`${label} allocated vehicles`}>
-          <span className="tf-wheel-drum-neighbor">{prevLabel}</span>
-          <strong className="tf-wheel-drum-current">{count}</strong>
-          <span className="tf-wheel-drum-neighbor">{nextLabel}</span>
-        </div>
-        <button
-          type="button"
-          className="tf-wheel-step-btn"
-          disabled={count >= totalVehicles}
-          onClick={() => handleStepMarketAllocation(side, 1)}
-          aria-label={`Increase ${label} vehicles`}
-        >
-          +
-        </button>
-      </div>
     );
   };
 
@@ -1424,18 +1578,21 @@ export function LiveOperationScreen({
               type="button"
               className={`tf-dock-pill tf-dock-pill--scan ${scanTargetMode ? 'is-active' : ''}`}
               disabled={!canUseScanCar}
-              onClick={() => setScanTargetMode((prev) => !prev)}
+              onClick={() => {
+                setMoveRigMode(false);
+                setScanTargetMode((prev) => !prev);
+              }}
               title={
-                hasReusableScanCarForTarget
-                  ? 'Click surface spot to redirect existing Scan Car (Free)'
-                  : `Click surface spot to deploy Scan Car ($${scanCarCost})`
+                scanCarsAtMax
+                  ? `Maximum ${maxScanCars} active Scan Cars deployed`
+                  : `Buy & send a Scan Car ($${scanCarCost}) to run 4–6 scans around target — disappears when done`
               }
             >
               🚗{' '}
               {scanCarsAtMax
-                ? `Scan (${activePlant.scanCars.length}/${maxScanCars})`
-                : hasReusableScanCarForTarget
-                  ? 'Scan (Free)'
+                ? `Scan Max (${activeScanCars.length}/${maxScanCars})`
+                : activeScanCars.length > 0
+                  ? `Scan Car ($${scanCarCost}) [${activeScanCars.length}]`
                   : `Scan Car ($${scanCarCost})`}
             </button>
             {anyScanCarPatrolling ? (
@@ -1443,7 +1600,7 @@ export function LiveOperationScreen({
                 type="button"
                 className="tf-dock-pill tf-dock-pill--scan-stop is-active"
                 onClick={handleStopPatrol}
-                title="Stop patrolling Scan Car(s) and park on surface (free to restart)"
+                title="Stop patrolling Scan Car(s) and recall from surface"
               >
                 ⏹ Stop Patrol
               </button>
@@ -1453,13 +1610,9 @@ export function LiveOperationScreen({
                 className="tf-dock-pill tf-dock-pill--scan"
                 disabled={!canStartPatrol}
                 onClick={() => dispatchScanAt(hoverPoint?.x ?? 50, true)}
-                title={
-                  hasReusableScanCarForPatrol
-                    ? 'Resume surface echo patrol using existing Scan Car ($0)'
-                    : `Deploy Scan Car on continuous patrol ($${scanCarCost} one-time deploy; periodic sweeps are free)`
-                }
+                title={`Buy & deploy a Scan Car on surface patrol ($${scanCarCost})`}
               >
-                {hasReusableScanCarForPatrol ? 'Patrol (Free)' : `Patrol ($${scanCarCost})`}
+                {`Patrol ($${scanCarCost})`}
               </button>
             )}
             <button
@@ -1478,6 +1631,18 @@ export function LiveOperationScreen({
           {/* Drill Controls Group */}
           <div className="tf-dock-group">
             <span className="tf-dock-group-tag">Drill</span>
+            <button
+              type="button"
+              className={`tf-dock-pill tf-dock-pill--scan ${moveRigMode ? 'is-active' : ''}`}
+              disabled={effectiveCash < rigRelocateCost}
+              onClick={() => {
+                setScanTargetMode(false);
+                setMoveRigMode((prev) => !prev);
+              }}
+              title={`Relocate drill starting point to another surface spot ($${rigRelocateCost})`}
+            >
+              {`🏗️ Move Rig ($${rigRelocateCost})`}
+            </button>
             <button
               type="button"
               className={`tf-dock-pill tf-dock-pill--snap ${effectiveSnap ? 'is-active' : ''}`}
@@ -1564,20 +1729,8 @@ export function LiveOperationScreen({
           </div>
         </div>
 
-        {/* Row 2: Turmoil Market Allocation Wheels + Depot Fallback + Dispatch + Upgrades + Testing (+1k) */}
+        {/* Row 2: Dispatch + Depot Fallback + Upgrades + Testing (+1k) (West/East set directly on left/right exchange buildings) */}
         <div className="tf-dock-row">
-          <div className="tf-dock-group tf-wheels-group">
-            <span className="tf-dock-group-tag">Routes</span>
-            {renderDockWheel('west', 'West', westAllocation)}
-            {renderDockWheel('east', 'East', eastAllocation)}
-            <span
-              className="tf-depot-fallback-badge"
-              title="Unassigned vehicles automatically haul from the Drill Exit Hole to the Local Depot"
-            >
-              🏠 Depot Fallback: {depotFallbackCount}
-            </span>
-          </div>
-
           <div className="tf-dock-group">
             <span className="tf-dock-group-tag">Dispatch</span>
             <div className="tf-dispatch-segment" role="group" aria-label="Rover dispatch policy">
@@ -1601,6 +1754,12 @@ export function LiveOperationScreen({
                 </button>
               ))}
             </div>
+            <span
+              className="tf-depot-fallback-badge"
+              title="Unassigned vehicles haul between Drill Holes and the Local Depot (adjust West/East wheels on the left & right exchanges)"
+            >
+              🏠 Depot Fallback: {depotFallbackCount}
+            </span>
           </div>
 
           <div className="tf-dock-group">
@@ -1647,7 +1806,7 @@ export function LiveOperationScreen({
         <div className="tf-world-hud-top">
           {scanTargetMode && (
             <div className="tf-world-banner tf-world-banner--scan" role="status">
-              <span>📡 Click anywhere on the surface horizon to send Scan Car</span>
+              <span>📡 Click anywhere on the surface horizon to deploy Scan Car (${scanCarCost})</span>
               <button
                 type="button"
                 className="tf-world-banner-close"
@@ -1659,27 +1818,43 @@ export function LiveOperationScreen({
             </div>
           )}
 
-          {!scanTargetMode && isDepleted && (
+          {moveRigMode && !scanTargetMode && (
+            <div className="tf-world-banner tf-world-banner--scan" role="status">
+              <span>🏗️ Click any surface pad or horizon spot to move Drill Rig (${rigRelocateCost})</span>
+              <button
+                type="button"
+                className="tf-world-banner-close"
+                onClick={() => setMoveRigMode(false)}
+                aria-label="Cancel move rig mode"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {!scanTargetMode && !moveRigMode && isDepleted && (
             <div className="tf-world-banner tf-world-banner--danger" role="status">
               <span>⚠ Active reservoirs depleted — drill or branch to a new pocket!</span>
             </div>
           )}
 
-          {!scanTargetMode && !isDepleted && isLavaFlooding && (
+          {!scanTargetMode && !moveRigMode && !isDepleted && isLavaFlooding && (
             <div className="tf-world-banner tf-world-banner--danger" role="status">
-              <span>🌋 Lava flooding at drill hole! Send transport vehicles to pick it up!</span>
-            </div>
-          )}
-
-          {!scanTargetMode && !isDepleted && !isLavaFlooding && floodTimerSec > 0.05 && (
-            <div className="tf-world-banner tf-world-banner--warning" role="status">
               <span>
-                🔥 Lava rising at drill hole ({floodTimerSec.toFixed(1)}s / {Math.round(floodMaxSec)}s) — send transporters!
+                🌋 Lava flooding at drill hole! −${FLOOD_CLEANUP_COST_PER_SECOND}/s minus credits — send transport vehicles!
               </span>
             </div>
           )}
 
-          {!scanTargetMode && !isDepleted && !isLavaFlooding && floodTimerSec <= 0.05 && stageToast && (
+          {!scanTargetMode && !moveRigMode && !isDepleted && !isLavaFlooding && floodTimerSec > 0.05 && (
+            <div className="tf-world-banner tf-world-banner--warning" role="status">
+              <span>
+                🔥 No transporter at drill hole ({floodTimerSec.toFixed(1)}s / {Math.round(floodMaxSec)}s) — −${FLOOD_CLEANUP_COST_PER_SECOND}/s spillover coming!
+              </span>
+            </div>
+          )}
+
+          {!scanTargetMode && !moveRigMode && !isDepleted && !isLavaFlooding && floodTimerSec <= 0.05 && stageToast && (
             <div
               className={`tf-world-banner tf-world-banner--${stageToast.tone}`}
               role="status"
@@ -1734,7 +1909,7 @@ export function LiveOperationScreen({
           ref={svgRef}
           viewBox={`${VB_X} ${VB_Y} ${vbWidth} ${VB_H}`}
           preserveAspectRatio="xMidYMid meet"
-          className={`tf-stage-svg tf-live-world-svg ${scanTargetMode ? 'is-scan-mode' : ''}`}
+          className={`tf-stage-svg tf-live-world-svg ${scanTargetMode || moveRigMode ? 'is-scan-mode' : ''}`}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -1809,6 +1984,12 @@ export function LiveOperationScreen({
               <stop offset="0%" stopColor="#c7d2fe" />
               <stop offset="50%" stopColor="#818cf8" />
               <stop offset="100%" stopColor="#a855f7" />
+            </linearGradient>
+
+            <linearGradient id="liveDiamondGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#ffffff" />
+              <stop offset="45%" stopColor="#67e8f9" />
+              <stop offset="100%" stopColor="#06b6d4" />
             </linearGradient>
 
             <pattern id="liveFogGrid" width="8" height="8" patternUnits="userSpaceOnUse">
@@ -2066,8 +2247,8 @@ export function LiveOperationScreen({
               </text>
             )}
 
-            {/* Scan Car Active Sonar Beams & Expanding Pulse Waves */}
-            {activePlant.scanCars
+            {/* Scan Car Active Sonar Beams & Expanding Pulse Waves (active cars only) */}
+            {activeScanCars
               .filter((car) => car.state === 'scanning' || car.pulseProgress > 0)
               .map((car) => {
                 const p = Math.max(0.05, Math.min(1, car.pulseProgress || 0.25));
@@ -2119,7 +2300,10 @@ export function LiveOperationScreen({
                 Math.min(1, ping.confidence ?? ping.strength ?? 0.42),
               );
               const confidencePct = Math.round(confidence * 100);
-              const haloRadius = Math.max(4, ping.radius * (1.18 - confidence * 0.28));
+              const haloRadius = Math.max(
+                3.5,
+                ping.radius * (WORLD_SUBSURFACE_SPAN / SIM_SUBSURFACE_SPAN) * 0.85 * (1.12 - confidence * 0.24),
+              );
               const ringStrokeWidth = Number((0.35 + confidence * 0.55).toFixed(2));
               const ringDashArray =
                 confidence >= 0.85 ? undefined : confidence >= 0.65 ? '2.2 1.0' : '1.1 1.5';
@@ -2282,7 +2466,7 @@ export function LiveOperationScreen({
                       cy={cy}
                       rx={rx}
                       ry={ry}
-                      fill="#1a0c0c"
+                      fill="#351818"
                       stroke={isDepletedRes ? '#64748b' : '#fbbf24'}
                       strokeWidth="0.9"
                     />
@@ -2348,24 +2532,64 @@ export function LiveOperationScreen({
               .map((mineral) => {
                 const mx = simXToWorldX(mineral.position.x, vbWidth);
                 const my = simYToWorldY(mineral.position.y);
+                const diamondBonus = getMineralDiamondBonus(mineral);
+                const isDiamond = diamondBonus > 0;
                 return (
-                  <g key={mineral.id} className="tf-mineral-cluster">
-                    <polygon
-                      points={`${mx},${my - 3} ${mx + 2.2},${my + 0.5} ${mx},${my + 2.8} ${mx - 2.2},${my + 0.5}`}
-                      fill="url(#liveCrystalGrad)"
-                      stroke="#e0e7ff"
-                      strokeWidth="0.45"
-                    />
-                    <text
-                      x={mx}
-                      y={my + 5.2}
-                      textAnchor="middle"
-                      fill="#c7d2fe"
-                      fontSize="2.0"
-                      fontWeight="700"
-                    >
-                      {mineral.name}
-                    </text>
+                  <g
+                    key={mineral.id}
+                    className={
+                      isDiamond
+                        ? 'tf-mineral-cluster tf-diamond-cluster'
+                        : 'tf-mineral-cluster'
+                    }
+                  >
+                    {isDiamond ? (
+                      <>
+                        <polygon
+                          points={`${mx - 1.8},${my - 2.6} ${mx + 1.8},${my - 2.6} ${mx + 3.1},${my - 0.5} ${mx},${my + 3.2} ${mx - 3.1},${my - 0.5}`}
+                          fill="url(#liveDiamondGrad)"
+                          stroke="#ecfeff"
+                          strokeWidth="0.55"
+                        />
+                        <line
+                          x1={mx - 3.1}
+                          y1={my - 0.5}
+                          x2={mx + 3.1}
+                          y2={my - 0.5}
+                          stroke="#cffafe"
+                          strokeWidth="0.35"
+                        />
+                        <text
+                          x={mx}
+                          y={my + 5.4}
+                          textAnchor="middle"
+                          fill="#67e8f9"
+                          fontSize="2.1"
+                          fontWeight="900"
+                        >
+                          {`💎 ${mineral.name} (+$${diamondBonus.toLocaleString()})`}
+                        </text>
+                      </>
+                    ) : (
+                      <>
+                        <polygon
+                          points={`${mx},${my - 3} ${mx + 2.2},${my + 0.5} ${mx},${my + 2.8} ${mx - 2.2},${my + 0.5}`}
+                          fill="url(#liveCrystalGrad)"
+                          stroke="#e0e7ff"
+                          strokeWidth="0.45"
+                        />
+                        <text
+                          x={mx}
+                          y={my + 5.2}
+                          textAnchor="middle"
+                          fill="#c7d2fe"
+                          fontSize="2.0"
+                          fontWeight="700"
+                        >
+                          {mineral.name}
+                        </text>
+                      </>
+                    )}
                   </g>
                 );
               })}
@@ -2698,6 +2922,7 @@ export function LiveOperationScreen({
             {/* Hover Guide Preview Segment */}
             {hoverPoint &&
               !scanTargetMode &&
+              !moveRigMode &&
               resolvedPath.length >= 1 &&
               hoverPoint.y > SURFACE_Y &&
               !branchHoverTarget && (
@@ -2735,10 +2960,12 @@ export function LiveOperationScreen({
           {SURFACE_PADS.map((pad) => {
             const padWorldX = simXToWorldX(pad.x, vbWidth);
             const isActivePad = !isBranchedStart && Math.abs(rigX - pad.x) < 6;
+            const isRelocateTarget = moveRigMode && !isActivePad;
             return (
               <g
                 key={pad.id}
                 className="tf-world-clickable"
+                data-pad-x={pad.x}
                 onPointerDown={(ev) => {
                   ev.stopPropagation();
                   handleSelectSurfacePad(pad.x);
@@ -2750,9 +2977,9 @@ export function LiveOperationScreen({
                   width="7.2"
                   height="1.9"
                   rx="0.5"
-                  fill={isActivePad ? '#f59e0b' : '#334155'}
-                  stroke={isActivePad ? '#fef08a' : '#64748b'}
-                  strokeWidth="0.32"
+                  fill={isActivePad ? '#f59e0b' : isRelocateTarget ? '#0284c7' : '#334155'}
+                  stroke={isActivePad ? '#fef08a' : isRelocateTarget ? '#38bdf8' : '#64748b'}
+                  strokeWidth={isRelocateTarget ? '0.5' : '0.32'}
                 />
               </g>
             );
@@ -2977,80 +3204,91 @@ export function LiveOperationScreen({
               strokeLinecap="round"
               strokeLinejoin="round"
             />
-            <circle
-              cx={wellheadWorldX}
-              cy={WORLD_SURFACE_Y - 0.3}
-              r="1.1"
-              fill={wellheadBufferTH > 0 ? '#fbbf24' : '#64748b'}
-              stroke="#081426"
-              strokeWidth="0.35"
-            />
-            {(floodTimerSec > 0.01 || isLavaFlooding) && (
-              <g className="tf-wellhead-flood-group">
-                <ellipse
-                  className={isLavaFlooding ? 'tf-lava-flood-pool is-flooding' : 'tf-lava-flood-pool'}
-                  cx={wellheadWorldX}
-                  cy={WORLD_SURFACE_Y - 0.15}
-                  rx={2.2 + floodProgress01 * (isLavaFlooding ? 7.5 : 4.0)}
-                  ry={0.85 + floodProgress01 * (isLavaFlooding ? 1.5 : 0.7)}
-                  fill="url(#exitVatFillGrad)"
-                  stroke="#fef08a"
-                  strokeWidth="0.32"
-                />
-                {isLavaFlooding && (
-                  <g className="tf-lava-flood-spray">
-                    <circle cx={wellheadWorldX - 1.6} cy={WORLD_SURFACE_Y - 1.9} r="0.6" fill="#fef08a" />
-                    <circle cx={wellheadWorldX + 1.5} cy={WORLD_SURFACE_Y - 2.3} r="0.55" fill="#fb923c" />
-                    <circle cx={wellheadWorldX + 0.2} cy={WORLD_SURFACE_Y - 2.8} r="0.5" fill="#fde047" />
-                  </g>
-                )}
-                <g
-                  className={isLavaFlooding ? 'tf-lava-flood-clock is-flooding' : 'tf-lava-flood-clock'}
-                  transform={`translate(${wellheadWorldX}, 10.6)`}
-                >
-                  {(() => {
-                    const r = 2.9;
-                    const circ = 2 * Math.PI * r;
-                    const dashOffset = circ * (1 - floodProgress01);
-                    return (
-                      <>
-                        <circle
-                          cx="0"
-                          cy="0"
-                          r={r}
-                          fill="#081426"
-                          stroke="#334155"
-                          strokeWidth="0.7"
-                        />
-                        <circle
-                          cx="0"
-                          cy="0"
-                          r={r}
-                          fill="none"
-                          stroke={isLavaFlooding ? '#ef4444' : '#f97316'}
-                          strokeWidth="0.75"
-                          strokeDasharray={circ}
-                          strokeDashoffset={dashOffset}
-                          strokeLinecap="round"
-                          transform="rotate(-90)"
-                        />
-                        <text
-                          x="0"
-                          y="0.7"
-                          textAnchor="middle"
-                          fill={isLavaFlooding ? '#fecaca' : '#fef08a'}
-                          fontSize={isLavaFlooding ? '1.35' : '1.6'}
-                          fontWeight="900"
-                          fontFamily="ui-monospace, monospace"
-                        >
-                          {isLavaFlooding ? 'FLOOD!' : `${floodTimerSec.toFixed(1)}s`}
-                        </text>
-                      </>
-                    );
-                  })()}
+            {activeWellheads.map((hole) => {
+              const holeWorldX = simXToWorldX(hole.x, vbWidth);
+              const holeFloodTimer = Math.max(0, hole.floodTimerSec ?? 0);
+              const holeFloodMax = Math.max(1, hole.floodMaxSec ?? floodMaxSec);
+              const holeFlooding = Boolean(hole.isLavaFlooding);
+              const holeProgress01 = Math.min(1, holeFloodTimer / holeFloodMax);
+              return (
+                <g key={hole.id}>
+                  <circle
+                    cx={holeWorldX}
+                    cy={WORLD_SURFACE_Y - 0.3}
+                    r="1.1"
+                    fill={hole.bufferTH > 0 ? '#fbbf24' : '#64748b'}
+                    stroke="#081426"
+                    strokeWidth="0.35"
+                  />
+                  {(holeFloodTimer > 0.01 || holeFlooding) && (
+                    <g className="tf-wellhead-flood-group">
+                      <ellipse
+                        className={holeFlooding ? 'tf-lava-flood-pool is-flooding' : 'tf-lava-flood-pool'}
+                        cx={holeWorldX}
+                        cy={WORLD_SURFACE_Y - 0.15}
+                        rx={2.2 + holeProgress01 * (holeFlooding ? 7.5 : 4.0)}
+                        ry={0.85 + holeProgress01 * (holeFlooding ? 1.5 : 0.7)}
+                        fill="url(#exitVatFillGrad)"
+                        stroke="#fef08a"
+                        strokeWidth="0.32"
+                      />
+                      {holeFlooding && (
+                        <g className="tf-lava-flood-spray">
+                          <circle cx={holeWorldX - 1.6} cy={WORLD_SURFACE_Y - 1.9} r="0.6" fill="#fef08a" />
+                          <circle cx={holeWorldX + 1.5} cy={WORLD_SURFACE_Y - 2.3} r="0.55" fill="#fb923c" />
+                          <circle cx={holeWorldX + 0.2} cy={WORLD_SURFACE_Y - 2.8} r="0.5" fill="#fde047" />
+                        </g>
+                      )}
+                      <g
+                        className={holeFlooding ? 'tf-lava-flood-clock is-flooding' : 'tf-lava-flood-clock'}
+                        transform={`translate(${holeWorldX}, 10.6)`}
+                      >
+                        {(() => {
+                          const r = 2.9;
+                          const circ = 2 * Math.PI * r;
+                          const dashOffset = circ * (1 - holeProgress01);
+                          return (
+                            <>
+                              <circle
+                                cx="0"
+                                cy="0"
+                                r={r}
+                                fill="#081426"
+                                stroke="#334155"
+                                strokeWidth="0.7"
+                              />
+                              <circle
+                                cx="0"
+                                cy="0"
+                                r={r}
+                                fill="none"
+                                stroke={holeFlooding ? '#ef4444' : '#f97316'}
+                                strokeWidth="0.75"
+                                strokeDasharray={circ}
+                                strokeDashoffset={dashOffset}
+                                strokeLinecap="round"
+                                transform="rotate(-90)"
+                              />
+                              <text
+                                x="0"
+                                y="0.7"
+                                textAnchor="middle"
+                                fill={holeFlooding ? '#fecaca' : '#fef08a'}
+                                fontSize={holeFlooding ? '1.35' : '1.6'}
+                                fontWeight="900"
+                                fontFamily="ui-monospace, monospace"
+                              >
+                                {holeFlooding ? 'FLOOD!' : `${holeFloodTimer.toFixed(1)}s`}
+                              </text>
+                            </>
+                          );
+                        })()}
+                      </g>
+                    </g>
+                  )}
                 </g>
-              </g>
-            )}
+              );
+            })}
             <g transform={`translate(${vatWorldX}, 0)`}>
               {/* Vat cylinder */}
               <rect
@@ -3138,82 +3376,124 @@ export function LiveOperationScreen({
             )}
           </g>
 
-          {/* TRANSPORT VEHICLES (plant.rovers) driving along surface road */}
-          {activePlant.rovers.map((rover: TransportRoverEntity, idx: number) => {
-            const laneY = 14.5 + (idx % 2) * 0.45;
-            const roverWorldX = roverSimXToWorldX(rover.x, vbWidth, westHub.x, eastHub.x);
-            const hasCargo = rover.cargoTH > 0;
-            const facingRight =
-              rover.state === 'outbound'
-                ? activePlant.markets[rover.targetSide].x >= rover.x
-                : rover.state === 'to_depot_store' || rover.state === 'to_depot_load'
-                  ? activePlant.depotX >= rover.x
-                  : wellheadX >= rover.x;
-            const beaconColor = dutyBadgeColor(rover.duty);
+          {/* TRANSPORT VEHICLES (plant.rovers) driving along surface road (queued cleanly per wellhead spout) */}
+          {(() => {
+            const spoutRoverByHoleId = new Map<string, string>();
+            const slotCounterByHoleId = new Map<string, number>();
 
-            const cargoWidth =
-              2.6 * Math.max(0.18, Math.min(1, rover.cargoTH / Math.max(1, rover.capacityTH)));
-            const cargoBayX = facingRight ? -3.2 : -0.2;
-            const cargoCanisterX = facingRight ? -2.8 : 2.8 - cargoWidth;
-            const cabX = facingRight ? 0.2 : -2.6;
-            const windowX = facingRight ? 1.2 : -2.3;
-            const beaconX = facingRight ? 0.9 : -0.9;
-            const wheelRearX = facingRight ? -1.9 : 1.9;
-            const wheelFrontX = facingRight ? 1.5 : -1.5;
+            for (const hole of activeWellheads) {
+              const idleHere = activePlant.rovers.filter(
+                (r) => r.state === 'idle' && Math.abs(r.x - hole.x) <= 0.15,
+              );
+              const firstSpout = idleHere.find((r) => r.cargoTH > 0) ?? idleHere[0];
+              if (firstSpout) {
+                spoutRoverByHoleId.set(hole.id, firstSpout.id);
+              }
+              slotCounterByHoleId.set(hole.id, 1);
+            }
 
-            return (
-              <g
-                key={rover.id}
-                className="tf-surface-rover"
-                transform={`translate(${roverWorldX}, ${laneY})`}
-              >
-                {/* Cargo bay */}
-                <rect
-                  x={cargoBayX}
-                  y="-1.1"
-                  width="3.4"
-                  height="2.1"
-                  rx="0.4"
-                  fill="#334155"
-                  stroke="#94a3b8"
-                  strokeWidth="0.25"
-                />
-                {/* Glowing orange thermal canister scaled to cargo fraction */}
-                {hasCargo && (
+            return activePlant.rovers.map((rover: TransportRoverEntity, idx: number) => {
+              const matchedHole = activeWellheads.find(
+                (h) => rover.state === 'idle' && Math.abs(rover.x - h.x) <= 0.15,
+              );
+              const matchedHoleWorldX = matchedHole
+                ? simXToWorldX(matchedHole.x, vbWidth)
+                : wellheadWorldX;
+              const queueDir = matchedHoleWorldX > vbWidth * 0.35 ? -1 : 1;
+              const baseWorldX = roverSimXToWorldX(rover.x, vbWidth, westHub.x, eastHub.x);
+              let roverWorldX = baseWorldX;
+              if (matchedHole) {
+                const spoutOwner = spoutRoverByHoleId.get(matchedHole.id);
+                if (spoutOwner && rover.id !== spoutOwner) {
+                  const slot = slotCounterByHoleId.get(matchedHole.id) ?? 1;
+                  slotCounterByHoleId.set(matchedHole.id, slot + 1);
+                  const offsetX = queueDir * 6.8 * slot;
+                  roverWorldX = Math.max(
+                    worldParcelLeft + 4,
+                    Math.min(worldParcelRight - 4, matchedHoleWorldX + offsetX),
+                  );
+                }
+              }
+              const laneY = 14.5 + (idx % 2) * 0.45;
+              const hasCargo = rover.cargoTH > 0;
+              const targetPullX =
+                rover.state === 'returning' && rover.routeRole === 'depot_to_market'
+                  ? activePlant.depotX
+                  : rover.targetWellheadX ?? wellheadX;
+              const facingRight =
+                rover.state === 'outbound'
+                  ? activePlant.markets[rover.targetSide].x >= rover.x
+                  : rover.state === 'to_depot_store' || rover.state === 'to_depot_load'
+                    ? activePlant.depotX >= rover.x
+                    : matchedHole
+                      ? queueDir < 0
+                      : targetPullX >= rover.x;
+              const beaconColor = dutyBadgeColor(rover.duty);
+
+              const cargoWidth =
+                2.6 * Math.max(0.18, Math.min(1, rover.cargoTH / Math.max(1, rover.capacityTH)));
+              const cargoBayX = facingRight ? -3.2 : -0.2;
+              const cargoCanisterX = facingRight ? -2.8 : 2.8 - cargoWidth;
+              const cabX = facingRight ? 0.2 : -2.6;
+              const windowX = facingRight ? 1.2 : -2.3;
+              const beaconX = facingRight ? 0.9 : -0.9;
+              const wheelRearX = facingRight ? -1.9 : 1.9;
+              const wheelFrontX = facingRight ? 1.5 : -1.5;
+
+              return (
+                <g
+                  key={rover.id}
+                  className="tf-surface-rover"
+                  transform={`translate(${roverWorldX}, ${laneY})`}
+                >
+                  {/* Cargo bay */}
                   <rect
-                    x={cargoCanisterX}
-                    y="-1.8"
-                    width={cargoWidth}
-                    height="1.2"
-                    rx="0.35"
-                    fill="#f97316"
-                    stroke="#fef08a"
+                    x={cargoBayX}
+                    y="-1.1"
+                    width="3.4"
+                    height="2.1"
+                    rx="0.4"
+                    fill="#334155"
+                    stroke="#94a3b8"
                     strokeWidth="0.25"
                   />
-                )}
-                {/* Cab */}
-                <rect
-                  x={cabX}
-                  y="-1.5"
-                  width="2.4"
-                  height="2.5"
-                  rx="0.5"
-                  fill="#f59e0b"
-                  stroke="#fef3c7"
-                  strokeWidth="0.25"
-                />
-                <rect x={windowX} y="-1.1" width="1.1" height="1" rx="0.2" fill="#0f172a" />
-                {/* Duty beacon */}
-                <circle cx={beaconX} cy="-1.75" r="0.42" fill={beaconColor} />
-                {/* Round Wheels */}
-                <circle cx={wheelRearX} cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
-                <circle cx={wheelFrontX} cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
-              </g>
-            );
-          })}
+                  {/* Glowing orange thermal canister scaled to cargo fraction */}
+                  {hasCargo && (
+                    <rect
+                      x={cargoCanisterX}
+                      y="-1.8"
+                      width={cargoWidth}
+                      height="1.2"
+                      rx="0.35"
+                      fill="#f97316"
+                      stroke="#fef08a"
+                      strokeWidth="0.25"
+                    />
+                  )}
+                  {/* Cab */}
+                  <rect
+                    x={cabX}
+                    y="-1.5"
+                    width="2.4"
+                    height="2.5"
+                    rx="0.5"
+                    fill="#f59e0b"
+                    stroke="#fef3c7"
+                    strokeWidth="0.25"
+                  />
+                  <rect x={windowX} y="-1.1" width="1.1" height="1" rx="0.2" fill="#0f172a" />
+                  {/* Duty beacon */}
+                  <circle cx={beaconX} cy="-1.75" r="0.42" fill={beaconColor} />
+                  {/* Round Wheels */}
+                  <circle cx={wheelRearX} cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
+                  <circle cx={wheelFrontX} cy="1.35" r="0.62" fill="#0f172a" stroke="#cbd5e1" strokeWidth="0.24" />
+                </g>
+              );
+            });
+          })()}
 
-          {/* SCAN CARS (plant.scanCars) driving/scanning/patrolling */}
-          {activePlant.scanCars.map((car: ScanCarEntity) => {
+          {/* SCAN CARS (plant.scanCars) driving/scanning/patrolling (only rendered while active) */}
+          {activeScanCars.map((car: ScanCarEntity) => {
             const safeCarX = Number.isFinite(car.x) ? Math.max(4, Math.min(96, car.x)) : 50;
             const facingLeft = car.patrolDir < 0;
             const cabX = facingLeft ? -2.5 : 0.4;
@@ -3248,6 +3528,74 @@ export function LiveOperationScreen({
                 <circle cx={beaconX} cy="-2.1" r="0.55" fill={beaconFill} />
                 <circle cx="-1.8" cy="1.75" r="0.6" fill="#0f172a" stroke="#94a3b8" strokeWidth="0.24" />
                 <circle cx="1.8" cy="1.75" r="0.6" fill="#0f172a" stroke="#94a3b8" strokeWidth="0.24" />
+              </g>
+            );
+          })}
+
+          {/* Floating -$ Spillover Minus-Credit Popups over Flooding Drill Holes */}
+          {penaltyPopups.map((pop) => {
+            const popWorldX = simXToWorldX(pop.x, vbWidth);
+            return (
+              <g key={pop.id} transform={`translate(${popWorldX}, 5.2)`}>
+                <g className="tf-cash-pop">
+                  <rect
+                    x="-4.6"
+                    y="-2.4"
+                    width="9.2"
+                    height="3.2"
+                    rx="1"
+                    fill="#7f1d1d"
+                    stroke="#f87171"
+                    strokeWidth="0.3"
+                  />
+                  <text
+                    x="0"
+                    y="-0.1"
+                    textAnchor="middle"
+                    fill="#fecaca"
+                    fontSize="2.1"
+                    fontWeight="900"
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {pop.label}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+
+          {/* Floating +$ Diamond Bonus Popups when drilling a diamond vein */}
+          {diamondPopups.map((pop) => {
+            const popWorldX = simXToWorldX(pop.x, vbWidth);
+            const popWorldY = simYToWorldY(pop.y);
+            return (
+              <g
+                key={pop.id}
+                transform={`translate(${popWorldX}, ${popWorldY - 4})`}
+              >
+                <g className="tf-cash-pop">
+                  <rect
+                    x="-6.2"
+                    y="-2.6"
+                    width="12.4"
+                    height="3.5"
+                    rx="1.1"
+                    fill="#083344"
+                    stroke="#22d3ee"
+                    strokeWidth="0.35"
+                  />
+                  <text
+                    x="0"
+                    y="-0.15"
+                    textAnchor="middle"
+                    fill="#67e8f9"
+                    fontSize="2.1"
+                    fontWeight="900"
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {`💎 ${pop.label}`}
+                  </text>
+                </g>
               </g>
             );
           })}

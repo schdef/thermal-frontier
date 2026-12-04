@@ -21,6 +21,7 @@ import {
 import {
   addWaypoint,
   clearWaypoints,
+  collectDiamondBonusesForWells,
   createLiveWellOrder,
   executeWellDrilling,
   getDrillSpeedTier,
@@ -1037,9 +1038,10 @@ export function deployEchoScanCar(session: RoundSession, scanX = 50): RoundSessi
 }
 
 /**
- * Dispatch a live free-roaming / surface-targeted Scan Car (`ScanCarEntity`) to `targetX`.
- * Retargets an existing idle/patrolling car for free, or spawns a new car (up to `maxScanCars = 3`)
- * for `scanCarDeployCost` ($35) logged under `'survey'` in `ledger`.
+ * Buy & dispatch a live consumable Scan Car (`ScanCarEntity`) to `targetX` (4-6 sweeps) or patrol.
+ * Always costs `scanCarDeployCost` ($35) logged under `'survey'` in `ledger`,
+ * supports buying multiple concurrent Scan Cars (up to `maxScanCars`),
+ * and disappears automatically once its scan sweeps finish or patrol is stopped.
  */
 export function dispatchScanCar(
   session: RoundSession,
@@ -1060,97 +1062,14 @@ export function dispatchScanCar(
   const clampedX = Math.round(
     Math.max(4, Math.min(96, Number.isFinite(targetX) ? targetX : 50)) * 10,
   ) / 10;
-  const currentCars = session.plant.scanCars ?? session.scanCars ?? [];
-  const dropSeed =
-    (session.seed ?? 42) +
-    Math.round(session.elapsedSeconds * 31) +
-    (session.echoScans?.length ?? 0) * 53 +
-    currentCars.length * 19;
-  const dropStops = patrol ? [] : buildDropOffScanTargets(clampedX, dropSeed);
-  const firstStop = dropStops[0] ?? clampedX;
-  const remainingStops = dropStops.slice(1);
-
-  const reusableIdx = patrol
-    ? currentCars.findIndex(
-        (c) =>
-          c.state === 'idle' ||
-          c.state === 'driving' ||
-          (c.state === 'scanning' && c.scanCooldownSec <= 0),
-      )
-    : currentCars.findIndex(
-        (c) =>
-          c.state === 'idle' ||
-          c.state === 'patrolling' ||
-          (c.state === 'scanning' && c.scanCooldownSec > 0),
-      );
-
-  if (reusableIdx >= 0) {
-    const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
-      if (idx !== reusableIdx) return car;
-      const destX = patrol ? clampedX : firstStop;
-      const dir: 1 | -1 = destX >= car.x ? 1 : -1;
-      return patrol
-        ? {
-            ...car,
-            targetX: clampedX,
-            state: 'patrolling',
-            patrolDir: dir,
-            scanCooldownSec: 0,
-            dropOffX: undefined,
-            pendingScanTargets: [],
-          }
-        : {
-            ...car,
-            targetX: firstStop,
-            state: 'driving',
-            patrolDir: dir,
-            scanCooldownSec: 0,
-            pulseProgress: 0,
-            dropOffX: clampedX,
-            pendingScanTargets: remainingStops,
-          };
-    });
-
-    return {
-      ...session,
-      scanCars: nextCars,
-      plant: {
-        ...session.plant,
-        scanCars: nextCars,
-      },
-      notice: patrol
-        ? `Scan Car ${reusableIdx + 1} switched to surface patrol sweep.`
-        : `Scan Car ${reusableIdx + 1} dropped near X=${Math.round(clampedX)} (${dropStops.length} random sweeps).`,
-    };
-  }
+  const currentCars = (session.plant.scanCars ?? session.scanCars ?? []).filter(
+    (c) => c.state !== 'idle',
+  );
 
   if (currentCars.length >= SIMULATION_DEFAULTS.maxScanCars) {
-    const fallbackIdx = 0;
-    const nextCars: ScanCarEntity[] = currentCars.map((car, idx) => {
-      if (idx !== fallbackIdx) return car;
-      const destX = patrol ? clampedX : firstStop;
-      const dir: 1 | -1 = destX >= car.x ? 1 : -1;
-      return {
-        ...car,
-        targetX: destX,
-        state: patrol ? 'patrolling' : 'driving',
-        patrolDir: dir,
-        scanCooldownSec: 0,
-        pulseProgress: 0,
-        dropOffX: patrol ? undefined : clampedX,
-        pendingScanTargets: patrol ? [] : remainingStops,
-      };
-    });
     return {
       ...session,
-      scanCars: nextCars,
-      plant: {
-        ...session.plant,
-        scanCars: nextCars,
-      },
-      notice: patrol
-        ? 'All 3 Scan Cars active; Scan Car 1 switched to patrol.'
-        : `All 3 Scan Cars active; Scan Car 1 dropped near X=${Math.round(clampedX)} (${dropStops.length} sweeps).`,
+      notice: `Maximum ${SIMULATION_DEFAULTS.maxScanCars} active Scan Cars deployed. Wait for a scan to finish.`,
     };
   }
 
@@ -1162,10 +1081,26 @@ export function dispatchScanCar(
     };
   }
 
+  const dropSeed =
+    (session.seed ?? 42) +
+    Math.round(session.elapsedSeconds * 31) +
+    (session.echoScans?.length ?? 0) * 53 +
+    currentCars.length * 19;
+  const dropStops = patrol ? [] : buildDropOffScanTargets(clampedX, dropSeed);
+  const firstStop = dropStops[0] ?? clampedX;
+  const remainingStops = dropStops.slice(1);
+
+  const existingIds = new Set(currentCars.map((c) => c.id));
+  let seq = (session.echoScans?.length ?? 0) + currentCars.length + 1;
+  while (existingIds.has(`scan-car-${seq}`)) {
+    seq += 1;
+  }
+  const carId = `scan-car-${seq}`;
+
   const depotX = session.plant.depotX ?? SIMULATION_DEFAULTS.depotX;
   const startTargetX = patrol ? clampedX : firstStop;
   const newCar: ScanCarEntity = {
-    id: `scan-car-${currentCars.length + 1}`,
+    id: carId,
     x: depotX,
     targetX: startTargetX,
     state: patrol ? 'patrolling' : 'driving',
@@ -1187,8 +1122,8 @@ export function dispatchScanCar(
     cost,
     nextCash,
     patrol
-      ? `Deployed Scan Car #${nextCars.length} on patrol`
-      : `Dispatched Scan Car #${nextCars.length} near X=${Math.round(clampedX)} (${dropStops.length} sweeps)`,
+      ? `Bought Scan Car #${nextCars.length} on patrol`
+      : `Bought Scan Car #${nextCars.length} near X=${Math.round(clampedX)} (${dropStops.length} sweeps)`,
     session.elapsedSeconds,
   );
 
@@ -1206,17 +1141,18 @@ export function dispatchScanCar(
       survey: session.costs.survey + cost,
     },
     notice: patrol
-      ? `Scan Car #${nextCars.length} deployed on continuous patrol ($${cost} deploy; sweeps are free).`
-      : `Scan Car #${nextCars.length} dropped near X=${Math.round(clampedX)} — ${dropStops.length} random sweeps ($${cost}).`,
+      ? `Scan Car #${nextCars.length} deployed on patrol ($${cost}). Stop Patrol recalls and removes it.`
+      : `Scan Car #${nextCars.length} deployed near X=${Math.round(clampedX)} — ${dropStops.length} random sweeps ($${cost}).`,
   };
 }
 
 /**
- * Stop any patrolling Scan Cars (including cars currently mid-sweep on a patrol loop)
- * and park them as idle on the surface so patrol can be resumed for free later.
+ * Stop any patrolling Scan Cars and remove them from the surface.
  */
 export function stopScanCarPatrol(session: RoundSession): RoundSession {
-  const currentCars = session.plant.scanCars ?? session.scanCars ?? [];
+  const currentCars = (session.plant.scanCars ?? session.scanCars ?? []).filter(
+    (c) => c.state !== 'idle',
+  );
   const hasPatrolling = currentCars.some(
     (c) => c.state === 'patrolling' || (c.state === 'scanning' && c.scanCooldownSec > 0),
   );
@@ -1224,15 +1160,8 @@ export function stopScanCarPatrol(session: RoundSession): RoundSession {
     return session;
   }
 
-  const nextCars: ScanCarEntity[] = currentCars.map((car) =>
-    car.state === 'patrolling' || (car.state === 'scanning' && car.scanCooldownSec > 0)
-      ? {
-          ...car,
-          state: 'idle',
-          scanCooldownSec: 0,
-          pulseProgress: 0,
-        }
-      : car,
+  const nextCars: ScanCarEntity[] = currentCars.filter(
+    (car) => !(car.state === 'patrolling' || (car.state === 'scanning' && car.scanCooldownSec > 0)),
   );
 
   return {
@@ -1242,7 +1171,7 @@ export function stopScanCarPatrol(session: RoundSession): RoundSession {
       ...session.plant,
       scanCars: nextCars,
     },
-    notice: 'Scan Car patrol stopped. Car parked on surface (restarting patrol is free).',
+    notice: 'Scan Car patrol stopped — Scan Car recalled.',
   };
 }
 
@@ -1403,8 +1332,8 @@ export function drillWell(
     new Set([...session.discoveredReservoirIds, ...wellSummary.tappedReservoirIds]),
   );
 
-  // Mark intersected faults as revealed on parcel
-  const updatedParcels = session.parcels.map((p) => {
+  // Mark intersected faults as revealed on parcel & claim any drilled diamond bonuses
+  const baseUpdatedParcels = session.parcels.map((p) => {
     if (p.id !== parcel.id || !p.faults) return p;
     return {
       ...p,
@@ -1413,6 +1342,24 @@ export function drillWell(
       ),
     };
   });
+
+  const diamondResult = collectDiamondBonusesForWells(baseUpdatedParcels, [wellRecord]);
+  const updatedParcels = diamondResult.parcels;
+  const diamondBonus = diamondResult.totalBonus;
+  if (diamondBonus > 0) {
+    for (const claim of diamondResult.claims) {
+      cash += claim.bonusCash;
+      ledger = appendLedger(
+        ledger,
+        'revenue',
+        'sale',
+        claim.bonusCash,
+        cash,
+        `${claim.mineral.name} drilled by ${wellName} (+$${claim.bonusCash.toLocaleString()} bonus)`,
+        session.elapsedSeconds,
+      );
+    }
+  }
 
   const tappedReservoirs = updatedParcels
     .filter((p) => p.id === parcel.id || session.ownedParcelIds.includes(p.id))
@@ -1434,6 +1381,7 @@ export function drillWell(
     ...session.plant,
     wellFlow: wellSummary.totalFlowContribution,
     wellheadX: resolveWellheadX(nextWells, session.plant.wellheadX),
+    totalExportRevenue: (session.plant.totalExportRevenue ?? session.salesRevenue ?? 0) + diamondBonus,
     hotPipe: {
       ...session.plant.hotPipe,
       type: session.pipeType,
@@ -1463,18 +1411,24 @@ export function drillWell(
     notice = `${wellName} struck an impenetrable fault and was blocked! Drill a detour path.`;
   } else if (execution.status === 'active') {
     const tempDisplay = Math.round(deriveReservoirTemperature(primaryReservoir ?? { temperature: execution.wellheadTempC, initialHeat: 1, remainingHeat: 1 }));
-    notice = `${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) at ${execution.maxDepth}m (${tempDisplay}°C)! Geothermal loop ready.`;
+    notice =
+      diamondBonus > 0
+        ? `💎 ${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) (${tempDisplay}°C) & drilled a Diamond (+$${diamondBonus.toLocaleString()} bonus)!`
+        : `${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) at ${execution.maxDepth}m (${tempDisplay}°C)! Geothermal loop ready.`;
   } else {
     notice =
-      wellSummary.activeWellCount > 0
-        ? `${wellName} missed all reservoirs (dry hole). Existing active wells remain online.`
-        : `${wellName} missed all thermal reservoirs (dry hole). Drill another well to tap heat.`;
+      diamondBonus > 0
+        ? `💎 ${wellName} hit a Diamond vein (+$${diamondBonus.toLocaleString()} bonus)!`
+        : wellSummary.activeWellCount > 0
+          ? `${wellName} missed all reservoirs (dry hole). Existing active wells remain online.`
+          : `${wellName} missed all thermal reservoirs (dry hole). Drill another well to tap heat.`;
   }
 
   return {
     ...session,
     phase: shouldProceed ? 'operate' : 'drill',
     cash,
+    salesRevenue: session.salesRevenue + diamondBonus,
     ledger,
     parcels: updatedParcels,
     wells: nextWells,
@@ -1601,15 +1555,24 @@ export function startLiveWellDrilling(
       : {}),
   };
 
+  const lastSurfaceWellX = session.wells
+    .filter((w) => !w.parentWellId && w.path.length > 0)
+    .slice(-1)[0]?.path[0]?.x;
+  const nextRigX =
+    !order.parentWellId && order.path[0]
+      ? Math.round(Math.max(12, Math.min(88, order.path[0].x)) * 10) / 10
+      : session.plant.rigX ?? lastSurfaceWellX ?? SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+
   return {
     ...session,
     phase: session.phase === 'survey' ? 'operate' : session.phase,
     cash: nextCash,
     ledger,
     wells: [...session.wells, wellRecord],
-    drillPath: [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }],
+    drillPath: [{ x: nextRigX, y: SIMULATION_DEFAULTS.wellHeadStartPoint.y }],
     plant: {
       ...session.plant,
+      rigX: nextRigX,
       operatingState:
         session.plant.operatingState === 'completed' ? 'completed' : 'running',
     },
@@ -1620,6 +1583,77 @@ export function startLiveWellDrilling(
     notice: order.parentWellId
       ? `${wellName} branching live from ${order.parentWellId} (${order.drillDurationSeconds?.toFixed(1)}s)...`
       : `${wellName} rig spudded (${order.drillDurationSeconds?.toFixed(1)}s to ${Math.round(order.maxDepth)}m)...`,
+  };
+}
+
+/**
+ * Relocates the single persistent surface drill starting point (`plant.rigX` & `drillPath[0].x`)
+ * to `targetX` for `rigRelocateCost` ($250), logged under `'drilling'` in `ledger`.
+ */
+export function relocateDrillRig(
+  session: RoundSession,
+  targetX: number,
+): RoundSession {
+  const activeParcelId = session.ownedParcelId ?? session.ownedParcelIds[0];
+  if (
+    (session.phase !== 'survey' &&
+      session.phase !== 'drill' &&
+      session.phase !== 'operate' &&
+      session.phase !== 'production') ||
+    !activeParcelId
+  ) {
+    return session;
+  }
+
+  const clampedX = Math.round(
+    Math.max(12, Math.min(88, Number.isFinite(targetX) ? targetX : 50)),
+  );
+  const lastSurfaceWellX = session.wells
+    .filter((w) => !w.parentWellId && w.path.length > 0)
+    .slice(-1)[0]?.path[0]?.x;
+  const currentRigX =
+    session.plant.rigX ?? lastSurfaceWellX ?? SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+
+  if (Math.abs(clampedX - currentRigX) < 1) {
+    return {
+      ...session,
+      notice: `Drill starting point is already at X=${Math.round(currentRigX)}.`,
+    };
+  }
+
+  const cost = SIMULATION_DEFAULTS.rigRelocateCost;
+  if (cost > session.cash) {
+    return {
+      ...session,
+      notice: `Insufficient credits to relocate drill starting point ($${cost} required).`,
+    };
+  }
+
+  const nextCash = session.cash - cost;
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'drilling',
+    cost,
+    nextCash,
+    `Relocated drill starting point to X=${clampedX}`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    ledger,
+    drillPath: [{ x: clampedX, y: SIMULATION_DEFAULTS.wellHeadStartPoint.y }],
+    plant: {
+      ...session.plant,
+      rigX: clampedX,
+    },
+    costs: {
+      ...session.costs,
+      drilling: session.costs.drilling + cost,
+    },
+    notice: `Drill starting point relocated to X=${clampedX} (-$${cost}).`,
   };
 }
 

@@ -64,7 +64,7 @@ export function computeReservoirCapacityTH(
 
 /**
  * Generate deterministic parcels for any PlanetConfig using Mulberry32 PRNG.
- * Produces underground geology (>=2 reservoirs, layers, aquifers, faults, minerals)
+ * Produces underground geology (4-8 varied reservoirs, layers, aquifers, faults, minerals)
  * and correlated 2D top-down surfaceFeatures without leaking reservoir data in publicClues.
  */
 export function generatePlanetParcels(
@@ -98,7 +98,7 @@ export function generatePlanetParcels(
       thermalConductivity: blueprint.type === 'insulating' ? 0.7 : blueprint.type === 'obsidian' ? 1.25 : 1.0,
     }));
 
-    // Primary and secondary subterranean reservoirs (>= 2 per parcel)
+    // Primary & secondary reservoirs preserve core seed geometry, plus 2-6 extra pockets -> 4-8 total reservoirs per parcel
     const primaryY = randomBetween(random, 62, 86);
     const primaryX = randomBetween(random, 22, 78);
     const primaryTemp = Math.round(clamp(getBiomeReservoirTemp(biome, random), minThermalC, maxThermalC));
@@ -153,6 +153,117 @@ export function generatePlanetParcels(
         depthMeters: Math.round(secondaryY * 5),
       },
     ];
+
+    const extraRng = seededRandom(
+      (Math.imul(seed ^ 0x9e3779b9, 2654435761) + (parcelIndex + 1) * 1013904223) >>> 0,
+    );
+    const totalReservoirCount = 4 + Math.floor(extraRng() * 5);
+
+    for (let rIdx = 2; rIdx < totalReservoirCount; rIdx += 1) {
+      let sizeTier: 'small' | 'medium' | 'large';
+      if (rIdx === 2) {
+        sizeTier = 'small';
+      } else if (rIdx === 3) {
+        const roll = extraRng();
+        sizeTier = roll < 0.5 ? 'large' : 'small';
+      } else {
+        const roll = extraRng();
+        sizeTier = roll < 0.45 ? 'small' : roll < 0.8 ? 'medium' : 'large';
+      }
+
+      const radius =
+        sizeTier === 'small'
+          ? Math.round(randomBetween(extraRng, 4, 6))
+          : sizeTier === 'medium'
+            ? Math.round(randomBetween(extraRng, 7, 10))
+            : Math.round(randomBetween(extraRng, 11, 14));
+      const flowPotential =
+        sizeTier === 'small'
+          ? Math.round(randomBetween(extraRng, 4, 7))
+          : sizeTier === 'medium'
+            ? Math.round(randomBetween(extraRng, 6, 10))
+            : Math.round(randomBetween(extraRng, 9, 14));
+      const heatPerRadiusSq = sizeTier === 'small' ? 10 : sizeTier === 'medium' ? 10.5 : 11;
+
+      const xMin = Math.max(10, radius + 2);
+      const xMax = Math.min(90, 98 - radius);
+      const yMin = Math.max(30, 23 + radius);
+      const yMax = Math.min(89, 98 - radius * 0.72);
+
+      let chosenX = Math.round(randomBetween(extraRng, xMin, xMax));
+      let chosenY = Math.round(randomBetween(extraRng, yMin, yMax));
+      let bestClearance = -Infinity;
+
+      for (let attempt = 0; attempt < 32; attempt += 1) {
+        const candX = Math.round(randomBetween(extraRng, xMin, xMax));
+        const candY = Math.round(randomBetween(extraRng, yMin, yMax));
+        const clearOfPrimaryShaft =
+          Math.abs(candX - reservoirs[0].center.x) >= radius + 2.5 ||
+          candY > reservoirs[0].center.y + 1;
+
+        let minMargin = clearOfPrimaryShaft ? Infinity : -8;
+        for (const existing of reservoirs) {
+          const dist = Math.hypot(candX - existing.center.x, candY - existing.center.y);
+          const minAllowed = (radius + existing.radius) * 0.92 + 2;
+          minMargin = Math.min(minMargin, dist - minAllowed);
+        }
+        if (minMargin >= 0) {
+          chosenX = candX;
+          chosenY = candY;
+          break;
+        }
+        if (minMargin > bestClearance) {
+          bestClearance = minMargin;
+          chosenX = candX;
+          chosenY = candY;
+        }
+      }
+
+      const depthFactor = 0.7 + ((chosenY - 30) / 60) * 0.25;
+      const temp = Math.round(
+        clamp(
+          primaryTemp * clamp(depthFactor + randomBetween(extraRng, -0.08, 0.08), 0.65, 1.05),
+          minThermalC * 0.75,
+          maxThermalC,
+        ),
+      );
+      const density = randomBetween(extraRng, 0.9, 1.1);
+      const initialHeat = computeReservoirCapacityTH(radius, density, heatPerRadiusSq);
+      const resType: Reservoir['type'] =
+        biome === 'crystal' && chosenY > 68
+          ? 'deep-mantle'
+          : isMagmaBiome && (sizeTier === 'large' || chosenY > 64)
+            ? 'magma'
+            : chosenY > 74
+              ? 'deep-mantle'
+              : 'hydrothermal';
+      const label =
+        sizeTier === 'small'
+          ? chosenY < 50
+            ? 'Shallow Heat Lens'
+            : 'Minor Thermal Pocket'
+          : sizeTier === 'medium'
+            ? 'Secondary Thermal Pocket'
+            : chosenY > 68
+              ? 'Deep Magma Vein'
+              : 'Major Magma Chamber';
+
+      reservoirs.push({
+        id: `${parcelId}-reservoir-${rIdx + 1}`,
+        center: { x: chosenX, y: chosenY },
+        radius,
+        initialTemperature: temp,
+        temperature: temp,
+        pressure: Math.round(clamp(40 + chosenY * 0.6 + randomBetween(extraRng, -10, 15), 35, 115)),
+        flowPotential,
+        maxExtractionRate: flowPotential + 2,
+        remainingHeat: initialHeat,
+        initialHeat,
+        name: label,
+        type: resType,
+        depthMeters: Math.round(chosenY * 5),
+      });
+    }
 
     // Subterranean Aquifer
     const aquiferY = randomBetween(random, 28, 48);
@@ -226,6 +337,47 @@ export function generatePlanetParcels(
         depletedAmount: 0,
       },
     ];
+
+    // Subsurface diamond veins (1-2 per parcel, awarding $1,000 or $2,000 instant bonus when drilled)
+    const diamondRng = seededRandom(
+      (Math.imul(seed ^ 0x517cc1b7, 2654435761) + (parcelIndex + 1) * 1597334677) >>> 0,
+    );
+    const diamondCount = 1 + (diamondRng() < 0.5 ? 1 : 0);
+    for (let dIdx = 0; dIdx < diamondCount; dIdx += 1) {
+      let dx = Math.round(randomBetween(diamondRng, 14, 86));
+      let dy = Math.round(randomBetween(diamondRng, 30, 84));
+      for (let attempt = 0; attempt < 24; attempt += 1) {
+        const candX = Math.round(randomBetween(diamondRng, 14, 86));
+        const candY = Math.round(randomBetween(diamondRng, 30, 84));
+        const clearOfPrimaryShaft =
+          Math.abs(candX - reservoirs[0].center.x) >= 9 ||
+          candY > reservoirs[0].center.y + 4;
+        const clearOfOtherMinerals = minerals.every(
+          (m) => Math.hypot(candX - m.position.x, candY - m.position.y) >= 12,
+        );
+        if (clearOfPrimaryShaft && clearOfOtherMinerals) {
+          dx = candX;
+          dy = candY;
+          break;
+        }
+      }
+      const bonusCash = diamondRng() < 0.5 ? 1_000 : 2_000;
+      minerals.push({
+        id: `diamond-${parcelIndex}-${dIdx + 1}`,
+        type: 'diamond',
+        name: bonusCash >= 2_000 ? 'Flawless Diamond Vein' : 'Diamond Deposit',
+        position: { x: dx, y: dy },
+        surfacePosition: {
+          x: clamp(Math.round(dx + randomBetween(diamondRng, -5, 5)), 12, 88),
+          y: Math.round(randomBetween(diamondRng, 18, 82)),
+        },
+        depthMeters: Math.round(dy * 5),
+        abundance: bonusCash >= 2_000 ? 95 : 75,
+        value: bonusCash,
+        bonusCash,
+        depletedAmount: 0,
+      });
+    }
 
     // 2D Top-Down Stable Ground Zones
     const stableGround: StableGroundZone[] = [
