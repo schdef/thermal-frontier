@@ -100,16 +100,16 @@ describe('networked operation & simulation loop', () => {
 
     const lowFlow = setExtractionRate(session, 3);
     expect(lowFlow.plant.wellFlow).toBe(3);
-    const lowTick = tickSession(lowFlow, 10);
+    const lowTick = tickSession(lowFlow, 25);
 
     const highFlow = setExtractionRate(session, 8);
     expect(highFlow.plant.wellFlow).toBe(8);
-    const highTick = tickSession(highFlow, 10);
+    const highTick = tickSession(highFlow, 25);
 
     expect(highTick.powerGeneratedMWh).toBeGreaterThan(lowTick.powerGeneratedMWh);
   });
 
-  it('supports dispatch policies, buying & upgrading transport rovers, upgrading depot capacity, and rover sales', () => {
+  it('supports dispatch policies, buying & upgrading transport rovers, building/upgrading depot capacity, and rover sales', () => {
     let session = createRoundSession(42, 5_000);
     const parcel = session.parcels[0];
     const reservoir = parcel.reservoirs[0];
@@ -120,26 +120,35 @@ describe('networked operation & simulation loop', () => {
       phase: 'survey',
     };
     session = proceedToOperations(session);
+    expect(session.depotLevel).toBe(0);
+    expect(session.storageCapacity).toBe(0);
 
-    // Upgrade depot capacity (Lv 1 -> Lv 2: 900 TH, $90)
+    // Build initial Depot (Lv 0 -> Lv 1: 500 TH, €90) and upgrade to Lv 2 (900 TH, €140)
+    session = upgradeDepotCapacity(session);
+    expect(session.depotLevel).toBe(1);
+    expect(session.plant.depotLevel).toBe(1);
+    expect(session.storageCapacity).toBe(500);
+    expect(session.plant.storageCapacityTH).toBe(500);
+    expect(session.costs.upgrades).toBe(90);
+
     session = upgradeDepotCapacity(session);
     expect(session.depotLevel).toBe(2);
     expect(session.plant.depotLevel).toBe(2);
     expect(session.storageCapacity).toBe(900);
     expect(session.plant.storageCapacityTH).toBe(900);
-    expect(session.costs.upgrades).toBe(90);
+    expect(session.costs.upgrades).toBe(230);
 
-    // Buy 2nd transport rover ($75) & upgrade fleet chassis (Lv 1 -> Lv 2: 130 TH, 21 u/s, $95)
+    // Buy 2nd transport rover (€75) & upgrade fleet chassis (Lv 1 -> Lv 2: 130 TH, 21 u/s, €95)
     session = buyTransportRover(session);
     expect(session.plant.rovers).toHaveLength(2);
     expect(session.plant.rovers[1].duty).toBe('depot');
-    expect(session.costs.upgrades).toBe(165);
+    expect(session.costs.upgrades).toBe(305);
 
     session = upgradeRoverCapacity(session);
     expect(session.roverCapacityLevel).toBe(2);
     expect(session.plant.roverCapacityLevel).toBe(2);
     expect(session.plant.rovers.every((r) => r.capacityTH === 130 && r.speedUnitsPerSec === 21)).toBe(true);
-    expect(session.costs.upgrades).toBe(260);
+    expect(session.costs.upgrades).toBe(400);
 
     // Hold policy stops dispatch, then East policy routes rovers to East Basin Exchange
     session = setDispatchPolicy(session, 'hold');
@@ -151,7 +160,7 @@ describe('networked operation & simulation loop', () => {
       { x: reservoir.center.x, y: reservoir.center.y },
     ]);
 
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 180; i++) {
       session = tickSession(session, 0.25);
     }
     expect(session.wells[0].status).toBe('active');
@@ -170,7 +179,7 @@ describe('networked operation & simulation loop', () => {
     expect(session.plant.rovers.some((r) => r.tripsCompleted > 0)).toBe(true);
 
     const settled = settleSession(session);
-    expect(settled.costs.upgrades).toBe(260);
+    expect(settled.costs.upgrades).toBe(400);
     expect(settled.revenue).toBeCloseTo(session.salesRevenue, 2);
   });
 
@@ -250,7 +259,7 @@ describe('networked operation & simulation loop', () => {
     ]);
     expect(session.wells[0].lavaFillProgress01).toBe(0);
 
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 180; i++) {
       session = tickSession(session, 0.25);
     }
     expect(session.wells[0].status).toBe('active');

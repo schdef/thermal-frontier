@@ -63,8 +63,8 @@ export function SurveyPanel({
               {isScanning
                 ? 'Scanning...'
                 : !canAffordScan
-                  ? `Low Cash ($${scanCost})`
-                  : `Scan Area ($${scanCost})`}
+                  ? `Low Cash (€${scanCost})`
+                  : `Scan Area (€${scanCost})`}
             </strong>
           </button>
 

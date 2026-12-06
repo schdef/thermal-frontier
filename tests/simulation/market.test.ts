@@ -37,6 +37,10 @@ function makeOperateState(
   const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
   const ownedParcel = parcels[0];
   const primaryRes = ownedParcel.reservoirs[0];
+  const primaryBottomPoint = {
+    x: primaryRes.center.x,
+    y: Math.min(99, primaryRes.center.y + primaryRes.radius * 0.72),
+  };
   const plant = createInitialPlantChainState({
     pipeType: 'insulated',
     networkLength: 35,
@@ -84,7 +88,7 @@ function makeOperateState(
         id: 'well-1',
         name: 'Well Alpha',
         parcelId: ownedParcel.id,
-        path: [{ x: 50, y: 18 }, primaryRes.center],
+        path: [{ x: 50, y: 18 }, primaryBottomPoint],
         totalLength: 60,
         maxDepth: primaryRes.depthMeters ?? 350,
         cost: 150,
@@ -97,7 +101,7 @@ function makeOperateState(
         status: 'active',
       },
     ],
-    drillPath: [{ x: 50, y: 18 }, primaryRes.center],
+    drillPath: [{ x: 50, y: 18 }, primaryBottomPoint],
     drillSnapToLayer: false,
     drillSpeedLevel: 1,
     discoveredReservoirIds: [primaryRes.id],
@@ -193,12 +197,13 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(selectTargetMarketSide(atWestPeak, 'auto')).toBe('west');
   });
 
-  it('initializes dual markets, exit hole buffer, depot, marketAllocations, initial depot rover, and scanCars', () => {
+  it('initializes dual markets, exit hole buffer, no starter depot, separated depotX=36, marketAllocations, initial rover, and scanCars', () => {
     const plant = createInitialPlantChainState();
-    expect(plant.depotLevel).toBe(1);
+    expect(plant.depotLevel).toBe(0);
+    expect(plant.storageCapacityTH).toBe(0);
     expect(plant.roverCapacityLevel).toBe(1);
     expect(plant.dispatchPolicy).toBe('auto');
-    expect(plant.depotX).toBe(50);
+    expect(plant.depotX).toBe(36);
     expect(plant.wellheadX).toBe(50);
     expect(plant.wellheadBufferTH).toBe(0);
     expect(plant.wellheadCapacityTH).toBe(120);
@@ -284,10 +289,10 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(midRise.plant.wellheadBufferTH).toBe(0);
     expect(midRise.remainingHeat).toBe(risingState.remainingHeat);
 
-    // Once lava reaches 1.0, surface extraction begins into wellheadBufferTH
+    // Once lava reaches 1.0, surface extraction begins and immediately loads vehicle / hole buffer
     const flowing = updateSimulation(LAVA_RISE_DURATION_SECONDS, midRise);
     expect(flowing.wells[0].lavaFillProgress01).toBe(1);
-    expect(flowing.plant.wellheadBufferTH).toBeGreaterThan(0);
+    expect(flowing.plant.wellheadBufferTH + flowing.plant.rovers[0].cargoTH).toBeGreaterThan(0);
     expect(flowing.remainingHeat).toBeLessThan(risingState.remainingHeat);
   });
 
@@ -309,8 +314,8 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
       storageCapacity: 80,
     };
 
-    // Step 2s: rover drives from depotX=50 -> wellheadX=20 ('to_wellhead') while wellhead fills
-    const enRoute = updateSimulation(1.0, initial);
+    // Step 0.5s: rover drives from depotX=36 -> wellheadX=20 ('to_wellhead') while wellhead fills
+    const enRoute = updateSimulation(0.5, initial);
     expect(enRoute.plant.wellheadX).toBe(20);
     expect(enRoute.plant.rovers[0].duty).toBe('depot');
     expect(enRoute.plant.rovers[0].state).toBe('to_wellhead');
@@ -466,19 +471,11 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
           targetX: 48,
           state: 'driving',
           patrolDir: 1,
-          scanCooldownSec: SIMULATION_DEFAULTS.scanCarCooldownSec,
+          scanCooldownSec: 0,
           pulseProgress: 0,
           totalScansDone: 0,
-        },
-        {
-          id: 'car-patrol',
-          x: 60,
-          targetX: 94,
-          state: 'patrolling',
-          patrolDir: 1,
-          scanCooldownSec: 1.5,
-          pulseProgress: 0,
-          totalScansDone: 0,
+          dropOffX: 50,
+          pendingScanTargets: [58],
         },
       ],
     };
@@ -490,16 +487,12 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(mid.wells[0].drillProgress01).toBeLessThan(1);
     expect(mid.scanCars![0].x).toBeCloseTo(20 + SIMULATION_DEFAULTS.scanCarSpeedUnitsPerSec * 1.0, 2);
 
-    // Step long enough for drilling to finalize and both scan cars to complete echo scans:
-    // consumable single-drop car disappears after completing its scan, while patrol car keeps roaming
+    // Step long enough for drilling to finalize and consumable scan car to complete sweeps & disappear
     const finished = updateSimulation(20, mid);
     expect(finished.wells[0].status).toBe('active');
     expect(finished.wells[0].drillProgress01).toBe(1);
     expect(finished.discoveredReservoirIds).toContain(targetRes.id);
-    expect(finished.scanCars).toHaveLength(1);
-    expect(finished.scanCars![0].id).toBe('car-patrol');
-    expect(finished.scanCars![0].state).toBe('patrolling');
-    expect(finished.scanCars![0].totalScansDone).toBeGreaterThanOrEqual(1);
+    expect(finished.scanCars).toHaveLength(0);
     expect((finished.echoScans ?? []).length).toBeGreaterThanOrEqual(2);
   });
 
@@ -547,12 +540,20 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     let prevTrips = 0;
     const tripRevenues: number[] = [];
 
+    let depletedAtTripCount: number | null = null;
+
     // Simulate 120 seconds at 50ms (0.05s) frame steps — matching App's live loop
     for (let i = 0; i < 2400; i++) {
+      const hadActiveHeatBefore = sim.remainingHeat > 0;
       sim = updateSimulation(0.05, sim);
+      if (!hadActiveHeatBefore && depletedAtTripCount === null) {
+        depletedAtTripCount = prevTrips;
+      }
       const rover = sim.plant.rovers[0];
-      if (rover.state === 'outbound') {
-        expect(rover.cargoTH).toBeGreaterThanOrEqual(minExpectedCargo - 1e-6);
+      if (rover.state === 'outbound' && sim.remainingHeat > 0) {
+        expect(rover.cargoTH).toBeCloseTo(rover.capacityTH, 4);
+      } else if (rover.state === 'outbound') {
+        expect(rover.cargoTH).toBeGreaterThan(0);
       }
       if (rover.tripsCompleted > prevTrips) {
         tripRevenues.push(rover.totalRevenueEarned - prevRevenue);
@@ -562,7 +563,10 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     }
 
     expect(tripRevenues.length).toBeGreaterThanOrEqual(3);
-    for (const rev of tripRevenues) {
+    const activeSupplyTrips =
+      depletedAtTripCount === null ? tripRevenues : tripRevenues.slice(0, depletedAtTripCount);
+    expect(activeSupplyTrips.length).toBeGreaterThanOrEqual(3);
+    for (const rev of activeSupplyTrips) {
       expect(rev).toBeGreaterThanOrEqual(35);
     }
 
@@ -645,20 +649,22 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(cleared.plant.wellheadFloodTimerSec).toBe(0);
   });
 
-  it('keeps patrolling Scan Car alive and bounded across 5+ scans and sanitizes corrupted coordinates', () => {
+  it('keeps targeted multi-sweep Scan Car bounded across random stops, removes it when done, and sanitizes corrupted coordinates', () => {
     const base = makeOperateState();
     let state: GameState = {
       ...base,
       scanCars: [
         {
           id: 'scan-car-1',
-          x: 50,
-          targetX: 94,
-          state: 'patrolling',
-          patrolDir: 1,
+          x: 36,
+          targetX: 25,
+          state: 'driving',
+          patrolDir: -1,
           scanCooldownSec: 0,
           pulseProgress: 0,
           totalScansDone: 0,
+          dropOffX: 50,
+          pendingScanTargets: [42, 60, 75, 84],
         },
       ],
       plant: {
@@ -666,37 +672,39 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
         scanCars: [
           {
             id: 'scan-car-1',
-            x: 50,
-            targetX: 94,
-            state: 'patrolling',
-            patrolDir: 1,
+            x: 36,
+            targetX: 25,
+            state: 'driving',
+            patrolDir: -1,
             scanCooldownSec: 0,
             pulseProgress: 0,
             totalScansDone: 0,
+            dropOffX: 50,
+            pendingScanTargets: [42, 60, 75, 84],
           },
         ],
       },
     };
 
     const scanXs: number[] = [];
-    let seenScans = 0;
-    for (let i = 0; i < 800; i += 1) {
+    for (let i = 0; i < 600; i += 1) {
+      const prevLen = (state.echoScans ?? []).length;
       state = updateSimulation(0.05, state);
-      expect(state.plant.scanCars).toHaveLength(1);
-      expect(state.scanCars).toHaveLength(1);
-      const car = state.plant.scanCars[0];
-      expect(Number.isFinite(car.x)).toBe(true);
-      expect(car.x).toBeGreaterThanOrEqual(4);
-      expect(car.x).toBeLessThanOrEqual(96);
-      expect(car.patrolDir === 1 || car.patrolDir === -1).toBe(true);
-      if (car.totalScansDone > seenScans) {
-        seenScans = car.totalScansDone;
-        scanXs.push(car.x);
+      for (const car of state.plant.scanCars) {
+        expect(Number.isFinite(car.x)).toBe(true);
+        expect(car.x).toBeGreaterThanOrEqual(4);
+        expect(car.x).toBeLessThanOrEqual(96);
+        expect(car.patrolDir === 1 || car.patrolDir === -1).toBe(true);
+      }
+      if ((state.echoScans ?? []).length > prevLen) {
+        const added = (state.echoScans ?? []).slice(prevLen);
+        for (const s of added) scanXs.push(s.scanX);
       }
     }
 
-    expect(seenScans).toBeGreaterThanOrEqual(6);
-    // Patrol should cover across the sector (west, center, east) rather than bunching at one X
+    expect(scanXs.length).toBe(5);
+    expect(state.plant.scanCars).toHaveLength(0);
+    expect(state.scanCars).toHaveLength(0);
     expect(Math.min(...scanXs)).toBeLessThan(35);
     expect(Math.max(...scanXs)).toBeGreaterThan(70);
 
@@ -708,11 +716,12 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
           id: 'scan-car-corrupt',
           x: Number.NaN,
           targetX: Number.NaN,
-          state: 'patrolling',
+          state: 'driving',
           patrolDir: 0 as unknown as 1 | -1,
           scanCooldownSec: Number.NaN,
           pulseProgress: Number.NaN,
           totalScansDone: 2,
+          pendingScanTargets: [60],
         },
       ],
       plant: {
@@ -722,11 +731,12 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
             id: 'scan-car-corrupt',
             x: Number.NaN,
             targetX: Number.NaN,
-            state: 'patrolling',
+            state: 'driving',
             patrolDir: 0 as unknown as 1 | -1,
             scanCooldownSec: Number.NaN,
             pulseProgress: Number.NaN,
             totalScansDone: 2,
+            pendingScanTargets: [60],
           },
         ],
       },
@@ -735,6 +745,55 @@ describe('dual dynamic electricity markets, transport rovers, scan cars & unifie
     expect(healed.plant.scanCars).toHaveLength(1);
     expect(Number.isFinite(healed.plant.scanCars[0].x)).toBe(true);
     expect(healed.plant.scanCars[0].patrolDir).toBe(1);
+  });
+
+  it('requires building a depot before depot-duty haulers store lava and keeps haulers at drilling holes until 100% full', () => {
+    // Default setup: no depot (depotLevel 0, storageCapacityTH 0), rover at x=50
+    const noDepotBase = makeOperateState(
+      { storageCapacity: 0 },
+      { depotLevel: 0, storageCapacityTH: 0, wellheadX: 50, marketAllocations: { west: 0, east: 0 } },
+    );
+    const t0: GameState = {
+      ...noDepotBase,
+      wells: [
+        {
+          ...noDepotBase.wells[0],
+          path: [{ x: 50, y: 18 }, noDepotBase.wells[0].path[1]],
+          flowContribution: 12,
+        },
+      ],
+    };
+
+    // Advance 8s without building a depot or assigning exchange trucks:
+    // lava cannot silently enter non-existent depot and 10s flood timer advances cleanly
+    const floodedCheck = updateSimulation(8, t0);
+    expect(floodedCheck.plant.storageTankTH).toBe(0);
+    expect(floodedCheck.plant.rovers[0].cargoTH).toBe(0);
+    expect(floodedCheck.plant.wellheadBufferTH).toBeGreaterThan(0);
+    expect(floodedCheck.plant.wellheadFloodTimerSec).toBeGreaterThan(0);
+
+    // Once Depot is built at x=36 (storageCapacityTH 500), depot-duty hauler waits until FULL (80 TH)
+    // before driving from x=50 to x=36
+    const withDepot: GameState = {
+      ...floodedCheck,
+      storageCapacity: 500,
+      plant: {
+        ...floodedCheck.plant,
+        depotLevel: 1,
+        depotX: 36,
+        storageCapacityTH: 500,
+      },
+    };
+    const partialLoad = updateSimulation(0.1, withDepot);
+    if (partialLoad.plant.rovers[0].cargoTH < 80 - 1e-6) {
+      expect(partialLoad.plant.rovers[0].state).toBe('idle');
+      expect(partialLoad.plant.rovers[0].x).toBe(50);
+    }
+
+    const afterFull = updateSimulation(10, partialLoad);
+    expect(
+      afterFull.plant.storageTankTH > 0 || afterFull.plant.rovers[0].state === 'to_depot_store',
+    ).toBe(true);
   });
 
   it('fills one vehicle rapidly at the wellhead spout (~0.5s) while queueing the next vehicle cleanly', () => {

@@ -92,11 +92,11 @@ export function loadSession(
       : (rawDuration ?? targetDuration);
 
     const initialDepotLevel =
-      typeof raw.depotLevel === 'number' && raw.depotLevel >= 1
+      typeof raw.depotLevel === 'number' && raw.depotLevel >= 0
         ? Math.floor(raw.depotLevel)
-        : typeof raw.plant?.depotLevel === 'number' && raw.plant.depotLevel >= 1
+        : typeof raw.plant?.depotLevel === 'number' && raw.plant.depotLevel >= 0
           ? Math.floor(raw.plant.depotLevel)
-          : 1;
+          : defaults.depotLevel;
     const initialRoverLevel =
       typeof raw.roverCapacityLevel === 'number' && raw.roverCapacityLevel >= 1
         ? Math.floor(raw.roverCapacityLevel)
@@ -120,7 +120,8 @@ export function loadSession(
     const initialPlant = createInitialPlantChainState({
       pipeType: raw.pipeType ?? 'basic',
       networkLength: raw.networkLength ?? 0,
-      storageCapacityTH: raw.storageCapacity ?? defaults.storageCapacity,
+      storageCapacityTH:
+        typeof raw.storageCapacity === 'number' ? raw.storageCapacity : defaults.storageCapacity,
       wellheadCapacityTH:
         typeof raw.plant?.wellheadCapacityTH === 'number' && raw.plant.wellheadCapacityTH > 0
           ? raw.plant.wellheadCapacityTH
@@ -161,7 +162,7 @@ export function loadSession(
             ? { roundTimeRemainingSeconds: migratedPlantRemainingSeconds }
             : {}),
           depotLevel:
-            typeof raw.plant.depotLevel === 'number' && raw.plant.depotLevel >= 1
+            typeof raw.plant.depotLevel === 'number' && raw.plant.depotLevel >= 0
               ? Math.floor(raw.plant.depotLevel)
               : initialPlant.depotLevel,
           roverCapacityLevel:
@@ -319,6 +320,11 @@ export function loadSession(
       totalCampaignProfit: raw.totalCampaignProfit ?? 0,
       careerRevenue: raw.careerRevenue ?? 0,
       roundHistory: Array.isArray(raw.roundHistory) ? raw.roundHistory : [],
+      campaignSeed: typeof raw.campaignSeed === 'number' ? raw.campaignSeed : (raw.seed ?? defaults.seed),
+      drilledFieldHistory:
+        raw.drilledFieldHistory && typeof raw.drilledFieldHistory === 'object'
+          ? raw.drilledFieldHistory
+          : {},
       powerGeneratedMWh: raw.powerGeneratedMWh ?? 0,
     } as RoundSession;
   } catch {

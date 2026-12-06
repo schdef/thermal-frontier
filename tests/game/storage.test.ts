@@ -119,7 +119,7 @@ describe('local round persistence (SaveSystem)', () => {
     const loaded = loadSession(storage);
 
     expect(loaded).toBeDefined();
-    expect(loaded?.plant.depotLevel).toBe(1);
+    expect(loaded?.plant.depotLevel).toBe(0);
     expect(loaded?.plant.roverCapacityLevel).toBe(1);
     expect(loaded?.plant.dispatchPolicy).toBe('auto');
     expect(loaded?.plant.markets.west.side).toBe('west');
@@ -127,13 +127,13 @@ describe('local round persistence (SaveSystem)', () => {
     expect(loaded?.plant.rovers).toHaveLength(1);
     expect(loaded?.plant.rovers[0].duty).toBe('depot');
     expect(loaded?.plant.scanCars).toEqual([]);
-    expect(loaded?.plant.depotX).toBe(50);
+    expect(loaded?.plant.depotX).toBe(36);
     expect(loaded?.plant.wellheadBufferTH).toBe(0);
     expect(loaded?.plant.wellheadCapacityTH).toBe(120);
     expect(loaded?.plant.wellheadX).toBe(50);
     expect(loaded?.plant.marketAllocations).toEqual({ west: 0, east: 0 });
     expect(loaded?.plant.overflowTH).toBe(0);
-    expect(loaded?.depotLevel).toBe(1);
+    expect(loaded?.depotLevel).toBe(0);
     expect(loaded?.roverCapacityLevel).toBe(1);
     expect(loaded?.rovers).toHaveLength(1);
     expect(loaded?.marketAllocations).toEqual({ west: 0, east: 0 });

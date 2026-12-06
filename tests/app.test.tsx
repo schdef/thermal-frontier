@@ -36,7 +36,7 @@ describe('Thermal Frontier game shell', () => {
     const markup = renderToStaticMarkup(<App initialPhase="auction" />);
 
     expect(markup).toContain('aria-label="Menu"');
-    expect(markup).toContain('$1,000');
+    expect(markup).toContain('€1,000');
     expect(markup).toContain('tf-hud-menu-popover');
     expect(markup).toContain('hidden=""');
     expect(markup).toContain('Thermal Frontier · Zephyr-7');
@@ -63,5 +63,17 @@ describe('Thermal Frontier game shell', () => {
     expect(markup).toContain('+1k');
     expect(markup).not.toContain('+1 Mio');
     expect(markup).toContain('130 TH, 21 u/s');
+  });
+
+  test('supports German (de) language with € currency across Planet Select and Land Auction', () => {
+    localStorage.setItem('thermal-frontier-lang', 'de');
+    const planetMarkup = renderToStaticMarkup(<App initialPhase="planet" />);
+    expect(planetMarkup).toContain('Runde starten ▶');
+    expect(planetMarkup).toContain('€1.000');
+
+    const auctionMarkup = renderToStaticMarkup(<App initialPhase="auction" />);
+    expect(auctionMarkup).toContain('Landauktion (24 Sektoren)');
+    expect(auctionMarkup).toContain('Guthaben');
+    expect(auctionMarkup).toContain('Aktuelles Gebot');
   });
 });

@@ -20,17 +20,28 @@ describe('PlanetSystem and 6-parcel generation', () => {
     expect(getPlanetConfig('unknown-id').id).toBe('zephyr-7');
   });
 
-  it('generates six deterministic parcels from a planet config and seed', () => {
+  it('generates 24 deterministic parcels on a 6x4 spatial map with connected thermal belts', () => {
     const first = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
     const second = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
 
-    expect(first).toHaveLength(6);
+    expect(first).toHaveLength(24);
     expect(first).toEqual(second);
-    expect(new Set(first.map((parcel) => parcel.id)).size).toBe(6);
+    expect(new Set(first.map((parcel) => parcel.id)).size).toBe(24);
     expect(first.every((parcel) => parcel.planetId === 'zephyr-7')).toBe(true);
     expect(first.every((parcel) => parcel.reservoirs.length >= 4 && parcel.reservoirs.length <= 8)).toBe(true);
     expect(first.every((parcel) => (parcel.faults?.length ?? 0) >= 1)).toBe(true);
     expect(first.every((parcel) => parcel.surfaceFeatures !== undefined)).toBe(true);
+    expect(first[0].mapPosition).toEqual({ col: 0, row: 0, cellIndex: 0 });
+    expect(first[23].mapPosition).toEqual({ col: 5, row: 3, cellIndex: 23 });
+
+    // Connected thermal belt correlation: belt hotspots average more reservoirs than cool basins
+    const highBelt = first.filter((p) => (p.thermalBeltScore ?? 0) >= 0.6);
+    const lowBelt = first.filter((p) => (p.thermalBeltScore ?? 0) < 0.45);
+    expect(highBelt.length).toBeGreaterThan(0);
+    expect(lowBelt.length).toBeGreaterThan(0);
+    const avgHigh = highBelt.reduce((s, p) => s + p.reservoirs.length, 0) / highBelt.length;
+    const avgLow = lowBelt.reduce((s, p) => s + p.reservoirs.length, 0) / lowBelt.length;
+    expect(avgHigh).toBeGreaterThanOrEqual(avgLow);
   });
 
   it('generates 4-8 randomly placed lava reservoirs per parcel with mixed smaller and larger sizes', () => {
@@ -64,7 +75,7 @@ describe('PlanetSystem and 6-parcel generation', () => {
   it('keeps compatibility wrapper deterministic and changes layout with seed', () => {
     const legacy = generateCaldera7Parcels(42);
     const planetParcels = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
-    expect(legacy).toHaveLength(6);
+    expect(legacy).toHaveLength(24);
     expect(legacy[0].reservoirs).toHaveLength(planetParcels[0].reservoirs.length);
     expect(legacy[0].biome).toBe(planetParcels[0].biome);
     expect(generateCaldera7Parcels(42)).not.toEqual(generateCaldera7Parcels(43));

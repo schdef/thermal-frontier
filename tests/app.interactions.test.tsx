@@ -42,7 +42,7 @@ describe('playable round controls', () => {
 
     expect(
       Array.from(container.querySelectorAll('button')).some((button) =>
-        button.textContent?.includes('Scan Car ($35)'),
+        button.textContent?.includes('Scan Car (€150)'),
       ),
     ).toBe(false);
     expect(container.textContent).toContain('Choose land before you build anything.');
@@ -81,7 +81,7 @@ describe('playable round controls', () => {
     // Place strong bid above rival max valuations, then let 60s countdown resolve
     for (let step = 0; step < 7; step += 1) {
       const incBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('+$100'),
+        b.textContent?.includes('+€100'),
       ) as HTMLButtonElement | undefined;
       if (!incBtn || incBtn.disabled) break;
       await act(async () => incBtn.click());
@@ -93,7 +93,7 @@ describe('playable round controls', () => {
     await act(async () => placeBid.click());
 
     await act(async () => {
-      vi.advanceTimersByTime(62_000);
+      vi.advanceTimersByTime(68_000);
     });
 
     // Post-win Auction screen stays visible showing all 4 secured badges, locked bidding, and Start Live Ops CTA
@@ -109,7 +109,7 @@ describe('playable round controls', () => {
     expect(container.textContent).toContain('Live Geothermal Operations');
     expect(
       Array.from(container.querySelectorAll('button')).some((b) =>
-        b.textContent?.includes('Scan Car ($35)'),
+        b.textContent?.includes('Scan Car (€150)'),
       ),
     ).toBe(true);
     expect(container.querySelector('.tf-live-world-svg')).toBeTruthy();
@@ -134,13 +134,13 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App initialPhase="auction" />));
     await act(async () => {
-      vi.advanceTimersByTime(62_000);
+      vi.advanceTimersByTime(72_000);
     });
 
     expect(container.textContent).toContain('Retry Auction');
     expect(
       Array.from(container.querySelectorAll('button')).some((b) =>
-        b.textContent?.includes('Scan Car ($35)'),
+        b.textContent?.includes('Scan Car (€150)'),
       ),
     ).toBe(false);
 
@@ -165,47 +165,46 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App />));
 
-    // 1. Deploy patrolling Scan Car ($35 -> $965), Stop Patrol removes it, restarting Patrol costs $35 again ($930)
-    const patrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Patrol ($35)',
+    // 1. No Patrol buttons exist, toolbar is 1 swimlane, Depot is unbuilt initially, and Scan Car costs €150
+    expect(
+      Array.from(container.querySelectorAll('button')).some((b) =>
+        b.textContent?.includes('Patrol'),
+      ),
+    ).toBe(false);
+    expect(container.querySelectorAll('.tf-ops-toolbar .tf-dock-row')).toHaveLength(1);
+    expect(container.querySelector('.tf-thermal-depot-silo')).toBeNull();
+    expect(container.textContent).toContain('Build Depot (€90)');
+
+    const scanBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('Scan Car (€150)'),
     ) as HTMLButtonElement;
-    expect(patrolBtn).toBeTruthy();
-    await act(async () => patrolBtn.click());
-    expect(container.textContent).toContain('$965');
+    expect(scanBtn).toBeTruthy();
+    await act(async () => scanBtn.click());
+    const scanPad = container.querySelector('[data-pad-x="50"]') as Element;
+    expect(scanPad).toBeTruthy();
+    await act(async () => {
+      scanPad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('€850');
     expect(container.querySelector('.tf-surface-scan-car')).toBeTruthy();
+    expect(['driving', 'scanning']).toContain(loadSession()?.scanCars?.[0]?.state);
 
-    const stopPatrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.includes('Stop Patrol'),
-    ) as HTMLButtonElement;
-    expect(stopPatrolBtn).toBeTruthy();
-    await act(async () => stopPatrolBtn.click());
-    expect(loadSession()?.scanCars).toHaveLength(0);
-    expect(container.querySelector('.tf-surface-scan-car')).toBeNull();
-
-    const paidPatrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Patrol ($35)',
-    ) as HTMLButtonElement;
-    expect(paidPatrolBtn).toBeTruthy();
-    await act(async () => paidPatrolBtn.click());
-    expect(container.textContent).toContain('$930');
-    expect(loadSession()?.scanCars?.[0]?.state).toBe('patrolling');
-
-    // 2. Upgrade Drill Speed Mk II ($80 -> $850)
+    // 2. Upgrade Drill Speed Mk II (€80 -> €770)
     const drillUpgradeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Drill Mk II ($80)'),
+      b.textContent?.includes('Drill Mk II (€80)'),
     ) as HTMLButtonElement;
     expect(drillUpgradeBtn).toBeTruthy();
     await act(async () => drillUpgradeBtn.click());
-    expect(container.textContent).toContain('$850');
-    expect(container.textContent).toContain('Drill Mk III ($160)');
+    expect(container.textContent).toContain('€770');
+    expect(container.textContent).toContain('Drill Mk III (€160)');
 
-    // 3. Buy second Transport vehicle (🚚 + Transport ($75) -> $775)
+    // 3. Buy second Transport vehicle (🚚 + Transport (€75) -> €695)
     const buyTransportBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('+ Transport ($75)'),
+      b.textContent?.includes('+ Transport (€75)'),
     ) as HTMLButtonElement;
     expect(buyTransportBtn).toBeTruthy();
     await act(async () => buyTransportBtn.click());
-    expect(container.textContent).toContain('$775');
+    expect(container.textContent).toContain('€695');
     expect(container.querySelectorAll('.tf-surface-rover').length).toBe(2);
     expect(container.textContent).toContain('🏠 Depot Fallback: 2');
 
@@ -275,18 +274,28 @@ describe('playable round controls', () => {
         ?.textContent,
     ).toBe('0');
 
-    // 5. Upgrade Rover Capacity ($95 -> $680) & Depot Capacity ($90 -> $590)
+    // 5. Upgrade Rover Capacity (€95 -> €600), Build Depot (€90 -> €510), then Upgrade Depot (€140 -> €370)
     const roverUpBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Rover+ ($95)'),
+      b.textContent?.includes('Rover+ (€95)'),
     ) as HTMLButtonElement;
     await act(async () => roverUpBtn.click());
-    expect(container.textContent).toContain('$680');
+    expect(container.textContent).toContain('€600');
+
+    const buildDepotBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Build Depot (€90)'),
+    ) as HTMLButtonElement;
+    expect(buildDepotBtn).toBeTruthy();
+    await act(async () => buildDepotBtn.click());
+    expect(container.textContent).toContain('€510');
+    expect(container.textContent).toContain('0/500');
+    expect(container.querySelector('.tf-thermal-depot-silo')).toBeTruthy();
 
     const depotUpBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Depot+ ($90)'),
+      b.textContent?.includes('Depot+ (€140)'),
     ) as HTMLButtonElement;
+    expect(depotUpBtn).toBeTruthy();
     await act(async () => depotUpBtn.click());
-    expect(container.textContent).toContain('$590');
+    expect(container.textContent).toContain('€370');
     expect(container.textContent).toContain('0/900');
 
     // 6. Switch dispatch policy to West
@@ -440,7 +449,7 @@ describe('playable round controls', () => {
     expect(plusBtn).toBeTruthy();
     await act(async () => plusBtn.click());
 
-    expect(container.textContent).toContain('$2,000');
+    expect(container.textContent).toContain('€2,000');
     expect(loadSession()?.cash).toBe(2_000);
 
     const finishBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -471,15 +480,26 @@ describe('playable round controls', () => {
 
     await act(async () => root.render(<App />));
 
-    const patrolBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Patrol ($35)',
+    const scanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Scan Car (€150)'),
     ) as HTMLButtonElement;
-    expect(patrolBtn).toBeTruthy();
-    await act(async () => patrolBtn.click());
-
-    // Let patrolling scan car sweep back and forth enough for repeated sweeps on targets
+    expect(scanBtn).toBeTruthy();
+    await act(async () => scanBtn.click());
+    const targetPad = container.querySelector('[data-pad-x="50"]') as Element;
+    expect(targetPad).toBeTruthy();
     await act(async () => {
-      vi.advanceTimersByTime(16_000);
+      targetPad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+
+    // Dispatch a second targeted scan on the same target zone so sweeps overlap without duplicate pins
+    await act(async () => scanBtn.click());
+    await act(async () => {
+      targetPad.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+
+    // Let targeted scan cars complete their sweeps
+    await act(async () => {
+      vi.advanceTimersByTime(18_000);
     });
 
     const saved = loadSession();
@@ -524,9 +544,9 @@ describe('playable round controls', () => {
     expect(loadSession()?.cash).toBe(1_000);
     expect(loadSession()?.plant.rigX).toBe(50);
 
-    // Click Move Rig ($250), then West Pad -> charges $250 and relocates rig to X=24
+    // Click Move Rig (€250), then West Pad -> charges €250 and relocates rig to X=24
     const moveRigBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Move Rig ($250)'),
+      b.textContent?.includes('Move Rig (€250)'),
     ) as HTMLButtonElement;
     expect(moveRigBtn).toBeTruthy();
     await act(async () => moveRigBtn.click());
@@ -537,7 +557,31 @@ describe('playable round controls', () => {
     expect(loadSession()?.cash).toBe(750);
     expect(loadSession()?.plant.rigX).toBe(24);
     expect(loadSession()?.drillPath[0].x).toBe(24);
-    expect(container.textContent).toContain('$750');
+    expect(container.textContent).toContain('€750');
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('switches live UI between English and German via DE/EN language toggle', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App initialPhase="auction" />));
+    expect(container.textContent).toContain('Land Auction (24 Sectors)');
+    expect(container.textContent).toContain('Credits');
+
+    const deBtn = Array.from(container.querySelectorAll('button.tf-lang-btn')).find(
+      (b) => b.textContent?.trim() === 'DE',
+    ) as HTMLButtonElement;
+    expect(deBtn).toBeTruthy();
+    await act(async () => deBtn.click());
+
+    expect(container.textContent).toContain('Landauktion (24 Sektoren)');
+    expect(container.textContent).toContain('Guthaben');
+    expect(container.textContent).toContain('Aktuelles Gebot');
+    expect(localStorage.getItem('thermal-frontier-lang')).toBe('de');
 
     await act(async () => root.unmount());
     container.remove();

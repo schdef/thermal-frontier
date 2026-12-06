@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useI18n } from '../i18n/I18nContext';
 import type { ResourceValue } from '../ui/types';
 
 export interface ResourceBarProps {
@@ -38,6 +39,7 @@ export function ResourceBar({
   onNewGame,
 }: ResourceBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const { lang, setLang, t } = useI18n();
   const menuId = useId();
   const barRef = useRef<HTMLElement | null>(null);
 
@@ -65,7 +67,10 @@ export function ResourceBar({
     };
   }, [menuOpen]);
 
-  const creditsResources = resources.filter((r) => r.label.toLowerCase() === 'credits');
+  const creditsResources = resources.filter((r) => {
+    const key = r.label.toLowerCase();
+    return key === 'credits' || key === 'guthaben';
+  });
   const visibleResources =
     creditsResources.length > 0
       ? [...creditsResources, ...(statusPills ?? [])]
@@ -75,7 +80,11 @@ export function ResourceBar({
     (r) => !visibleResources.some((v) => v.label === r.label && v.value === r.value),
   );
   const detectedRound =
-    roundLabel ?? resources.find((r) => r.label.toLowerCase() === 'round')?.value;
+    roundLabel ??
+    resources.find((r) => {
+      const key = r.label.toLowerCase();
+      return key === 'round' || key === 'runde';
+    })?.value;
 
   return (
     <header className="tf-resource-bar tf-hud-bar" ref={barRef}>
@@ -83,13 +92,33 @@ export function ResourceBar({
         <button
           type="button"
           className={`tf-menu-toggle ${menuOpen ? 'is-open' : ''}`}
-          aria-label="Menu"
+          aria-label={t.common.menu}
           aria-expanded={menuOpen}
           aria-controls={menuId}
           onClick={() => setMenuOpen((prev) => !prev)}
         >
           ☰
         </button>
+        <div className="tf-lang-switch" role="group" aria-label={t.common.language}>
+          <button
+            type="button"
+            className={`tf-lang-btn ${lang === 'de' ? 'is-active' : ''}`}
+            onClick={() => setLang('de')}
+            aria-pressed={lang === 'de'}
+            title="Deutsch"
+          >
+            DE
+          </button>
+          <button
+            type="button"
+            className={`tf-lang-btn ${lang === 'en' ? 'is-active' : ''}`}
+            onClick={() => setLang('en')}
+            aria-pressed={lang === 'en'}
+            title="English"
+          >
+            EN
+          </button>
+        </div>
       </div>
 
       <div className="tf-resource-list" aria-label="Current resources">
@@ -125,7 +154,9 @@ export function ResourceBar({
             </span>
           </div>
           {detectedRound && (
-            <span className="tf-pill tf-menu-round-pill">Round {detectedRound}</span>
+            <span className="tf-pill tf-menu-round-pill">
+              {t.common.round} {detectedRound}
+            </span>
           )}
         </div>
 
@@ -165,7 +196,7 @@ export function ResourceBar({
                 }}
                 aria-label="Open company ledger"
               >
-                📒 Ledger
+                📒 {lang === 'de' ? 'Kontoauszug' : 'Ledger'}
               </button>
             )}
             {onNewGame && (
@@ -177,7 +208,7 @@ export function ResourceBar({
                   setMenuOpen(false);
                 }}
               >
-                New Game
+                {t.report.newCampaignButton}
               </button>
             )}
             {actions}

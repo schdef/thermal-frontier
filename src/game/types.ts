@@ -1,6 +1,7 @@
 import type {
   AuctionState,
   BidderId,
+  DrilledFieldHistoryEntry,
   EchoScanRecord,
   MarketExchangeHub,
   Parcel,
@@ -194,6 +195,8 @@ export interface GameState {
   totalCampaignProfit: number;
   careerRevenue: number;
   roundHistory: RoundSummary[];
+  campaignSeed?: number;
+  drilledFieldHistory?: Record<number, DrilledFieldHistoryEntry>;
   notice: string;
 }
 

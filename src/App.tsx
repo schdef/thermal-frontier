@@ -28,7 +28,6 @@ import {
   settleSession,
   startLiveWellDrilling,
   startNewGame,
-  stopScanCarPatrol,
   submitBid,
   tickSession,
   toggleDrillSnapToLayer,
@@ -45,15 +44,12 @@ import {
   loadSession,
   saveSession,
 } from './game/storage';
+import { LanguageProvider, useI18n } from './i18n/I18nContext';
+import { estimateParcelCreditPotential } from './simulation/generation';
 import { getAvailableCash, getCommittedAmount } from './simulation/auction';
 import { SIMULATION_DEFAULTS } from './simulation/constants';
 import type { RivalCompany } from './simulation/types';
 import type { Parcel as UiParcel, ResourceValue } from './ui/types';
-
-const money = (amount: number) =>
-  amount < 0
-    ? `−$${Math.abs(Math.round(amount)).toLocaleString()}`
-    : `$${Math.round(amount).toLocaleString()}`;
 
 export interface AppProps {
   initialPhase?: RoundPhase;
@@ -62,9 +58,10 @@ export interface AppProps {
 function formatBidderLabel(
   bidderId: string | null | undefined,
   rivals: Array<{ id: string; name: string }> = [],
+  playerLabel = 'You',
 ): string {
   if (!bidderId) return '—';
-  if (bidderId === 'player') return 'You';
+  if (bidderId === 'player') return playerLabel;
   const rival = rivals.find((r) => r.id === bidderId);
   return rival ? rival.name.split(' ')[0] : 'Rival';
 }
@@ -78,7 +75,9 @@ function isLiveOpsPhase(phase: RoundPhase): boolean {
   );
 }
 
-function App({ initialPhase }: AppProps) {
+function AppInner({ initialPhase }: AppProps) {
+  const { lang, money, t } = useI18n();
+  const isDe = lang === 'de';
   const [hasSave, setHasSave] = useState<boolean>(() => hasSavedSession());
   const [session, setSession] = useState<RoundSession>(() => {
     const saved = loadSession();
@@ -191,6 +190,7 @@ function App({ initialPhase }: AppProps) {
       const bidder = formatBidderLabel(
         auc?.winnerId ?? auc?.highBidder,
         (auc?.rivals as Array<{ id: string; name: string }> | undefined) ?? [],
+        t.common.player,
       );
       const timeLeftSeconds = Math.ceil(auc?.timeRemainingSeconds ?? 0);
 
@@ -222,13 +222,13 @@ function App({ initialPhase }: AppProps) {
   const resources = useMemo<ResourceValue[]>(() => {
     return [
       {
-        label: 'Credits',
+        label: t.common.credits,
         value: money(session.cash),
         tone: 'signal',
         icon: '◈',
       },
       {
-        label: 'Storage',
+        label: isDe ? 'Lager' : 'Storage',
         value: `${Math.round(session.plant.storageTankTH ?? session.storageTherm)} TH`,
         tone: 'ember',
         icon: 'ϟ',
@@ -240,18 +240,22 @@ function App({ initialPhase }: AppProps) {
         icon: '⚡',
       },
       {
-        label: 'Round',
+        label: t.common.round,
         value: `0${session.campaignRound}`,
         tone: 'neutral',
         icon: '◷',
       },
     ];
   }, [
+    isDe,
+    money,
     session.campaignRound,
     session.cash,
     session.plant.storageTankTH,
     session.powerGeneratedMWh,
     session.storageTherm,
+    t.common.credits,
+    t.common.round,
   ]);
 
   const allAuctionsEndedWithoutParcel =
@@ -330,42 +334,42 @@ function App({ initialPhase }: AppProps) {
     if (!activeSettlement) return [];
     return [
       {
-        label: 'Electricity revenue',
+        label: isDe ? 'Stromeinnahmen' : 'Electricity revenue',
         value: money(activeSettlement.revenue),
         tone: 'positive' as const,
       },
       {
-        label: 'Land rights',
+        label: isDe ? 'Landrechte' : 'Land rights',
         value: `−${money(activeSettlement.costs.land)}`,
         tone: 'negative' as const,
       },
       {
-        label: 'Surveys',
+        label: isDe ? 'Scans & Erkundung' : 'Surveys',
         value: `−${money(activeSettlement.costs.survey)}`,
         tone: 'negative' as const,
       },
       {
-        label: 'Drilling',
+        label: isDe ? 'Bohrungen' : 'Drilling',
         value: `−${money(activeSettlement.costs.drilling)}`,
         tone: 'negative' as const,
       },
       {
-        label: 'Pipes',
+        label: isDe ? 'Leitungen' : 'Pipes',
         value: `−${money(activeSettlement.costs.pipes)}`,
         tone: 'negative' as const,
       },
       {
-        label: 'Upgrades',
+        label: isDe ? 'Ausbau / Flotte' : 'Upgrades',
         value: `−${money(activeSettlement.costs.upgrades)}`,
         tone: 'negative' as const,
       },
       {
-        label: 'Operations',
+        label: isDe ? 'Betrieb & Strafen' : 'Operations',
         value: `−${money(activeSettlement.costs.operating)}`,
         tone: 'negative' as const,
       },
       {
-        label: 'Net profit',
+        label: isDe ? 'Nettoergebnis' : 'Net profit',
         value: money(activeSettlement.profit),
         tone:
           activeSettlement.profit >= 0
@@ -373,7 +377,7 @@ function App({ initialPhase }: AppProps) {
             : ('negative' as const),
       },
     ];
-  }, [activeSettlement]);
+  }, [activeSettlement, isDe, money]);
 
   let workspace: ReactNode;
 
@@ -466,11 +470,8 @@ function App({ initialPhase }: AppProps) {
             ? session.drillPath
             : [{ ...SIMULATION_DEFAULTS.wellHeadStartPoint }]
         }
-        onDispatchScanCar={(targetX, patrol) =>
-          setSession((current) => dispatchScanCar(current, targetX, patrol))
-        }
-        onStopScanCarPatrol={() =>
-          setSession((current) => stopScanCarPatrol(current))
+        onDispatchScanCar={(targetX) =>
+          setSession((current) => dispatchScanCar(current, targetX))
         }
         onToggleSnap={() =>
           setSession((current) => toggleDrillSnapToLayer(current))
@@ -532,6 +533,15 @@ function App({ initialPhase }: AppProps) {
         telemetry={session.plantTelemetry}
         mineralsDiscovered={mineralsCount}
         groundStabilityScore={reportSettlement.depletion.stableGroundRemainingPercent}
+        drilledLavaFields={activeParcel?.reservoirs.length}
+        drilledCreditPotential={
+          activeParcel
+            ? Math.max(
+                estimateParcelCreditPotential(activeParcel),
+                Math.round(reportSettlement.revenue),
+              )
+            : undefined
+        }
         onContinue={() =>
           setSession((current) => advanceToNextRound(current))
         }
@@ -573,9 +583,9 @@ function App({ initialPhase }: AppProps) {
                   onClick={() =>
                     setSession((curr) => ({ ...curr, phase: 'planet' }))
                   }
-                  title="Planet Orbit"
+                  title={isDe ? 'Planeten-Orbit' : 'Planet Orbit'}
                 >
-                  🪐 Planet Orbit
+                  🪐 {isDe ? 'Planet wechseln' : 'Planet Orbit'}
                 </button>
               )}
               <button
@@ -583,14 +593,16 @@ function App({ initialPhase }: AppProps) {
                 className="tf-btn tf-btn--quiet tf-menu-action-btn"
                 onClick={handleResetGame}
               >
-                Reset
+                {isDe ? 'Zurücksetzen' : 'Reset'}
               </button>
             </>
           }
           onOpenLedger={() =>
             setSession((current) => ({
               ...current,
-              notice: `Ledger: ${current.ledger.length} entries · Balance ${money(current.cash)}.`,
+              notice: isDe
+                ? `Kontoauszug: ${current.ledger.length} Buchungen · Guthaben ${money(current.cash)}.`
+                : `Ledger: ${current.ledger.length} entries · Balance ${money(current.cash)}.`,
             }))
           }
         />
@@ -608,7 +620,7 @@ function App({ initialPhase }: AppProps) {
             }}
             onClick={() => setSession((curr) => retryAuction(curr))}
           >
-            Retry Auction
+            {isDe ? 'Auktion neu starten' : 'Retry Auction'}
           </button>
         )}
         <NextActionCard phase={session.phase} notice={session.notice} />
@@ -620,6 +632,14 @@ function App({ initialPhase }: AppProps) {
         {session.notice}
       </span>
     </main>
+  );
+}
+
+function App(props: AppProps) {
+  return (
+    <LanguageProvider>
+      <AppInner {...props} />
+    </LanguageProvider>
   );
 }
 

@@ -407,7 +407,7 @@ export function SurfaceSurveyScreen({
           id: 'rover',
           name: 'Rover Scan',
           description: '2D surface radar sweep',
-          cost: `$${scanCost}`,
+          cost: `€${scanCost}`,
           reveal: 'Surface features',
           icon: '📡',
         };

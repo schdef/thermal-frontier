@@ -149,7 +149,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
   });
 
   it('Step 3: LiveOperationScreen renders widescreen 180x94 world, clear drill-head sign, exit vat, Turmoil wheels, and bottom-to-top lava fill', () => {
-    const basePlant = createInitialPlantChainState();
+    const basePlant = createInitialPlantChainState({ depotLevel: 1 });
     basePlant.storageTankTH = 180;
     basePlant.wellheadBufferTH = 42;
     basePlant.scanCars = [
@@ -271,15 +271,18 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     }
 
     // Turmoil-style left/right Exchange Vehicle Allocation Wheels (redundant top-bar Routes menu removed)
-    expect(markup).toContain('Scan Car ($35) [1]');
-    expect(markup).toContain('⏹ Stop Patrol');
-    expect(markup).toContain('Move Rig ($250)');
-    expect(markup).toContain('🚚 + Transport ($75)');
+    expect(markup).toContain('Scan Car (€150) [1]');
+    expect(markup).not.toContain('Stop Patrol');
+    expect(markup).not.toContain('Patrol (€');
+    expect(markup).toContain('tf-ops-swimlane');
+    expect(markup).toContain('scale(1.18)');
+    expect(markup).toContain('Move Rig (€250)');
+    expect(markup).toContain('🚚 + Transport (€75)');
     expect(markup).toContain('Snap');
     expect(markup).toContain('Undo');
     expect(markup).toContain('Clear');
-    expect(markup).toContain('Drill ($0)');
-    expect(markup).toContain('⚡ Drill Mk II ($80)');
+    expect(markup).toContain('Drill (€0)');
+    expect(markup).toContain('⚡ Drill Mk II (€80)');
     expect(markup).not.toContain('tf-wheel-control--west');
     expect(markup).not.toContain('tf-wheel-control--east');
     expect(markup).toContain('tf-svg-wheel--west');
@@ -293,9 +296,9 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(markup).toContain('← West');
     expect(markup).toContain('East →');
     expect(markup).toContain('Hold');
-    expect(markup).toContain('🚚 Rover+ ($95)');
+    expect(markup).toContain('🚚 Rover+ (€95)');
     expect(markup).toContain('Pressurized cargo bay &amp; boosted drive (130 TH, 21 u/s)');
-    expect(markup).toContain('🛢 Depot+ ($90)');
+    expect(markup).toContain('🛢 Depot+ (€140)');
     expect(markup).toContain('+1k');
     expect(markup).toContain('10:00');
     expect(markup).toContain('tf-ops-toolbar');
@@ -375,9 +378,9 @@ describe('4-Step UI & Screen Experience Specifications', () => {
           stableGroundRemainingPercent: 71,
         }}
         lines={[
-          { label: 'Gross revenue', value: '$3,200', tone: 'positive' },
-          { label: 'Total costs', value: '−$720', tone: 'negative' },
-          { label: 'Net profit', value: '+$2,480', tone: 'positive' },
+          { label: 'Gross revenue', value: '€3,200', tone: 'positive' },
+          { label: 'Total costs', value: '−€720', tone: 'negative' },
+          { label: 'Net profit', value: '+€2,480', tone: 'positive' },
         ]}
         onContinue={() => undefined}
       />,
@@ -386,7 +389,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(positiveMarkup).toContain('Round Report');
     expect(positiveMarkup).toContain('Your performance this round');
     expect(positiveMarkup).toContain('Total Profit');
-    expect(positiveMarkup).toContain('+$2,480');
+    expect(positiveMarkup).toContain('+€2,480');
     expect(positiveMarkup).toContain('+24%');
     expect(positiveMarkup).toContain('Resource Depletion');
     expect(positiveMarkup).toContain('Thermal Energy');
@@ -409,12 +412,12 @@ describe('4-Step UI & Screen Experience Specifications', () => {
           stableGroundDepletionPercent: 5,
           stableGroundRemainingPercent: 95,
         }}
-        lines={[{ label: 'Net profit', value: '−$450', tone: 'negative' }]}
+        lines={[{ label: 'Net profit', value: '−€450', tone: 'negative' }]}
         onContinue={() => undefined}
       />,
     );
 
-    expect(lossMarkup).toContain('−$450');
+    expect(lossMarkup).toContain('−€450');
     expect(lossMarkup).toContain('-18%');
     expect(lossMarkup).toContain('is-negative');
   });
@@ -453,14 +456,14 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       (b) => b.textContent?.trim() === '+1k',
     ) as HTMLButtonElement;
     const scanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Scan Car ($35)'),
+      b.textContent?.includes('Scan Car (€150)'),
     ) as HTMLButtonElement;
     expect(plusBtn).toBeTruthy();
     expect(scanBtn.disabled).toBe(true);
 
     await act(async () => plusBtn.click());
     expect(scanBtn.disabled).toBe(false);
-    expect(container.textContent).toContain('+$1,000 credits added');
+    expect(container.textContent).toContain('+€1,000 credits added');
 
     // Controlled mode with onAddTestCredits callback
     const spy = vi.fn();
@@ -690,7 +693,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(emptyMarkup).not.toContain('tf-magma-level-fill');
   });
 
-  it('LiveOperationScreen shows Patrol cost/stop states and renders the 10s lava flood clock & pool', () => {
+  it('LiveOperationScreen hides unbuilt depot until constructed, shows Scan Car cost, and renders the 10s lava flood clock & pool', () => {
     const noCarMarkup = renderToStaticMarkup(
       <LiveOperationScreen
         cash={1000}
@@ -702,8 +705,11 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         onFinishRound={() => undefined}
       />,
     );
-    expect(noCarMarkup).toContain('Patrol ($35)');
+    expect(noCarMarkup).toContain('Scan Car (€150)');
+    expect(noCarMarkup).not.toContain('Patrol (€');
     expect(noCarMarkup).not.toContain('Stop Patrol');
+    expect(noCarMarkup).toContain('🛢 Build Depot (€90)');
+    expect(noCarMarkup).not.toContain('tf-thermal-depot-silo');
     expect(noCarMarkup).not.toContain('tf-lava-flood-clock');
 
     const idleCarPlant = createInitialPlantChainState();
@@ -734,8 +740,8 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         onFinishRound={() => undefined}
       />,
     );
-    expect(warningMarkup).toContain('Patrol ($35)');
-    expect(warningMarkup).toContain('Scan Car ($35)');
+    expect(warningMarkup).toContain('Scan Car (€150)');
+    expect(warningMarkup).not.toContain('Patrol (€');
     expect(warningMarkup).not.toContain('tf-surface-scan-car');
     expect(warningMarkup).toContain('tf-lava-flood-clock');
     expect(warningMarkup).toContain('tf-lava-flood-pool');
@@ -748,7 +754,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         id: 'scan-1',
         x: 50,
         targetX: 94,
-        state: 'patrolling',
+        state: 'driving',
         patrolDir: 1,
         scanCooldownSec: 3,
         pulseProgress: 0,
@@ -770,11 +776,12 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         onFinishRound={() => undefined}
       />,
     );
-    expect(floodingMarkup).toContain('⏹ Stop Patrol');
+    expect(floodingMarkup).not.toContain('Stop Patrol');
+    expect(floodingMarkup).toContain('Scan Car (€150) [1]');
     expect(floodingMarkup).toContain('FLOOD!');
     expect(floodingMarkup).toContain('tf-lava-flood-spray');
     expect(floodingMarkup).toContain('Lava flooding at drill hole!');
-    expect(floodingMarkup).toContain('−$8/s minus credits');
+    expect(floodingMarkup).toContain('−€8/s minus credits');
 
     // Multiple active wellheads render individual 10s countdown clocks cleanly
     const multiHolePlant = createInitialPlantChainState();
@@ -842,8 +849,8 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     );
     expect(leftMarkup).toContain('tf-surface-scan-car');
     expect(leftMarkup).toContain('tf-echo-sweep');
-    expect(leftMarkup).toContain('Scan Car ($35) [1]');
-    expect(leftMarkup).toContain('⏹ Stop Patrol');
+    expect(leftMarkup).toContain('Scan Car (€150) [1]');
+    expect(leftMarkup).not.toContain('Stop Patrol');
     expect(leftMarkup).not.toContain('scale(-1, 1)');
 
     // Already-revealed reservoirs hide their stale/jittering echo ping halo
@@ -939,7 +946,139 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       />,
     );
     expect(diamondMarkup).toContain('tf-diamond-cluster');
-    expect(diamondMarkup).toContain('Flawless Diamond Vein (+$2,000)');
+    expect(diamondMarkup).toContain('Flawless Diamond Vein (+€2,000)');
     expect(hiddenPingMarkup).not.toContain('tf-echo-ping--thermal');
+  });
+
+  it('LandAuctionScreen renders 24-sector spatial map, post-round drilled lava field & credit badges, and adjacent hotspot markers', () => {
+    const rawParcels = generateCaldera7Parcels(42).map((p, idx) =>
+      idx === 0
+        ? {
+            ...p,
+            alreadyDrilled: true,
+            previousRoundInfo: {
+              cellIndex: 0,
+              col: 0,
+              row: 0,
+              roundDrilled: 1,
+              drilledBy: 'player' as const,
+              lavaFieldCount: 7,
+              potentialCredits: 2_850,
+              earnedCredits: 2_900,
+            },
+          }
+        : p,
+    );
+    const auctions = createAuctionSet(rawParcels, { playerCash: 1_000, seed: 42 });
+    const uiParcels = rawParcels.map((p, idx) => ({
+      id: p.id,
+      name: p.name ?? `Sector ${idx + 1}`,
+      region: 'Zephyr-7',
+      terrain: 'Basalt',
+      clue: '120°C',
+      temperature: '120°C',
+      depth: '3 fissures',
+      potential: 'High',
+      marketDistance: '15 km',
+      currentBid: auctions[p.id].currentBid,
+      nextBid: auctions[p.id].nextMinimumBid,
+      bidder: 'None',
+      timeLeft: '60s',
+      trend: 'steady' as const,
+    }));
+
+    const markup = renderToStaticMarkup(
+      <LandAuctionScreen
+        parcels={uiParcels}
+        rawParcels={rawParcels}
+        auctions={auctions}
+        budget={1_000}
+        selectedParcelId={rawParcels[0].id}
+        onSelectParcel={() => undefined}
+        onBid={() => undefined}
+        onWithdraw={() => undefined}
+      />,
+    );
+
+    expect(markup).toContain('#24 · F4');
+    expect(markup).toContain('DRILLED R1');
+    expect(markup).toContain('🔥 7 fields');
+    expect(markup).toContain('€2.9k');
+    expect(markup).toContain('Previous R1:');
+    // Neighboring open parcel (B1 / A2 / B2) highlights adjacency to €2.9k drilled field
+    expect(markup).toContain('★ €2.9k');
+  });
+
+  it('LiveOperationScreen shows unsubmerged pipe tip warning when lava drops below pipe and restores lava column when drilled deeper', () => {
+    const parcel = generateCaldera7Parcels(42)[0];
+    const halfRes = {
+      ...parcel.reservoirs[0],
+      initialHeat: 1_000,
+      remainingHeat: 500,
+    };
+    const parcelWithHalf = {
+      ...parcel,
+      reservoirs: [halfRes, ...parcel.reservoirs.slice(1)],
+    };
+    const shallowWell = {
+      id: 'well-shallow',
+      name: 'W-01',
+      parcelId: parcel.id,
+      path: [{ x: halfRes.center.x, y: 18 }, { x: halfRes.center.x, y: halfRes.center.y }],
+      totalLength: 55,
+      maxDepth: 375,
+      cost: 80,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [halfRes.id],
+      flowContribution: halfRes.flowPotential,
+      wellheadTempC: halfRes.temperature,
+      status: 'active' as const,
+      drillProgress01: 1,
+      lavaFillProgress01: 1,
+    };
+
+    const unsubmergedMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={parcelWithHalf}
+        plant={createInitialPlantChainState()}
+        wells={[shallowWell]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(unsubmergedMarkup).not.toContain('tf-lava-column');
+    expect(unsubmergedMarkup).toContain('tf-pipe-above-lava-tip');
+    expect(unsubmergedMarkup).toContain('Pipe above lava level');
+
+    const deepWell = {
+      ...shallowWell,
+      id: 'well-deep',
+      path: [
+        { x: halfRes.center.x, y: 18 },
+        { x: halfRes.center.x, y: Math.min(99, halfRes.center.y + halfRes.radius * 0.72) },
+      ],
+    };
+    const submergedMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={parcelWithHalf}
+        plant={createInitialPlantChainState()}
+        wells={[deepWell]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(submergedMarkup).toContain('tf-lava-column');
+    expect(submergedMarkup).not.toContain('tf-pipe-above-lava-tip');
+    expect(submergedMarkup).not.toContain('Pipe above lava level');
   });
 });

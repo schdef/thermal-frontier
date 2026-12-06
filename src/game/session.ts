@@ -30,7 +30,7 @@ import {
   undoWaypoint,
   validateDrillingPath,
 } from '../simulation/drilling';
-import { generatePlanetParcels } from '../simulation/generation';
+import { estimateParcelCreditPotential, generatePlanetParcels } from '../simulation/generation';
 import { calculateThermMarketValue, DEFAULT_MARKET_PRICE_PER_MWH } from '../simulation/market';
 import type { PipeType } from '../simulation/pipes';
 import { getPlanetConfig } from '../simulation/planets';
@@ -41,6 +41,7 @@ import type {
   AuctionState,
   BidderId,
   DispatchPolicy,
+  DrilledFieldHistoryEntry,
   MarketExchangeSide,
   Parcel,
   PipeTypeId,
@@ -160,7 +161,9 @@ export function createRoundSession(
 ): RoundSession {
   const planet = resolvePlanet(options);
   const startingCash = cash ?? options?.startingBudget ?? planet.startingCash ?? DEFAULT_CASH;
-  const parcels = generatePlanetParcels(planet, seed);
+  const parcels = generatePlanetParcels(planet, seed, SIMULATION_DEFAULTS.parcelCount, {
+    planetSeed: seed,
+  });
   const initialPhase: RoundPhase =
     options?.initialPhase ?? (options?.startAtPlanet ? 'planet' : 'auction');
 
@@ -173,11 +176,15 @@ export function createRoundSession(
   const selectedParcelId = parcels[0]?.id ?? null;
   const initialAuction = selectedParcelId ? auctions[selectedParcelId] : Object.values(auctions)[0];
   const roundDurationSeconds = planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
-  const storageCapacity = options?.storageCapacityTH ?? DEFAULT_STORAGE;
+  const hasExplicitStorage =
+    typeof options?.storageCapacityTH === 'number' && options.storageCapacityTH > 0;
+  const initialDepotLevel = hasExplicitStorage ? 1 : 0;
+  const storageCapacity = hasExplicitStorage ? (options?.storageCapacityTH as number) : 0;
 
   const plant = createInitialPlantChainState({
     pipeType: 'basic',
     networkLength: 0,
+    depotLevel: initialDepotLevel,
     storageCapacityTH: storageCapacity,
     exportCapacityMW: SIMULATION_DEFAULTS.exportCapacityMW,
     marketPricePerMWh: DEFAULT_MARKET_PRICE_PER_MWH,
@@ -256,10 +263,12 @@ export function createRoundSession(
     totalCampaignProfit: options?.totalCampaignProfit ?? 0,
     careerRevenue: 0,
     roundHistory: [],
+    campaignSeed: seed,
+    drilledFieldHistory: {},
     notice:
       initialPhase === 'planet'
         ? `${planet.name} orbit established. Review planetary stats and launch round.`
-        : 'Review the public clues and rival bids across all 6 parcels.',
+        : 'Review the public clues and rival bids across all 24 sectors.',
   };
 }
 
@@ -300,7 +309,7 @@ export function addTestCredits(
     'grant',
     grantAmount,
     nextCash,
-    `Testing grant (+$${grantAmount.toLocaleString('en-US')})`,
+    `Testing grant (+€${grantAmount.toLocaleString('en-US')})`,
     session.elapsedSeconds,
   );
 
@@ -336,7 +345,7 @@ export function addTestCredits(
     ledger,
     auctions: nextAuctions,
     auction: nextAuction,
-    notice: `Testing grant: +$${grantAmount.toLocaleString('en-US')} credits added.`,
+    notice: `Testing grant: +€${grantAmount.toLocaleString('en-US')} credits added.`,
   };
 }
 
@@ -431,13 +440,20 @@ export function submitBid(
 
   const currentTarget = workingAuctions[targetId];
   if (!currentTarget) return session;
+  const targetParcel = session.parcels.find((p) => p.id === targetId);
+  if (targetParcel?.alreadyDrilled) {
+    return {
+      ...session,
+      notice: 'This sector has already been drilled in an earlier round.',
+    };
+  }
 
   // Compat: if auction already ended with player winning, resolve immediately
   if (currentTarget.status === 'ended' && (currentTarget.winnerId ?? currentTarget.highBidder) === 'player') {
     return resolveAuctions({ ...session, auctions: workingAuctions, auction: currentTarget });
   }
 
-  // Enforce total cash escrow across all 6 parcels
+  // Enforce total cash escrow across all active sector auctions
   const availableCash = getAvailableCash(workingAuctions, session.cash, 'player');
   const ownCommittedOnTarget = currentTarget.committedByBidder?.player ?? 0;
   if (amount > availableCash + ownCommittedOnTarget) {
@@ -462,7 +478,7 @@ export function submitBid(
     selectedParcelId: nextSelectedId,
     auctions: nextAuctions,
     auction: nextAuctions[nextSelectedId] ?? nextTarget,
-    notice: `You are leading on ${targetId} at $${amount}.`,
+    notice: `You are leading on ${targetId} at €${amount}.`,
   });
 }
 
@@ -631,7 +647,7 @@ export function retryAuction(session: RoundSession): RoundSession {
     selectedParcelId: firstId,
     companyParcels: {},
     assignedParcelByCompany: {},
-    notice: 'New auction round opened across all 6 parcels.',
+    notice: 'New auction round opened across all 24 sectors.',
   };
 }
 
@@ -756,7 +772,7 @@ function resolveAuctions(session: RoundSession): RoundSession {
       };
     }
 
-    notice = 'All 6 parcel auctions ended with rivals winning. Retry the auction to acquire land.';
+    notice = 'All parcel auctions ended with rivals winning. Retry the auction to acquire land.';
   } else if (newlyWonNames.length > 0) {
     const anyOtherActivePlayerBid = Object.values(updatedAuctions).some(
       (auc) => auc.status === 'open' && auc.highBidder === 'player',
@@ -996,7 +1012,7 @@ export function deployEchoScanCar(session: RoundSession, scanX = 50): RoundSessi
   if (cost > session.cash) {
     return {
       ...session,
-      notice: `Insufficient credits for Echo Scan Car ($${cost} required).`,
+      notice: `Insufficient credits for Echo Scan Car (€${cost} required).`,
     };
   }
 
@@ -1038,15 +1054,14 @@ export function deployEchoScanCar(session: RoundSession, scanX = 50): RoundSessi
 }
 
 /**
- * Buy & dispatch a live consumable Scan Car (`ScanCarEntity`) to `targetX` (4-6 sweeps) or patrol.
- * Always costs `scanCarDeployCost` ($35) logged under `'survey'` in `ledger`,
+ * Buy & dispatch a live consumable Scan Car (`ScanCarEntity`) to `targetX` (4-6 random sweeps).
+ * Always costs `scanCarDeployCost` (€150) logged under `'survey'` in `ledger`,
  * supports buying multiple concurrent Scan Cars (up to `maxScanCars`),
- * and disappears automatically once its scan sweeps finish or patrol is stopped.
+ * and disappears automatically once its scan sweeps finish.
  */
 export function dispatchScanCar(
   session: RoundSession,
   targetX = 50,
-  patrol = false,
 ): RoundSession {
   const activeParcelId = session.ownedParcelId ?? session.ownedParcelIds[0];
   if (
@@ -1077,7 +1092,7 @@ export function dispatchScanCar(
   if (cost > session.cash) {
     return {
       ...session,
-      notice: `Insufficient credits to deploy Scan Car ($${cost} required).`,
+      notice: `Insufficient credits to deploy Scan Car (€${cost} required).`,
     };
   }
 
@@ -1086,7 +1101,7 @@ export function dispatchScanCar(
     Math.round(session.elapsedSeconds * 31) +
     (session.echoScans?.length ?? 0) * 53 +
     currentCars.length * 19;
-  const dropStops = patrol ? [] : buildDropOffScanTargets(clampedX, dropSeed);
+  const dropStops = buildDropOffScanTargets(clampedX, dropSeed);
   const firstStop = dropStops[0] ?? clampedX;
   const remainingStops = dropStops.slice(1);
 
@@ -1098,19 +1113,17 @@ export function dispatchScanCar(
   const carId = `scan-car-${seq}`;
 
   const depotX = session.plant.depotX ?? SIMULATION_DEFAULTS.depotX;
-  const startTargetX = patrol ? clampedX : firstStop;
   const newCar: ScanCarEntity = {
     id: carId,
     x: depotX,
-    targetX: startTargetX,
-    state: patrol ? 'patrolling' : 'driving',
-    patrolDir: startTargetX >= depotX ? 1 : -1,
+    targetX: firstStop,
+    state: 'driving',
+    patrolDir: firstStop >= depotX ? 1 : -1,
     scanCooldownSec: 0,
     pulseProgress: 0,
     totalScansDone: 0,
-    ...(patrol
-      ? { pendingScanTargets: [] }
-      : { dropOffX: clampedX, pendingScanTargets: remainingStops }),
+    dropOffX: clampedX,
+    pendingScanTargets: remainingStops,
   };
 
   const nextCars = [...currentCars, newCar];
@@ -1121,9 +1134,7 @@ export function dispatchScanCar(
     'survey',
     cost,
     nextCash,
-    patrol
-      ? `Bought Scan Car #${nextCars.length} on patrol`
-      : `Bought Scan Car #${nextCars.length} near X=${Math.round(clampedX)} (${dropStops.length} sweeps)`,
+    `Bought Scan Car #${nextCars.length} near X=${Math.round(clampedX)} (${dropStops.length} sweeps)`,
     session.elapsedSeconds,
   );
 
@@ -1140,38 +1151,7 @@ export function dispatchScanCar(
       ...session.costs,
       survey: session.costs.survey + cost,
     },
-    notice: patrol
-      ? `Scan Car #${nextCars.length} deployed on patrol ($${cost}). Stop Patrol recalls and removes it.`
-      : `Scan Car #${nextCars.length} deployed near X=${Math.round(clampedX)} — ${dropStops.length} random sweeps ($${cost}).`,
-  };
-}
-
-/**
- * Stop any patrolling Scan Cars and remove them from the surface.
- */
-export function stopScanCarPatrol(session: RoundSession): RoundSession {
-  const currentCars = (session.plant.scanCars ?? session.scanCars ?? []).filter(
-    (c) => c.state !== 'idle',
-  );
-  const hasPatrolling = currentCars.some(
-    (c) => c.state === 'patrolling' || (c.state === 'scanning' && c.scanCooldownSec > 0),
-  );
-  if (!hasPatrolling) {
-    return session;
-  }
-
-  const nextCars: ScanCarEntity[] = currentCars.filter(
-    (car) => !(car.state === 'patrolling' || (car.state === 'scanning' && car.scanCooldownSec > 0)),
-  );
-
-  return {
-    ...session,
-    scanCars: nextCars,
-    plant: {
-      ...session.plant,
-      scanCars: nextCars,
-    },
-    notice: 'Scan Car patrol stopped — Scan Car recalled.',
+    notice: `Scan Car #${nextCars.length} deployed near X=${Math.round(clampedX)} — ${dropStops.length} random sweeps (€${cost}).`,
   };
 }
 
@@ -1197,7 +1177,7 @@ export function purchaseDrillSpeedUpgrade(session: RoundSession): RoundSession {
   if (session.cash < nextTier.upgradeCost) {
     return {
       ...session,
-      notice: `${nextTier.name} requires $${nextTier.upgradeCost} (outside remaining budget).`,
+      notice: `${nextTier.name} requires €${nextTier.upgradeCost} (outside remaining budget).`,
     };
   }
 
@@ -1355,7 +1335,7 @@ export function drillWell(
         'sale',
         claim.bonusCash,
         cash,
-        `${claim.mineral.name} drilled by ${wellName} (+$${claim.bonusCash.toLocaleString()} bonus)`,
+        `${claim.mineral.name} drilled by ${wellName} (+€${claim.bonusCash.toLocaleString()} bonus)`,
         session.elapsedSeconds,
       );
     }
@@ -1413,12 +1393,12 @@ export function drillWell(
     const tempDisplay = Math.round(deriveReservoirTemperature(primaryReservoir ?? { temperature: execution.wellheadTempC, initialHeat: 1, remainingHeat: 1 }));
     notice =
       diamondBonus > 0
-        ? `💎 ${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) (${tempDisplay}°C) & drilled a Diamond (+$${diamondBonus.toLocaleString()} bonus)!`
+        ? `💎 ${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) (${tempDisplay}°C) & drilled a Diamond (+€${diamondBonus.toLocaleString()} bonus)!`
         : `${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) at ${execution.maxDepth}m (${tempDisplay}°C)! Geothermal loop ready.`;
   } else {
     notice =
       diamondBonus > 0
-        ? `💎 ${wellName} hit a Diamond vein (+$${diamondBonus.toLocaleString()} bonus)!`
+        ? `💎 ${wellName} hit a Diamond vein (+€${diamondBonus.toLocaleString()} bonus)!`
         : wellSummary.activeWellCount > 0
           ? `${wellName} missed all reservoirs (dry hole). Existing active wells remain online.`
           : `${wellName} missed all thermal reservoirs (dry hole). Drill another well to tap heat.`;
@@ -1625,7 +1605,7 @@ export function relocateDrillRig(
   if (cost > session.cash) {
     return {
       ...session,
-      notice: `Insufficient credits to relocate drill starting point ($${cost} required).`,
+      notice: `Insufficient credits to relocate drill starting point (€${cost} required).`,
     };
   }
 
@@ -1653,7 +1633,7 @@ export function relocateDrillRig(
       ...session.costs,
       drilling: session.costs.drilling + cost,
     },
-    notice: `Drill starting point relocated to X=${clampedX} (-$${cost}).`,
+    notice: `Drill starting point relocated to X=${clampedX} (-€${cost}).`,
   };
 }
 
@@ -1881,7 +1861,7 @@ export function buyTransportRover(session: RoundSession): RoundSession {
   if (session.cash < cost) {
     return {
       ...session,
-      notice: `Hauler-${nextUnitNumber} requires $${cost} (outside remaining budget).`,
+      notice: `Hauler-${nextUnitNumber} requires €${cost} (outside remaining budget).`,
     };
   }
 
@@ -1924,7 +1904,7 @@ export function buyTransportRover(session: RoundSession): RoundSession {
       ...session.costs,
       upgrades: session.costs.upgrades + cost,
     },
-    notice: `Commissioned ${newRover.name} (${newRover.capacityTH} TH, ${newRover.speedUnitsPerSec} u/s) for $${cost}.`,
+    notice: `Commissioned ${newRover.name} (${newRover.capacityTH} TH, ${newRover.speedUnitsPerSec} u/s) for €${cost}.`,
   };
 }
 
@@ -1947,7 +1927,7 @@ export function upgradeRoverCapacity(session: RoundSession): RoundSession {
   if (session.cash < nextTier.upgradeCost) {
     return {
       ...session,
-      notice: `${nextTier.name} requires $${nextTier.upgradeCost} (outside remaining budget).`,
+      notice: `${nextTier.name} requires €${nextTier.upgradeCost} (outside remaining budget).`,
     };
   }
 
@@ -1988,13 +1968,13 @@ export function upgradeRoverCapacity(session: RoundSession): RoundSession {
   };
 }
 
-/** Upgrade Thermal Depot storage capacity using `DEPOT_UPGRADE_TIERS`. */
+/** Build or upgrade Thermal Depot storage capacity using `DEPOT_UPGRADE_TIERS`. */
 export function upgradeDepotCapacity(session: RoundSession): RoundSession {
   if (session.phase === 'settled' || session.phase === 'report') {
     return session;
   }
 
-  const currentLevel = session.plant.depotLevel ?? session.depotLevel ?? 1;
+  const currentLevel = Math.max(0, session.plant.depotLevel ?? session.depotLevel ?? 0);
   const nextTier = DEPOT_UPGRADE_TIERS.find((tier) => tier.level === currentLevel + 1);
   if (!nextTier) {
     const currentTier = getDepotUpgradeTier(currentLevel);
@@ -2007,20 +1987,33 @@ export function upgradeDepotCapacity(session: RoundSession): RoundSession {
   if (session.cash < nextTier.upgradeCost) {
     return {
       ...session,
-      notice: `${nextTier.name} requires $${nextTier.upgradeCost} (outside remaining budget).`,
+      notice: `${nextTier.name} requires €${nextTier.upgradeCost} (outside remaining budget).`,
     };
   }
 
   const nextCash = session.cash - nextTier.upgradeCost;
+  const actionLabel =
+    currentLevel === 0
+      ? `Built ${nextTier.name} (${nextTier.storageCapacityTH} TH)`
+      : `Upgraded depot to ${nextTier.name} (${nextTier.storageCapacityTH} TH)`;
   const ledger = appendLedger(
     session.ledger,
     'cost',
     'upgrades',
     nextTier.upgradeCost,
     nextCash,
-    `Upgraded depot to ${nextTier.name} (${nextTier.storageCapacityTH} TH)`,
+    actionLabel,
     session.elapsedSeconds,
   );
+
+  const refX = session.plant.rigX ?? session.plant.wellheadX ?? SIMULATION_DEFAULTS.wellHeadStartPoint.x;
+  const baseDepotX = session.plant.depotX ?? SIMULATION_DEFAULTS.depotX;
+  const nextDepotX =
+    currentLevel === 0 && Math.abs(baseDepotX - refX) < 10
+      ? refX >= 50
+        ? 36
+        : 64
+      : baseDepotX;
 
   return {
     ...session,
@@ -2031,6 +2024,7 @@ export function upgradeDepotCapacity(session: RoundSession): RoundSession {
     plant: {
       ...session.plant,
       depotLevel: nextTier.level,
+      depotX: nextDepotX,
       storageCapacityTH: nextTier.storageCapacityTH,
     },
     plantTelemetry: {
@@ -2041,7 +2035,10 @@ export function upgradeDepotCapacity(session: RoundSession): RoundSession {
       ...session.costs,
       upgrades: session.costs.upgrades + nextTier.upgradeCost,
     },
-    notice: `Upgraded depot to ${nextTier.name} (${nextTier.storageCapacityTH} TH capacity)!`,
+    notice:
+      currentLevel === 0
+        ? `Built depot ${nextTier.name} (${nextTier.storageCapacityTH} TH capacity)!`
+        : `Upgraded depot to ${nextTier.name} (${nextTier.storageCapacityTH} TH capacity)!`,
   };
 }
 
@@ -2268,7 +2265,7 @@ export function sellStoredTherm(
       storageTankTH: nextStorage,
       totalExportRevenue: nextRevenue,
     },
-    notice: `${Math.round(sold)} TH sold for $${Math.round(revenue)}.`,
+    notice: `${Math.round(sold)} TH sold for €${Math.round(revenue)}.`,
   };
 }
 
@@ -2347,7 +2344,7 @@ export function completeSession(session: RoundSession): RoundSession {
       ...session.plant,
       operatingState: 'completed',
     },
-    notice: `Round ${session.campaignRound} settled (${sign}$${Math.abs(Math.round(settlement.profit))}, ${roiSign}${settlement.profitPercentage}% ROI). Review report before continuing.`,
+    notice: `Round ${session.campaignRound} settled (${sign}€${Math.abs(Math.round(settlement.profit))}, ${roiSign}${settlement.profitPercentage}% ROI). Review report before continuing.`,
   };
 }
 
@@ -2382,7 +2379,63 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
 
   const nextHistory = [...session.roundHistory, roundSummary];
   const nextSeed = session.seed + session.campaignRound * 100;
-  const nextParcels = generatePlanetParcels(session.planet, nextSeed);
+  const campaignSeed = session.campaignSeed ?? session.seed;
+
+  // Record explored lava field counts & credit potential on all drilled sectors from this round
+  let nextDrilledHistory: Record<number, DrilledFieldHistoryEntry> = {
+    ...(session.drilledFieldHistory ?? {}),
+  };
+
+  const recordParcelCell = (
+    targetParcel: Parcel | undefined,
+    drilledBy: 'player' | 'rival',
+    earnedCredits?: number,
+  ) => {
+    if (!targetParcel) return;
+    const idx =
+      targetParcel.mapPosition?.cellIndex ??
+      session.parcels.findIndex((candidate) => candidate.id === targetParcel.id);
+    if (idx < 0) return;
+    const cols = SIMULATION_DEFAULTS.parcelGridCols;
+    const col = targetParcel.mapPosition?.col ?? idx % cols;
+    const row = targetParcel.mapPosition?.row ?? Math.floor(idx / cols);
+    const basePotential = estimateParcelCreditPotential(targetParcel);
+    nextDrilledHistory[idx] = {
+      cellIndex: idx,
+      col,
+      row,
+      roundDrilled: session.campaignRound,
+      drilledBy,
+      lavaFieldCount: targetParcel.reservoirs.length,
+      potentialCredits:
+        earnedCredits !== undefined ? Math.max(basePotential, Math.round(earnedCredits)) : basePotential,
+      ...(earnedCredits !== undefined ? { earnedCredits: Math.round(earnedCredits) } : {}),
+    };
+  };
+
+  if (currentParcel) {
+    recordParcelCell(currentParcel, 'player', roundRevenue);
+  }
+  for (const [companyId, assignedParcelId] of Object.entries(session.assignedParcelByCompany ?? {})) {
+    if (companyId === 'player' || !assignedParcelId) continue;
+    const rivalParcel = session.parcels.find((p) => p.id === assignedParcelId);
+    recordParcelCell(rivalParcel, 'rival');
+  }
+
+  // Keep enough open neighbors available (reset quadrant archive cleanly if >= 16 of 24 sectors drilled)
+  if (Object.keys(nextDrilledHistory).length >= 16) {
+    nextDrilledHistory = {};
+  }
+
+  const nextParcels = generatePlanetParcels(
+    session.planet,
+    nextSeed,
+    SIMULATION_DEFAULTS.parcelCount,
+    {
+      planetSeed: campaignSeed,
+      drilledHistoryByCell: nextDrilledHistory,
+    },
+  );
   const nextCash = Math.max(500, session.cash);
 
   const baseRivals = session.planet.competition?.rivals ?? RIVAL_COMPANIES;
@@ -2396,7 +2449,8 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     rivals: scaledRivals,
     seed: nextSeed,
   });
-  const firstParcelId = nextParcels[0]?.id ?? null;
+  const firstParcelId =
+    nextParcels.find((p) => !p.alreadyDrilled)?.id ?? nextParcels[0]?.id ?? null;
 
   const nextRoundDuration =
     session.planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
@@ -2404,7 +2458,8 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
   const freshPlant = createInitialPlantChainState({
     pipeType: session.pipeType,
     networkLength: 0,
-    storageCapacityTH: session.storageCapacity,
+    depotLevel: 0,
+    storageCapacityTH: 0,
     exportCapacityMW: SIMULATION_DEFAULTS.exportCapacityMW,
     marketPricePerMWh: DEFAULT_MARKET_PRICE_PER_MWH,
     exchangerEfficiency:
@@ -2442,6 +2497,7 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     markets: freshPlant.markets,
     marketAllocations: freshPlant.marketAllocations,
     depotLevel: freshPlant.depotLevel,
+    storageCapacity: freshPlant.storageCapacityTH,
     roverCapacityLevel: freshPlant.roverCapacityLevel,
     discoveredReservoirIds: [],
     activeReservoir: undefined,
@@ -2455,7 +2511,7 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
       exportRateMW: 0,
       returnFluidLoopFlow: 0,
       closedLoopPressureBar: 0,
-      storageTankCapacityTH: session.storageCapacity,
+      storageTankCapacityTH: freshPlant.storageCapacityTH,
       roundTimeRemainingSeconds: nextRoundDuration,
     },
     roundDurationSeconds: nextRoundDuration,

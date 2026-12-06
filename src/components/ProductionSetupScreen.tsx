@@ -364,10 +364,10 @@ export function ProductionSetupScreen({
                 ⚡ Export (Market)
               </text>
               <text x="14" y="51" fill="#fbbf24" fontSize="10" fontWeight="800">
-                {exportRateMW} / {exportCapMW} MW · ${marketPrice}/MWh
+                {exportRateMW} / {exportCapMW} MW · €{marketPrice}/MWh
               </text>
               <text x="14" y="67" fill="#4ade80" fontSize="9.5" fontWeight="800">
-                +${revenuePerSec}/s live revenue
+                +€{revenuePerSec}/s live revenue
               </text>
 
               <g

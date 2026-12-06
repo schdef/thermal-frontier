@@ -260,6 +260,34 @@ export function createAuction(parcel: Parcel, options: CreateAuctionOptions): Au
     rivalCooldowns[rival.id] = 0;
   }
 
+  if (parcel.alreadyDrilled) {
+    return {
+      parcelId: parcel.id,
+      status: 'ended',
+      openingBid,
+      minimumIncrement,
+      currentBid: openingBid,
+      highBidder: null,
+      nextMinimumBid: openingBid + minimumIncrement,
+      bidStep,
+      committedByBidder,
+      timeRemainingSeconds: 0,
+      extensionCount: 0,
+      antiSnipeExtensionSeconds,
+      rivalCooldowns,
+      assignedParcelByCompany: {},
+      activeBidders: [],
+      withdrawnBidders: [...activeBidders],
+      playerBudget: Math.max(0, options.playerCash),
+      rivalBudgets,
+      rivalMaxBids: rivalMaxBids.map(() => 0),
+      rivals,
+      winnerId: null,
+      finalPrice: null,
+      bidHistory: [],
+    };
+  }
+
   return {
     parcelId: parcel.id,
     status: 'open',
@@ -301,6 +329,39 @@ export function createAuctionSet(
       seed: parcelSeed,
     });
   });
+
+  // Across larger 15-30 sector maps, focus each rival on their top ~5 preferred open sectors
+  // and keep valuations low on unpreferred sectors so the player can calmly find cheap land.
+  const openParcels = parcels.filter((p) => !p.alreadyDrilled && auctions[p.id]?.status === 'open');
+  if (openParcels.length >= 10) {
+    const firstOpen = auctions[openParcels[0].id];
+    const rivalCount = firstOpen?.rivalBudgets.length ?? 0;
+    for (let rIdx = 0; rIdx < rivalCount; rIdx += 1) {
+      const ranked = openParcels
+        .map((p) => ({
+          id: p.id,
+          val: auctions[p.id]?.rivalMaxBids[rIdx] ?? 0,
+        }))
+        .sort((a, b) => b.val - a.val);
+      const topIds = new Set(ranked.slice(0, 5).map((entry) => entry.id));
+      for (const p of openParcels) {
+        if (topIds.has(p.id)) continue;
+        const st = auctions[p.id];
+        const minInterest = st.openingBid + st.minimumIncrement;
+        const nextMaxBids = [...st.rivalMaxBids];
+        // Slight calm valuation ceiling on non-targeted sectors so rivals withdraw cheaply.
+        nextMaxBids[rIdx] = Math.min(nextMaxBids[rIdx] ?? minInterest, minInterest + st.minimumIncrement);
+        const nextRivals = st.rivals?.map((rv, idx) =>
+          idx === rIdx ? { ...rv, maxBid: nextMaxBids[rIdx] } : rv,
+        ) as AuctionState['rivals'];
+        auctions[p.id] = {
+          ...st,
+          rivalMaxBids: nextMaxBids,
+          ...(nextRivals ? { rivals: nextRivals } : {}),
+        };
+      }
+    }
+  }
 
   return auctions;
 }
@@ -545,23 +606,19 @@ export function advanceAuction(
 
     const baseRate =
       personality === 'aggressive'
-        ? 0.8
+        ? 0.36
         : personality === 'opportunist'
           ? remaining <= 10
-            ? 0.85
-            : 0.45
-          : 0.65;
+            ? 0.38
+            : 0.22
+          : 0.30;
 
     const triggerProb = 1 - Math.pow(1 - clamp(baseRate, 0.1, 0.95), Math.max(0.25, dt));
     if (rng() > triggerProb) {
       continue;
     }
 
-    const headroom = maxAllowed - next.nextMinimumBid;
-    const jumpBid =
-      personality === 'aggressive' && headroom >= next.minimumIncrement * 2 && rng() < 0.25
-        ? Math.min(maxAllowed, next.nextMinimumBid + next.minimumIncrement)
-        : next.nextMinimumBid;
+    const jumpBid = next.nextMinimumBid;
 
     const afterBid = placeBid(next, bidder, jumpBid);
     if (afterBid !== next) {
@@ -958,14 +1015,15 @@ export function finalizeCompanyParcelAssignments(
   }
 
   // 3. Assign 1 remaining unclaimed parcel to each rival that has not won a parcel yet
+  const parcelById = new Map(parcels.map((p) => [p.id, p]));
   for (const rivalId of rivalIds) {
     if (assignedParcelByCompany[rivalId]) continue;
 
     const openCandidates = orderedParcelIds.filter(
-      (pid) => !claimedParcels.has(pid) && working[pid].status === 'open',
+      (pid) => !claimedParcels.has(pid) && !parcelById.get(pid)?.alreadyDrilled && working[pid].status === 'open',
     );
     const endedUnclaimedCandidates = orderedParcelIds.filter(
-      (pid) => !claimedParcels.has(pid) && working[pid].status === 'ended',
+      (pid) => !claimedParcels.has(pid) && !parcelById.get(pid)?.alreadyDrilled && working[pid].status === 'ended',
     );
     const candidatePool = openCandidates.length > 0 ? openCandidates : endedUnclaimedCandidates;
     if (candidatePool.length === 0) break;

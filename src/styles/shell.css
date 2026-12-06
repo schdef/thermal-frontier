@@ -243,8 +243,8 @@ summary:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 36px;
-  padding: 3px 10px;
+  min-height: 32px;
+  padding: 2px 8px;
   background: rgba(8, 20, 38, 0.95);
   border-bottom: 1px solid var(--tf-border);
   backdrop-filter: blur(12px);
@@ -256,8 +256,8 @@ summary:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 36px;
-  padding: 3px 10px;
+  min-height: 32px;
+  padding: 2px 8px;
   background: rgba(8, 20, 38, 0.95);
   border-bottom: 1px solid var(--tf-border);
   backdrop-filter: blur(12px);
@@ -843,4 +843,43 @@ summary:focus-visible {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(0, 1fr) auto;
   }
+}
+
+.tf-hud-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tf-lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(8, 20, 38, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+.tf-lang-btn {
+  min-height: 28px;
+  min-width: 34px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tf-text-muted, #94a3b8);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tf-lang-btn:hover {
+  color: #f8fafc;
+}
+
+.tf-lang-btn.is-active {
+  background: rgba(249, 115, 22, 0.24);
+  color: #ffedd5;
 }

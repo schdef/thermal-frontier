@@ -21,8 +21,12 @@ import {
   getDrillSpeedTier,
   getFullWellPathWithParent,
   getLavaFillPolylinePoints,
+  getMaxPipeDepthInReservoir,
   getMineralDiamondBonus,
+  getPipeMinReachableHeat,
+  getReservoirLavaTopY,
   getRevealedWellHeadState,
+  isPipeWithinLavaBubble,
   performUndergroundEchoScan,
   segmentIntersectsCircle,
   segmentIntersectsEllipse,
@@ -949,5 +953,62 @@ describe('manual drilling & segment-aware geometry', () => {
     );
     const secondDiamondPass = collectDiamondBonusesForWells(repeatPass.parcels, [hit2k]);
     expect(secondDiamondPass.totalBonus).toBe(2_000);
+  });
+
+  it('requires pipes to physically sit within live molten lava inside the reservoir bubble', () => {
+    const parcel = makeDeterministicTestParcel();
+    const res = parcel.reservoirs[0]; // center (60, 75), radius 10 => ry = 7.2
+    const ry = res.radius * 0.72;
+
+    // Outside bubble completely -> cannot reach any heat
+    const outsidePath = [
+      { x: 60, y: 18 },
+      { x: 60, y: res.center.y - ry - 2 },
+    ];
+    expect(getMaxPipeDepthInReservoir(outsidePath, res)).toBeNull();
+    expect(getPipeMinReachableHeat(outsidePath, res)).toBe(res.initialHeat);
+    expect(isPipeWithinLavaBubble(outsidePath, res)).toBe(false);
+    expect(checkReservoirCollisions(parcel, outsidePath)).toHaveLength(0);
+
+    // Pipe reaching middle of bubble can consume the top 50% (down to remainingHeat = 600)
+    const midPath = [
+      { x: 60, y: 18 },
+      { x: 60, y: res.center.y },
+    ];
+    expect(getMaxPipeDepthInReservoir(midPath, res)).toBeCloseTo(res.center.y, 4);
+    expect(getPipeMinReachableHeat(midPath, res)).toBeCloseTo(res.initialHeat * 0.5, 2);
+    expect(isPipeWithinLavaBubble(midPath, res)).toBe(true);
+
+    // Partially drained bubble (40% heat left => lavaTopY below midPath tip):
+    // shallow pipe entering empty upper cavity is dry and does NOT tap the reservoir
+    const partialRes = {
+      ...res,
+      remainingHeat: res.initialHeat * 0.4,
+    };
+    const lavaTopY = getReservoirLavaTopY(partialRes);
+    const emptyUpperCavityPath = [
+      { x: 60, y: 18 },
+      { x: 60, y: lavaTopY - 0.8 },
+    ];
+    const partialParcel: Parcel = {
+      ...parcel,
+      reservoirs: [partialRes, parcel.reservoirs[1]],
+    };
+    expect(isPipeWithinLavaBubble(emptyUpperCavityPath, partialRes)).toBe(false);
+    expect(checkReservoirCollisions(partialParcel, emptyUpperCavityPath)).toHaveLength(0);
+
+    const upperWell = executeWellDrilling('w-upper', 'W-UP', emptyUpperCavityPath, partialParcel);
+    expect(upperWell.status).toBe('dry');
+    expect(upperWell.tappedReservoirIds).toEqual([]);
+
+    // Deeper pipe reaching into remaining 40% molten zone taps & activates cleanly
+    const submergedPath = [
+      { x: 60, y: 18 },
+      { x: 60, y: lavaTopY + 1.5 },
+    ];
+    expect(isPipeWithinLavaBubble(submergedPath, partialRes)).toBe(true);
+    const deepWell = executeWellDrilling('w-deep', 'W-DEEP', submergedPath, partialParcel);
+    expect(deepWell.status).toBe('active');
+    expect(deepWell.tappedReservoirIds).toEqual([res.id]);
   });
 });

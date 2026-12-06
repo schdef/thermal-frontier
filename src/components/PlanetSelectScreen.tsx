@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useI18n } from '../i18n/I18nContext';
 import { PLANET_CONFIGS, type PlanetInfo } from '../simulation/constants';
 import type { PlanetConfig } from '../simulation/types';
 
@@ -116,7 +117,26 @@ export function PlanetSelectScreen({
     PLANET_ITEMS.findIndex((item) => item.id === currentPlanet?.id),
   );
   const [selectedPlanetIndex, setSelectedPlanetIndex] = useState(initialIndex);
+  const { lang, setLang, money, t } = useI18n();
   const planet = PLANET_ITEMS[selectedPlanetIndex] ?? PLANET_ITEMS[0];
+  const isDe = lang === 'de';
+  const localizeTrait = (val: string): string => {
+    if (!isDe) return val;
+    const map: Record<string, string> = {
+      'ACTIVE SECTOR': 'AKTIVER SEKTOR',
+      'LOCKED SECTOR': 'GESPERRTER SEKTOR',
+      High: 'Hoch',
+      Extreme: 'Extrem',
+      Abundant: 'Reichlich',
+      Rich: 'Reich',
+      Low: 'Niedrig',
+      Standard: 'Standard',
+      Moderate: 'Mittel',
+      Hard: 'Schwer',
+      Varied: 'Vielseitig',
+    };
+    return map[val] ?? val;
+  };
 
   return (
     <section
@@ -132,16 +152,36 @@ export function PlanetSelectScreen({
             </span>
             <span className="tf-logo-frontier">FRONTIER</span>
           </div>
-          <p className="tf-logo-subtitle">Dig. Harness. Prosper.</p>
+          <p className="tf-logo-subtitle">
+            {isDe ? 'Bohren. Fördern. Handeln.' : 'Dig. Harness. Prosper.'}
+          </p>
         </div>
 
         <div className="tf-screen-meta-pills">
+          <div className="tf-lang-switch" role="group" aria-label={t.common.language}>
+            <button
+              type="button"
+              className={`tf-lang-btn ${lang === 'de' ? 'is-active' : ''}`}
+              onClick={() => setLang('de')}
+              aria-pressed={lang === 'de'}
+            >
+              DE
+            </button>
+            <button
+              type="button"
+              className={`tf-lang-btn ${lang === 'en' ? 'is-active' : ''}`}
+              onClick={() => setLang('en')}
+              aria-pressed={lang === 'en'}
+            >
+              EN
+            </button>
+          </div>
           <span id="planet-select-heading" className="tf-pill">
-            🪐 Round {campaignRound}
+            🪐 {t.common.round} {campaignRound}
           </span>
           <span className="tf-pill tf-pill--cash">
             <span>⭐</span>
-            <strong>${playerCash.toLocaleString()}</strong>
+            <strong>{money(playerCash)}</strong>
           </span>
         </div>
       </header>
@@ -158,7 +198,7 @@ export function PlanetSelectScreen({
                 }`}
               >
                 {planet.playable ? '● ' : '🔒 '}
-                {planet.badge}
+                {localizeTrait(planet.badge)}
               </span>
             </div>
             <h2 className="tf-planet-card-name">{planet.name}</h2>
@@ -166,37 +206,47 @@ export function PlanetSelectScreen({
 
           <div className="tf-planet-specs">
             <div className="tf-spec-row">
-              <span className="tf-spec-label">🌡 Thermal Energy:</span>
+              <span className="tf-spec-label">
+                {isDe ? '🌡 Wärmeenergie:' : '🌡 Thermal Energy:'}
+              </span>
               <strong className="tf-spec-value--thermal">
-                {planet.thermalPotential}
+                {localizeTrait(planet.thermalPotential)}
               </strong>
             </div>
 
             <div className="tf-spec-row">
-              <span className="tf-spec-label">💎 Resources:</span>
+              <span className="tf-spec-label">
+                {isDe ? '💎 Rohstoffe:' : '💎 Resources:'}
+              </span>
               <strong className="tf-spec-value--resources">
-                {planet.mineralPotential}
+                {localizeTrait(planet.mineralPotential)}
               </strong>
             </div>
 
             <div className="tf-spec-row">
-              <span className="tf-spec-label">⛰ Terrain:</span>
+              <span className="tf-spec-label">
+                {isDe ? '⛰ Gelände:' : '⛰ Terrain:'}
+              </span>
               <strong className="tf-spec-value--terrain">
-                {planet.terrainProfile}
+                {localizeTrait(planet.terrainProfile)}
               </strong>
             </div>
 
             <div className="tf-spec-row">
-              <span className="tf-spec-label">🪨 Geology:</span>
+              <span className="tf-spec-label">
+                {isDe ? '🪨 Geologie:' : '🪨 Geology:'}
+              </span>
               <strong className="tf-spec-value--return">
                 {planet.geologicalDiversity}
               </strong>
             </div>
 
             <div className="tf-spec-row">
-              <span className="tf-spec-label">🔩 Drill Difficulty:</span>
+              <span className="tf-spec-label">
+                {isDe ? '🔩 Bohrschwierigkeit:' : '🔩 Drill Difficulty:'}
+              </span>
               <strong className="tf-spec-value--difficulty">
-                {planet.drillingDifficulty}
+                {localizeTrait(planet.drillingDifficulty)}
               </strong>
             </div>
           </div>
@@ -210,7 +260,13 @@ export function PlanetSelectScreen({
               disabled={!planet.playable}
               onClick={() => onStartRound(planet.id)}
             >
-              {planet.playable ? 'Start Round ▶' : `🔒 ${planet.name} Locked`}
+              {planet.playable
+                ? isDe
+                  ? 'Runde starten ▶'
+                  : 'Start Round ▶'
+                : isDe
+                  ? `🔒 ${planet.name} gesperrt`
+                  : `🔒 ${planet.name} Locked`}
             </button>
 
             {(onNewGame || onContinue || onResetGame) && (
@@ -221,7 +277,7 @@ export function PlanetSelectScreen({
                     className="tf-btn tf-btn--positive"
                     onClick={onContinue}
                   >
-                    Continue
+                    {isDe ? 'Fortsetzen' : 'Continue'}
                   </button>
                 )}
                 {onNewGame && (
@@ -230,7 +286,7 @@ export function PlanetSelectScreen({
                     className="tf-btn tf-btn--quiet"
                     onClick={onNewGame}
                   >
-                    New Game
+                    {isDe ? 'Neues Spiel' : 'New Game'}
                   </button>
                 )}
                 {onResetGame && (
@@ -239,7 +295,7 @@ export function PlanetSelectScreen({
                     className="tf-btn tf-btn--quiet"
                     onClick={onResetGame}
                   >
-                    Reset
+                    {isDe ? 'Zurücksetzen' : 'Reset'}
                   </button>
                 )}
               </div>
@@ -420,7 +476,9 @@ export function PlanetSelectScreen({
 
           {!planet.playable && (
             <div className="tf-locked-overlay-pill">
-              🔒 Locked Preview — Select Zephyr-7 to Launch
+              {isDe
+                ? '🔒 Vorschau gesperrt — Wähle Zephyr-7 zum Starten'
+                : '🔒 Locked Preview — Select Zephyr-7 to Launch'}
             </div>
           )}
         </div>
@@ -430,7 +488,7 @@ export function PlanetSelectScreen({
           className="tf-hexagon-selector-column"
           aria-label="Planet selection buttons"
         >
-          <span className="tf-hex-column-label">SECTORS</span>
+          <span className="tf-hex-column-label">{isDe ? 'SEKTOREN' : 'SECTORS'}</span>
           {PLANET_ITEMS.map((choice, index) => {
             const isActive = index === selectedPlanetIndex;
             return (
@@ -453,7 +511,13 @@ export function PlanetSelectScreen({
                 <div className="tf-hex-meta">
                   <span className="tf-hex-name">{choice.name}</span>
                   <span className="tf-hex-state">
-                    {choice.playable ? 'Playable' : 'Locked'}
+                    {choice.playable
+                      ? isDe
+                        ? 'Spielbar'
+                        : 'Playable'
+                      : isDe
+                        ? 'Gesperrt'
+                        : 'Locked'}
                   </span>
                 </div>
               </button>
@@ -465,9 +529,21 @@ export function PlanetSelectScreen({
       {/* Slim Bottom Summary Strip */}
       <footer className="tf-planet-footer-strip">
         <span>
-          🌋 Playable Sector: <strong>Zephyr-7</strong> · 6 seeded parcels · 3 rival bidders · 4-min ops window
+          {isDe ? (
+            <>
+              🌋 Spielbarer Sektor: <strong>Zephyr-7</strong> · 24 vernetzte Sektorkarten · 3 Konkurrenten · 10-Min-Schicht
+            </>
+          ) : (
+            <>
+              🌋 Playable Sector: <strong>Zephyr-7</strong> · 24 connected map sectors · 3 rival bidders · 10-min shift
+            </>
+          )}
         </span>
-        <span>Target: Tap hidden magma reservoirs &amp; export clean MW</span>
+        <span>
+          {isDe
+            ? 'Ziel: Hitzegürtel nutzen, Reservoirs anbohren & saubere MWh verkaufen'
+            : 'Target: Exploit thermal belts, tap magma pockets & export clean MW'}
+        </span>
       </footer>
     </section>
   );

@@ -826,7 +826,7 @@ export function TurmoilDrillingScreen({
     resolvedPath.length >= 2 && !validation.valid
       ? validation.reasons[0]
       : !isAffordable && resolvedPath.length >= 2
-        ? `Insufficient cash ($${estimate.cost} > $${cash})`
+        ? `Insufficient cash (€${estimate.cost} > €${cash})`
         : null;
   const primaryWarning =
     !primaryError && validation.warnings.length > 0 ? validation.warnings[0] : null;
@@ -1770,9 +1770,9 @@ export function TurmoilDrillingScreen({
               className="tf-btn tf-btn-scan-car"
               onClick={handleDeployScanCar}
               disabled={!canDeployScanCar}
-              title={`Deploy Scan Car echo sweep at X=${scanCarTargetX} ($${SIMULATION_DEFAULTS.echoScanCost})`}
+              title={`Deploy Scan Car echo sweep at X=${scanCarTargetX} (€${SIMULATION_DEFAULTS.echoScanCost})`}
             >
-              🚗 Scan Car (${SIMULATION_DEFAULTS.echoScanCost})
+              🚗 Scan Car (€{SIMULATION_DEFAULTS.echoScanCost})
             </button>
 
             <button
@@ -1787,7 +1787,7 @@ export function TurmoilDrillingScreen({
               }
             >
               {nextSpeedTier
-                ? `⚡ Speed ${nextTierShortLabel} ($${nextSpeedTier.upgradeCost})`
+                ? `⚡ Speed ${nextTierShortLabel} (€${nextSpeedTier.upgradeCost})`
                 : '⚡ Max Speed (Mk IV)'}
             </button>
           </div>

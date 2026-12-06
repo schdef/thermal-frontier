@@ -25,16 +25,15 @@ import {
   startLiveWellDrilling,
   startNewGame,
   startOperation,
-  stopScanCarPatrol,
   submitBid,
   tickSession,
 } from '../../src/game/session';
 
 describe('playable round session', () => {
-  it('creates six deterministic parcels with 3 rival companies and switches selected auction', () => {
+  it('creates 24 deterministic parcels with 3 rival companies and switches selected auction', () => {
     const session = createRoundSession(42);
-    expect(session.parcels).toHaveLength(6);
-    expect(Object.keys(session.auctions)).toHaveLength(6);
+    expect(session.parcels).toHaveLength(24);
+    expect(Object.keys(session.auctions)).toHaveLength(24);
     expect(session.auction.rivals).toHaveLength(3);
 
     const next = selectParcel(session, session.parcels[2].id);
@@ -45,7 +44,7 @@ describe('playable round session', () => {
   it('tracks multi-parcel escrow, awards won parcel, charges surveys, and guards unaffordable purchases', () => {
     let session = createRoundSession(42, 1_000);
     session = submitBid(session, session.auction.nextMinimumBid);
-    expect(session.auction.committedByBidder?.player).toBe(60);
+    expect(session.auction.committedByBidder?.player).toBe(35);
 
     // Force player win on selected parcel
     session = {
@@ -63,8 +62,8 @@ describe('playable round session', () => {
     expect(session.phase).toBe('survey');
     expect(session.ownedParcelIds).toEqual([session.parcels[0].id]);
     expect(session.ownedParcelId).toBe(session.parcels[0].id);
-    expect(session.costs.land).toBe(60);
-    expect(session.ledger.some((e) => e.category === 'land' && e.amount === 60)).toBe(true);
+    expect(session.costs.land).toBe(35);
+    expect(session.ledger.some((e) => e.category === 'land' && e.amount === 35)).toBe(true);
 
     // 1-parcel-per-company: all 4 operators received 1 distinct parcel, surplus closed
     expect(Object.keys(session.assignedParcelByCompany ?? {})).toHaveLength(4);
@@ -204,11 +203,11 @@ describe('playable round session', () => {
     expect(session.phase).toBe('operate');
     expect(session.plant.operatingState).toBe('running');
 
-    // Dispatch first Scan Car to drop-off point -> costs $35, queues 4-6 random scans around drop-off
+    // Dispatch first Scan Car to drop-off point -> costs €150, queues 4-6 random scans around drop-off
     const res1 = parcel.reservoirs[0];
-    session = dispatchScanCar(session, res1.center.x, false);
+    session = dispatchScanCar(session, res1.center.x);
     expect(session.plant.scanCars).toHaveLength(1);
-    expect(session.costs.survey).toBe(35);
+    expect(session.costs.survey).toBe(150);
     expect(session.ledger.at(-1)?.category).toBe('survey');
     const plannedStops = 1 + (session.plant.scanCars[0].pendingScanTargets?.length ?? 0);
     expect(plannedStops).toBeGreaterThanOrEqual(4);
@@ -224,21 +223,16 @@ describe('playable round session', () => {
     const uniqueScanPositions = new Set((session.echoScans ?? []).map((s) => s.scanX));
     expect(uniqueScanPositions.size).toBeGreaterThanOrEqual(4);
 
-    // Every Scan Car deployment always costs $35, and multiple concurrent cars can be bought
-    const cashBeforePatrol = session.cash;
-    session = dispatchScanCar(session, 25, true);
-    expect(session.cash).toBe(cashBeforePatrol - 35);
-    expect(session.plant.scanCars).toHaveLength(1);
-    expect(session.plant.scanCars[0].state).toBe('patrolling');
-
-    session = dispatchScanCar(session, 75, false);
-    expect(session.cash).toBe(cashBeforePatrol - 70);
-    expect(session.plant.scanCars).toHaveLength(2);
-
-    // Stopping patrol removes patrolling car so it disappears cleanly
-    session = stopScanCarPatrol(session);
+    // Every Scan Car deployment always costs €150, and multiple concurrent cars can be bought
+    const cashBeforeMulti = session.cash;
+    session = dispatchScanCar(session, 25);
+    expect(session.cash).toBe(cashBeforeMulti - 150);
     expect(session.plant.scanCars).toHaveLength(1);
     expect(session.plant.scanCars[0].state).toBe('driving');
+
+    session = dispatchScanCar(session, 75);
+    expect(session.cash).toBe(cashBeforeMulti - 300);
+    expect(session.plant.scanCars).toHaveLength(2);
 
     // Start live drilling well from rig anchor; starting point persists at last drilled surface X
     session = startLiveWellDrilling(session, [
@@ -282,7 +276,7 @@ describe('playable round session', () => {
     expect(granted.cash).toBe(2_000);
     expect(granted.startingCash).toBe(2_000);
     expect(granted.salesRevenue).toBe(0);
-    expect(granted.notice).toBe('Testing grant: +$1,000 credits added.');
+    expect(granted.notice).toBe('Testing grant: +€1,000 credits added.');
     expect(granted.auction.playerBudget).toBe(2_000);
 
     const grantEntries = granted.ledger.filter((e) => e.category === 'grant');
@@ -346,11 +340,11 @@ describe('playable round session', () => {
       amount: 250,
     });
 
-    // Rejects relocation if cash < $250
+    // Rejects relocation if cash < €250
     const broke = relocateDrillRig({ ...moved, cash: 200 }, 76);
     expect(broke.cash).toBe(200);
     expect(broke.plant.rigX).toBe(24);
-    expect(broke.notice).toContain('$250');
+    expect(broke.notice).toContain('€250');
   });
 
   it('awards a $1,000 or $2,000 diamond bonus into cash, revenue, and ledger upon live drilling completion', () => {

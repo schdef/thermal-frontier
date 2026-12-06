@@ -1,3 +1,4 @@
+import { useI18n } from '../i18n/I18nContext';
 import type {
   PlantTelemetry,
   ResourceDepletion,
@@ -15,16 +16,11 @@ export interface RoundReportScreenProps {
   telemetry?: PlantTelemetry;
   mineralsDiscovered?: number;
   groundStabilityScore?: number;
+  drilledLavaFields?: number;
+  drilledCreditPotential?: number;
   onContinue: () => void;
   onNewGame?: () => void;
   onResetGame?: () => void;
-}
-
-function formatSignedCurrency(amount: number): string {
-  const rounded = Math.round(amount);
-  if (rounded < 0) return `−$${Math.abs(rounded).toLocaleString()}`;
-  if (rounded > 0) return `+$${rounded.toLocaleString()}`;
-  return '$0';
 }
 
 function formatSignedPercent(pct: number): string {
@@ -42,10 +38,14 @@ export function RoundReportScreen({
   telemetry,
   mineralsDiscovered,
   groundStabilityScore,
+  drilledLavaFields,
+  drilledCreditPotential,
   onContinue,
   onNewGame,
   onResetGame,
 }: RoundReportScreenProps) {
+  const { lang, signedMoney, money } = useI18n();
+  const isDe = lang === 'de';
   const isPositive = totalProfit > 0;
   const isNegative = totalProfit < 0;
   const profitClass = isPositive
@@ -85,15 +85,27 @@ export function RoundReportScreen({
 
   const feedbackHeadline = isPositive
     ? roiPercent >= 25
-      ? 'Strong geothermal return!'
-      : 'Profitable extraction round.'
-    : 'Operating costs exceeded revenue.';
+      ? isDe
+        ? 'Starke Geothermie-Rendite!'
+        : 'Strong geothermal return!'
+      : isDe
+        ? 'Profitable Förderrunde.'
+        : 'Profitable extraction round.'
+    : isDe
+      ? 'Betriebskosten überstiegen den Umsatz.'
+      : 'Operating costs exceeded revenue.';
 
   const feedbackBody = isPositive
     ? thermalPercent >= 75
-      ? 'Reservoir depletion is high — watch reinjection return flow and survey deeper pockets next round.'
-      : 'Balanced well placement and market timing kept margins healthy.'
-    : 'Survey carefully before bidding high, avoid fault/aquifer penalties, and export when market prices peak.';
+      ? isDe
+        ? 'Hohe Reservoir-Ausschöpfung — wähle nächste Runde Nachbarfelder in aktiven Hitzegürteln.'
+        : 'Reservoir depletion is high — watch reinjection return flow and survey neighboring hot belt sectors next round.'
+      : isDe
+        ? 'Saubere Bohrung und Transporter-Taktung hielten deine Marge gesund.'
+        : 'Balanced well placement and market timing kept margins healthy.'
+    : isDe
+      ? 'Nutze in der nächsten Auktion günstige Felder nahe ertragreicher Vorrunden-Sektoren.'
+      : 'Survey carefully before bidding high, avoid overflow/fault penalties, and target rich neighbors next round.';
 
   return (
     <section
@@ -107,13 +119,17 @@ export function RoundReportScreen({
             🏁
           </span>
           <div className="tf-screen-title-copy">
-            <h1 id="report-heading">Round Report</h1>
-            <span>Your performance this round</span>
+            <h1 id="report-heading">{isDe ? 'Rundenbericht' : 'Round Report'}</h1>
+            <span>
+              {isDe ? 'Deine Leistung in dieser Runde' : 'Your performance this round'}
+            </span>
           </div>
         </div>
 
         <div className="tf-screen-meta-pills">
-          <span className="tf-pill">Round {campaignRound} Completed</span>
+          <span className="tf-pill">
+            {isDe ? `Runde ${campaignRound} abgeschlossen` : `Round ${campaignRound} Completed`}
+          </span>
         </div>
       </header>
 
@@ -124,9 +140,11 @@ export function RoundReportScreen({
           <article className="tf-report-card tf-report-card--profit">
             <div className="tf-report-hero-top">
               <div className="tf-profit-hero-left">
-                <span className="tf-card-label">⭐ Total Profit</span>
+                <span className="tf-card-label">
+                  {isDe ? '⭐ Gesamtgewinn' : '⭐ Total Profit'}
+                </span>
                 <div className={`tf-giant-profit-number ${profitClass}`}>
-                  {formatSignedCurrency(totalProfit)}
+                  {signedMoney(totalProfit)}
                 </div>
               </div>
 
@@ -148,22 +166,36 @@ export function RoundReportScreen({
                 <strong>{formatSignedPercent(roiPercent)}</strong>
               </div>
               <div className="tf-kpi-chip">
-                <span>Exported</span>
+                <span>{isDe ? 'Exportiert' : 'Exported'}</span>
                 <strong>{exportedMWh} MWh</strong>
               </div>
               <div className="tf-kpi-chip">
-                <span>Efficiency</span>
+                <span>{isDe ? 'Effizienz' : 'Efficiency'}</span>
                 <strong>{efficiencyPct}%</strong>
               </div>
               <div className="tf-kpi-chip">
-                <span>Wells</span>
+                <span>{isDe ? 'Bohrungen' : 'Wells'}</span>
                 <strong>{wellsCount}</strong>
               </div>
+              {typeof drilledLavaFields === 'number' && (
+                <div className="tf-kpi-chip">
+                  <span>{isDe ? 'Lavafelder' : 'Lava Fields'}</span>
+                  <strong>🔥 {drilledLavaFields}</strong>
+                </div>
+              )}
+              {typeof drilledCreditPotential === 'number' && (
+                <div className="tf-kpi-chip">
+                  <span>{isDe ? 'Feld-Potenzial' : 'Field Potential'}</span>
+                  <strong>{money(drilledCreditPotential)}</strong>
+                </div>
+              )}
             </div>
           </article>
 
           <div className="tf-report-financial-ledger">
-            <h2 className="tf-ledger-heading">Revenue &amp; Cost Breakdown</h2>
+            <h2 className="tf-ledger-heading">
+              {isDe ? 'Einnahmen & Kosten' : 'Revenue & Cost Breakdown'}
+            </h2>
             <div className="tf-ledger-lines-grid">
               {lines.map((line, idx) => (
                 <div
@@ -181,14 +213,16 @@ export function RoundReportScreen({
         {/* Right Column: Resource Depletion Bars + Constructive Feedback */}
         <div className="tf-report-col">
           <article className="tf-report-card tf-report-card--depletion">
-            <span className="tf-card-label">Resource Depletion</span>
+            <span className="tf-card-label">
+              {isDe ? 'Ressourcen-Verbrauch' : 'Resource Depletion'}
+            </span>
 
             <div className="tf-depletion-bars-stack">
               <div>
                 <div className="tf-depletion-label">
-                  <span>🔥 Thermal Energy</span>
+                  <span>{isDe ? '🔥 Wärmeenergie' : '🔥 Thermal Energy'}</span>
                   <span className="tf-depletion-sub">
-                    ({100 - thermalPercent}% left)
+                    ({100 - thermalPercent}% {isDe ? 'übrig' : 'left'})
                   </span>
                   <strong className="tf-depletion-percent">
                     {thermalPercent}%
@@ -204,10 +238,10 @@ export function RoundReportScreen({
 
               <div>
                 <div className="tf-depletion-label">
-                  <span>💎 Minerals</span>
+                  <span>{isDe ? '💎 Minerale' : '💎 Minerals'}</span>
                   {typeof mineralsDiscovered === 'number' && (
                     <span className="tf-depletion-sub">
-                      ({mineralsDiscovered} found)
+                      ({mineralsDiscovered} {isDe ? 'gefunden' : 'found'})
                     </span>
                   )}
                   <strong className="tf-depletion-percent">
@@ -224,7 +258,7 @@ export function RoundReportScreen({
 
               <div>
                 <div className="tf-depletion-label">
-                  <span>🌱 Stable Ground</span>
+                  <span>{isDe ? '🌱 Bodenstabilität' : '🌱 Stable Ground'}</span>
                   <strong className="tf-depletion-percent">
                     {groundPercent}%
                   </strong>
@@ -256,7 +290,7 @@ export function RoundReportScreen({
                 className="tf-btn tf-btn--quiet"
                 onClick={onNewGame}
               >
-                New Game
+                {isDe ? 'Neues Spiel' : 'New Game'}
               </button>
             )}
             {onResetGame && (
@@ -265,7 +299,7 @@ export function RoundReportScreen({
                 className="tf-btn tf-btn--quiet"
                 onClick={onResetGame}
               >
-                Reset
+                {isDe ? 'Zurücksetzen' : 'Reset'}
               </button>
             )}
           </div>
@@ -276,7 +310,7 @@ export function RoundReportScreen({
           className="tf-btn-report-continue"
           onClick={onContinue}
         >
-          Continue ▶
+          {isDe ? 'Weiter ▶' : 'Continue ▶'}
         </button>
       </footer>
     </section>

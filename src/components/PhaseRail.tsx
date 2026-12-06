@@ -1,5 +1,6 @@
 import type { KeyboardEvent } from 'react';
 import type { RoundPhase } from '../game/session';
+import { useI18n } from '../i18n/I18nContext';
 
 export interface PhaseRailProps {
   phase: RoundPhase;
@@ -28,8 +29,15 @@ function normalizePhaseToStep(phase: RoundPhase): RoundPhase {
 }
 
 export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRailProps) {
+  const { lang, t } = useI18n();
   const normalizedPhase = normalizePhaseToStep(phase);
   const currentIndex = PHASES.findIndex((item) => item.id === normalizedPhase);
+  const labelFor = (id: RoundPhase): string => {
+    if (id === 'planet') return t.phases.planet;
+    if (id === 'auction') return t.phases.auction;
+    if (id === 'operate') return t.phases.liveOps;
+    return t.phases.report;
+  };
 
   const resolveTargetPhase = (itemId: RoundPhase): RoundPhase => {
     if (itemId !== 'operate') return itemId;
@@ -78,6 +86,7 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
         const isDisabled = isItemDisabled(item.id, state === 'current');
         const clickable = Boolean(onSelectPhase) && !isDisabled;
         const targetPhase = resolveTargetPhase(item.id);
+        const localizedLabel = labelFor(item.id);
 
         return (
           <div
@@ -85,8 +94,8 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
               clickable ? 'is-clickable' : ''
             }`}
             key={item.id}
-            title={item.label}
-            aria-label={item.label}
+            title={localizedLabel}
+            aria-label={localizedLabel}
             aria-current={state === 'current' ? 'step' : undefined}
             aria-disabled={isDisabled || undefined}
             onClick={() => clickable && onSelectPhase?.(targetPhase)}
@@ -98,13 +107,19 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
               {state === 'complete' ? '✓' : item.number}
             </span>
             <span className="tf-phase-copy">
-              <strong>{item.label}</strong>
+              <strong>{localizedLabel}</strong>
               <small>
                 {state === 'current'
-                  ? 'Now'
+                  ? lang === 'de'
+                    ? 'Aktiv'
+                    : 'Now'
                   : state === 'complete'
-                    ? 'Done'
-                    : 'Next'}
+                    ? lang === 'de'
+                      ? 'Fertig'
+                      : 'Done'
+                    : lang === 'de'
+                      ? 'Danach'
+                      : 'Next'}
               </small>
             </span>
           </div>

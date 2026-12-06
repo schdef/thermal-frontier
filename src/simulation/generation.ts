@@ -8,6 +8,7 @@ import {
 import { randomBetween, seededRandom } from './random';
 import type {
   Aquifer,
+  DrilledFieldHistoryEntry,
   FaultHint,
   FaultObstacle,
   FaultSeverity,
@@ -63,17 +64,76 @@ export function computeReservoirCapacityTH(
 }
 
 /**
+ * Estimate gross thermal + diamond credit potential of a parcel for post-round map intelligence.
+ */
+export function estimateParcelCreditPotential(parcel: Parcel): number {
+  const thermalHeat = parcel.reservoirs.reduce(
+    (sum, r) => sum + (r.initialHeat ?? 0) * ((r.initialTemperature ?? r.temperature ?? 280) / 360),
+    0,
+  );
+  const mineralCredits = (parcel.minerals ?? []).reduce(
+    (sum, m) => sum + (m.bonusCash ?? 0) * 0.4 + m.value * 0.5,
+    0,
+  );
+  return Math.max(250, Math.round(thermalHeat * 0.36 + mineralCredits));
+}
+
+/**
+ * Evaluate a continuous 2D spatial thermal belt score (0.12..0.98) across the
+ * 6x4 planet sector map so adjacent sectors form coherent magma belts and cooler basins.
+ */
+function computeSpatialThermalBeltScores(
+  planetSeed: number,
+  count: number,
+  cols: number = SIMULATION_DEFAULTS.parcelGridCols,
+  rows: number = SIMULATION_DEFAULTS.parcelGridRows,
+): number[] {
+  const beltRng = seededRandom((Math.imul(planetSeed ^ 0x51f23c1b, 2246822519) >>> 0) || 1);
+  // 2 main thermal plumes + 1 secondary rift ridge connecting across nearby sectors
+  const plumeCount = 2 + (beltRng() > 0.45 ? 1 : 0);
+  const plumes = Array.from({ length: plumeCount }, () => ({
+    x: randomBetween(beltRng, 0.5, cols - 1.5),
+    y: randomBetween(beltRng, 0.4, rows - 1.4),
+    sigmaX: randomBetween(beltRng, 1.05, 1.75),
+    sigmaY: randomBetween(beltRng, 0.85, 1.45),
+    strength: randomBetween(beltRng, 0.65, 1.0),
+  }));
+
+  return Array.from({ length: count }, (_, idx) => {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    let signal = 0;
+    for (const p of plumes) {
+      const dx = (col - p.x) / p.sigmaX;
+      const dy = (row - p.y) / p.sigmaY;
+      signal = Math.max(signal, p.strength * Math.exp(-0.5 * (dx * dx + dy * dy)));
+    }
+    const micro = randomBetween(beltRng, -0.06, 0.08);
+    return Math.round(clamp(signal * 0.9 + micro, 0.12, 0.98) * 100) / 100;
+  });
+}
+
+/**
  * Generate deterministic parcels for any PlanetConfig using Mulberry32 PRNG.
- * Produces underground geology (4-8 varied reservoirs, layers, aquifers, faults, minerals)
- * and correlated 2D top-down surfaceFeatures without leaking reservoir data in publicClues.
+ * Produces underground geology (4-8 varied reservoirs correlated to spatial thermal belts,
+ * layers, aquifers, faults, minerals) and correlated 2D top-down surfaceFeatures without
+ * leaking exact subsurface reservoir geometry in publicClues.
  */
 export function generatePlanetParcels(
   planet: PlanetConfig,
   seed: number,
   count = SIMULATION_DEFAULTS.parcelCount,
-  options?: { idPrefix?: string },
+  options?: {
+    idPrefix?: string;
+    planetSeed?: number;
+    drilledHistoryByCell?: Record<number, DrilledFieldHistoryEntry>;
+  },
 ): Parcel[] {
   const random = seededRandom(seed);
+  const planetSeed = options?.planetSeed ?? seed;
+  const cols = SIMULATION_DEFAULTS.parcelGridCols;
+  const rows = Math.max(1, Math.ceil(count / cols));
+  const beltScores = computeSpatialThermalBeltScores(planetSeed, count, cols, rows);
   const templates = planet.biomeTemplates.length > 0 ? planet.biomeTemplates : ZEPHYR_7_CONFIG.biomeTemplates;
   const [minThermalC, maxThermalC] = planet.thermalPotentialRange;
   const [minMineralVal, maxMineralVal] = planet.mineralPotentialRange;
@@ -81,6 +141,10 @@ export function generatePlanetParcels(
   const idPrefix = options?.idPrefix ?? planet.id;
 
   return Array.from({ length: count }, (_, parcelIndex) => {
+    const col = parcelIndex % cols;
+    const row = Math.floor(parcelIndex / cols);
+    const thermalBeltScore = beltScores[parcelIndex] ?? 0.5;
+    const previousRoundInfo = options?.drilledHistoryByCell?.[parcelIndex];
     const biome = templates[parcelIndex % templates.length];
     const name = BIOME_NAMES[biome];
     const parcelId = `${idPrefix}-parcel-${parcelIndex + 1}`;
@@ -157,7 +221,14 @@ export function generatePlanetParcels(
     const extraRng = seededRandom(
       (Math.imul(seed ^ 0x9e3779b9, 2654435761) + (parcelIndex + 1) * 1013904223) >>> 0,
     );
-    const totalReservoirCount = 4 + Math.floor(extraRng() * 5);
+    // Spatially connected thermal belts yield 6-8 reservoirs; cooler basins yield 4-5 pockets.
+    const beltBonusCount =
+      thermalBeltScore >= 0.72
+        ? 2 + Math.floor(extraRng() * 3) // 6-8 total
+        : thermalBeltScore >= 0.45
+          ? 1 + Math.floor(extraRng() * 3) // 5-7 total
+          : Math.floor(extraRng() * 2); // 4-5 total
+    const totalReservoirCount = clamp(4 + beltBonusCount, 4, 8);
 
     for (let rIdx = 2; rIdx < totalReservoirCount; rIdx += 1) {
       let sizeTier: 'small' | 'medium' | 'large';
@@ -165,10 +236,21 @@ export function generatePlanetParcels(
         sizeTier = 'small';
       } else if (rIdx === 3) {
         const roll = extraRng();
-        sizeTier = roll < 0.5 ? 'large' : 'small';
+        sizeTier = roll < (thermalBeltScore >= 0.6 ? 0.65 : 0.4) ? 'large' : 'small';
       } else {
         const roll = extraRng();
-        sizeTier = roll < 0.45 ? 'small' : roll < 0.8 ? 'medium' : 'large';
+        sizeTier =
+          thermalBeltScore >= 0.6
+            ? roll < 0.25
+              ? 'small'
+              : roll < 0.6
+                ? 'medium'
+                : 'large'
+            : roll < 0.55
+              ? 'small'
+              : roll < 0.85
+                ? 'medium'
+                : 'large';
       }
 
       const radius =
@@ -227,7 +309,7 @@ export function generatePlanetParcels(
           maxThermalC,
         ),
       );
-      const density = randomBetween(extraRng, 0.9, 1.1);
+      const density = randomBetween(extraRng, 0.88, 1.08) * (0.85 + thermalBeltScore * 0.28);
       const initialHeat = computeReservoirCapacityTH(radius, density, heatPerRadiusSq);
       const resType: Reservoir['type'] =
         biome === 'crystal' && chosenY > 68
@@ -486,6 +568,10 @@ export function generatePlanetParcels(
       name,
       planetId: planet.id,
       biome,
+      mapPosition: { col, row, cellIndex: parcelIndex },
+      thermalBeltScore,
+      alreadyDrilled: Boolean(previousRoundInfo),
+      ...(previousRoundInfo ? { previousRoundInfo } : {}),
       publicClues,
       surfaceFeatures,
       layers,

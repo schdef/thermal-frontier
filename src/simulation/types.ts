@@ -169,11 +169,26 @@ export interface ParcelPublicClues {
   stabilityHint?: 'unstable' | 'moderate' | 'stable';
 }
 
+export interface DrilledFieldHistoryEntry {
+  cellIndex: number;
+  col: number;
+  row: number;
+  roundDrilled: number;
+  drilledBy: 'player' | 'rival';
+  lavaFieldCount: number;
+  potentialCredits: number;
+  earnedCredits?: number;
+}
+
 export interface Parcel {
   id: string;
   name?: string;
   planetId?: string;
   biome?: ParcelBiome;
+  mapPosition?: { col: number; row: number; cellIndex: number };
+  thermalBeltScore?: number;
+  alreadyDrilled?: boolean;
+  previousRoundInfo?: DrilledFieldHistoryEntry;
   publicClues: ParcelPublicClues;
   surfaceFeatures?: ParcelSurfaceFeatures;
   layers: GeologyLayer[];
@@ -318,7 +333,7 @@ export interface RoverUpgradeTier {
   description: string;
 }
 
-export type ScanCarState = 'driving' | 'scanning' | 'patrolling' | 'idle';
+export type ScanCarState = 'driving' | 'scanning' | 'idle';
 
 /** Free-roaming or dispatchable surface seismic/echo scan car entity. */
 export interface ScanCarEntity {

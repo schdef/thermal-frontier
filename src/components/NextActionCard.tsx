@@ -1,4 +1,5 @@
 import type { RoundPhase } from '../game/session';
+import { useI18n } from '../i18n/I18nContext';
 
 export interface NextActionCardProps {
   phase: RoundPhase;
@@ -58,7 +59,19 @@ const actionCopy: Record<RoundPhase, { eyebrow: string; title: string; body: str
 };
 
 export function NextActionCard({ phase, notice, visible = false }: NextActionCardProps) {
-  const copy = actionCopy[phase];
+  const { lang } = useI18n();
+  const baseCopy = actionCopy[phase];
+  const deHints: Partial<Record<RoundPhase, { eyebrow: string; title: string; cue: string }>> = {
+    planet: { eyebrow: 'Orbit', title: 'Planetendaten prüfen und landen.', cue: 'Runde starten für die Auktion' },
+    auction: { eyebrow: 'Erster Schritt', title: 'Sektor auf der 24-Felder-Karte ersteigern.', cue: 'Wähle ein Landfeld in einem Hitzegürtel' },
+    operate: { eyebrow: 'Betrieb läuft', title: 'Scannen, bohren und Transporter koordinieren.', cue: 'Halte alle Bohrlöcher besetzt' },
+    settled: { eyebrow: 'Runde abgeschlossen', title: 'Gewinn, Verlust und Lavafelder auswerten.', cue: 'Bericht öffnen und nächstes Feld wählen' },
+    report: { eyebrow: 'Runde abgeschlossen', title: 'Gewinn, Verlust und Lavafelder auswerten.', cue: 'Bericht öffnen und nächstes Feld wählen' },
+  };
+  const copy =
+    lang === 'de' && deHints[phase]
+      ? { ...baseCopy, ...deHints[phase] }
+      : baseCopy;
   return (
     <section
       className={`tf-next-action ${visible ? 'is-visible' : 'is-hidden'}`}

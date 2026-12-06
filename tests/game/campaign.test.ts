@@ -34,12 +34,12 @@ import { generatePlanetParcels } from '../../src/simulation/generation';
 import { computePlantTelemetry } from '../../src/simulation/reservoir';
 
 describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
-  it('generates 6 distinct Zephyr-7 parcel biomes with >=2 reservoirs, faults, minerals, and 2D surface features', () => {
+  it('generates 24 Zephyr-7 parcels cycling 6 distinct biomes with >=4 reservoirs, faults, minerals, and 2D surface features', () => {
     const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, 42);
-    expect(parcels).toHaveLength(6);
+    expect(parcels).toHaveLength(24);
 
-    const biomes = parcels.map((p) => p.biome);
-    expect(biomes).toEqual(['volcanic', 'ice', 'forest', 'crystal', 'desert', 'basalt']);
+    const firstSixBiomes = parcels.slice(0, 6).map((p) => p.biome);
+    expect(firstSixBiomes).toEqual(['volcanic', 'ice', 'forest', 'crystal', 'desert', 'basalt']);
 
     for (let i = 0; i < 6; i++) {
       const parcel = parcels[i];
@@ -98,11 +98,11 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
 
     session = submitBid(session, session.auction.nextMinimumBid);
     expect(session.auction.highBidder).toBe('player');
-    expect(session.auction.currentBid).toBe(60);
-    expect(session.auction.committedByBidder?.player).toBe(60);
+    expect(session.auction.currentBid).toBe(35);
+    expect(session.auction.committedByBidder?.player).toBe(35);
 
     session = advanceAuctionTime(session, 1);
-    expect(session.auction.currentBid).toBeGreaterThanOrEqual(60);
+    expect(session.auction.currentBid).toBeGreaterThanOrEqual(35);
   });
 
   it('Stage 3: 2D Surface Survey scans coordinates without leaking hidden reservoirs', () => {
@@ -210,10 +210,10 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(telemetry.powerMW).toBeGreaterThan(50);
 
     session = setMarketVehicleAllocation(session, 'east', 1);
-    session = advanceOperation(session, 10, 1);
+    session = advanceOperation(session, 25, 1);
     expect(session.powerGeneratedMWh).toBeGreaterThan(0);
     expect(session.salesRevenue).toBeGreaterThan(0);
-    expect(session.plant.roundTimeRemainingSeconds).toBe(590);
+    expect(session.plant.roundTimeRemainingSeconds).toBe(575);
 
     session = toggleReturnFluidLoop(session);
     expect(session.returnFluidLoopActive).toBe(false);
@@ -294,8 +294,11 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(session.roundHistory[0].round).toBe(1);
     expect(session.roundHistory[0].profit).toBe(1_000);
     expect(session.phase).toBe('auction');
-    expect(session.parcels).toHaveLength(6);
+    expect(session.parcels).toHaveLength(24);
     expect(session.parcels[0].id).toBe('zephyr-7-parcel-1');
+    expect(session.parcels[0].alreadyDrilled).toBe(true);
+    expect(session.parcels[0].previousRoundInfo?.lavaFieldCount).toBeGreaterThanOrEqual(4);
+    expect(session.parcels[0].previousRoundInfo?.potentialCredits).toBeGreaterThan(0);
     expect(session.cash).toBeGreaterThanOrEqual(1_000);
 
     expect(session.ownedParcelId).toBeUndefined();
@@ -304,10 +307,11 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(session.surveys).toEqual([]);
     expect(session.plant.roundTimeRemainingSeconds).toBe(600);
 
+    const openParcelR2 = session.parcels.find((p) => !p.alreadyDrilled) ?? session.parcels[1];
     session = {
       ...session,
-      ownedParcelId: session.parcels[1].id,
-      ownedParcelIds: [session.parcels[1].id],
+      ownedParcelId: openParcelR2.id,
+      ownedParcelIds: [openParcelR2.id],
       salesRevenue: 3_000,
       costs: { land: 600, survey: 100, drilling: 300, pipes: 100, upgrades: 100, operating: 100 },
       startingHeat: 1_200,
@@ -321,12 +325,13 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
     expect(session.totalCampaignProfit).toBe(1_000 + (3000 - 1300));
     expect(session.roundHistory).toHaveLength(2);
     expect(session.roundHistory[1].round).toBe(2);
-    expect(session.parcels).toHaveLength(6);
+    expect(session.parcels).toHaveLength(24);
     expect(session.phase).toBe('auction');
 
     // Keep purchaseSurvey import exercised
+    const openParcelR3 = session.parcels.find((p) => !p.alreadyDrilled) ?? session.parcels[0];
     const surveyed = purchaseSurvey(
-      { ...session, phase: 'survey', ownedParcelId: session.parcels[0].id, ownedParcelIds: [session.parcels[0].id] },
+      { ...session, phase: 'survey', ownedParcelId: openParcelR3.id, ownedParcelIds: [openParcelR3.id] },
       'surface-scanner',
     );
     expect(surveyed.costs.survey).toBe(40);

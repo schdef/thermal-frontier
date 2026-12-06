@@ -18,11 +18,11 @@ import { RIVAL_COMPANIES, SIMULATION_DEFAULTS } from '../../src/simulation/const
 import { generateCaldera7Parcels } from '../../src/simulation/generation';
 
 describe('live ascending multi-parcel auctions', () => {
-  it('initializes all 6 parcels with all 3 rival companies and seeded valuations', () => {
+  it('initializes all 24 parcels with all 3 rival companies and seeded valuations', () => {
     const parcels = generateCaldera7Parcels(42);
     const auctions = createAuctionSet(parcels, { playerCash: 1_000, seed: 42 });
 
-    expect(Object.keys(auctions)).toHaveLength(6);
+    expect(Object.keys(auctions)).toHaveLength(24);
     for (const parcel of parcels) {
       const state = auctions[parcel.id];
       expect(state.status).toBe('open');
@@ -223,7 +223,8 @@ describe('live ascending multi-parcel auctions', () => {
     );
     expect(lowState.status).toBe('ended');
     expect(lowState.winnerId).toBe('player');
-    expect(lowState.finalPrice).toBe(60);
+    expect(lowState.finalPrice).toBe(lowState.openingBid + lowState.minimumIncrement);
+    expect(lowState.finalPrice).toBe(35);
   });
 
   it('settles all 6 auctions cleanly when countdown expires or all competitors withdraw', () => {
@@ -298,21 +299,22 @@ describe('live ascending multi-parcel auctions', () => {
     state = placeBid(state, 'player', state.nextMinimumBid);
     const countAfterPlayerBid = state.bidHistory!.length;
 
-    // Tick 1s -> cooldown drops from 2.5 to 1.5; rival MUST NOT bid while cooldown > 0
+    // Tick 1s -> cooldown drops by 1s; rival MUST NOT bid while cooldown > 0
+    const cdStart = SIMULATION_DEFAULTS.rivalBidCooldownSeconds;
     state = advanceAuction(state, 1, 77);
-    expect(state.rivalCooldowns?.[rivalId]).toBeCloseTo(1.5, 5);
+    expect(state.rivalCooldowns?.[rivalId]).toBeCloseTo(cdStart - 1, 5);
     expect(state.bidHistory).toHaveLength(countAfterPlayerBid);
 
-    // Tick 1s -> cooldown drops from 1.5 to 0.5; rival STILL MUST NOT bid
-    state = advanceAuction(state, 1, 77);
+    // Tick (cdStart - 1.5)s -> cooldown drops to 0.5; rival STILL MUST NOT bid
+    state = advanceAuction(state, cdStart - 1.5, 77);
     expect(state.rivalCooldowns?.[rivalId]).toBeCloseTo(0.5, 5);
     expect(state.bidHistory).toHaveLength(countAfterPlayerBid);
 
     // Tick 0.5s -> cooldown reaches 0; now rival can consider bidding again
     state = advanceAuction(state, 0.5, 77);
     expect(state.rivalCooldowns?.[rivalId]).toBeGreaterThanOrEqual(0);
-    // Continue a few ticks to confirm rival actually resumes bidding once cooldown <= 0
-    for (let step = 0; step < 10; step += 1) {
+    // Continue ticks to confirm calmer rival resumes bidding once cooldown <= 0
+    for (let step = 0; step < 20; step += 1) {
       if (state.highBidder === rivalId) break;
       state = advanceAuction(state, 1, 77);
     }
@@ -404,12 +406,53 @@ describe('live ascending multi-parcel auctions', () => {
       }
     }
 
-    // All 4 companies (player + 3 rivals) finish with 1 parcel each; 2 surplus parcels unassigned
+    // All 4 companies (player + 3 rivals) finish with 1 parcel each; 20 surplus parcels unassigned
     expect(winners).toHaveLength(4);
     expect(winners).toEqual(expect.arrayContaining(['player', 'rival-1', 'rival-2', 'rival-3']));
     expect(new Set(winners).size).toBe(4);
-    expect(unassigned).toHaveLength(2);
+    expect(unassigned).toHaveLength(20);
     expect(finalizedA[p1].assignedParcelByCompany?.player).toBe(p1);
     expect(Object.keys(finalizedA[p1].assignedParcelByCompany ?? {})).toHaveLength(4);
+  });
+
+  it('skips alreadyDrilled sectors and leaves uncontested cheap fields across 24 parcels', () => {
+    const baseParcels = generateCaldera7Parcels(88);
+    const parcelsWithDrilled = baseParcels.map((p, idx) =>
+      idx === 0 || idx === 5
+        ? {
+            ...p,
+            alreadyDrilled: true,
+            previousRoundInfo: {
+              cellIndex: idx,
+              col: idx % 6,
+              row: Math.floor(idx / 6),
+              roundDrilled: 1,
+              drilledBy: idx === 0 ? ('player' as const) : ('rival' as const),
+              lavaFieldCount: 7,
+              potentialCredits: 2_600,
+              earnedCredits: idx === 0 ? 2_800 : undefined,
+            },
+          }
+        : p,
+    );
+
+    let auctions = createAuctionSet(parcelsWithDrilled, { playerCash: 1_000, seed: 88 });
+    expect(auctions[parcelsWithDrilled[0].id].status).toBe('ended');
+    expect(auctions[parcelsWithDrilled[0].id].winnerId).toBeNull();
+    expect(auctions[parcelsWithDrilled[5].id].status).toBe('ended');
+
+    // Run 30s of calmer ticks across all 24 parcels: plenty of open parcels stay cheap/uncontested
+    for (let t = 0; t < 30; t += 1) {
+      auctions = tickAuctions(auctions, 1, 88);
+    }
+    const lowCostOpen = parcelsWithDrilled.filter(
+      (p) => !p.alreadyDrilled && auctions[p.id].status === 'open' && auctions[p.id].currentBid <= 45,
+    );
+    expect(lowCostOpen.length).toBeGreaterThanOrEqual(10);
+
+    // Finalizing ignores alreadyDrilled slots
+    const finalized = finalizeCompanyParcelAssignments(auctions, parcelsWithDrilled, 88);
+    expect(finalized[parcelsWithDrilled[0].id].winnerId).toBeNull();
+    expect(finalized[parcelsWithDrilled[5].id].winnerId).toBeNull();
   });
 });

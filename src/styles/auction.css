@@ -114,10 +114,115 @@
   min-height: 0;
   min-width: 0;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: repeat(2, minmax(0, 1fr));
-  gap: clamp(6px, 1vw, 10px);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: clamp(4px, 0.55vw, 7px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.tf-parcels-map-6x4 .tf-isometric-parcel-card {
+  padding: clamp(4px, 0.55dvh, 6px) clamp(5px, 0.55vw, 7px);
+  gap: 2px;
+  border-radius: 10px;
+}
+
+.tf-parcels-map-6x4 .tf-parcel-num-badge {
+  padding: 1px 5px;
+  font-size: 9px;
+}
+
+.tf-parcels-map-6x4 .tf-parcel-status-tag {
+  padding: 1px 5px;
+  font-size: 8px;
+}
+
+.tf-parcels-map-6x4 .tf-parcel-isometric-art {
+  max-height: 44px;
+}
+
+.tf-parcels-map-6x4 .tf-parcel-card-title {
+  font-size: 10.5px;
+  line-height: 1.15;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tf-parcels-map-6x4 .tf-parcel-clues {
+  font-size: 8.5px;
+  gap: 4px;
+}
+
+.tf-parcels-map-6x4 .tf-parcel-bid-row {
+  font-size: 10px;
+}
+
+.tf-isometric-parcel-card.is-drilled {
+  opacity: 0.76;
+  background: linear-gradient(155deg, rgba(16, 48, 38, 0.85) 0%, rgba(11, 24, 44, 0.92) 100%);
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.tf-isometric-parcel-card.is-near-rich {
+  border-color: rgba(251, 191, 36, 0.58);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.25);
+}
+
+.tf-parcel-status-tag.is-drilled {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+.tf-parcel-status-tag.is-hotspot {
+  background: rgba(251, 191, 36, 0.22);
+  color: #fde68a;
+}
+
+.tf-parcel-drilled-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.14);
+  font-size: 10px;
+  color: #a7f3d0;
+}
+
+.tf-parcel-drilled-summary strong {
+  color: #fde68a;
+}
+
+.tf-dock-history-note,
+.tf-dock-hotspot-note {
+  margin-top: 4px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tf-dock-history-note {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: #a7f3d0;
+}
+
+.tf-dock-hotspot-note {
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+}
+
+@media (max-width: 1180px) {
+  .tf-parcels-grid-2x3 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: auto;
+  }
 }
 
 .tf-isometric-parcel-card {

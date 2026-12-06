@@ -17,69 +17,68 @@
 }
 
 /* --------------------------------------------------------------------------
-   COMPACT TOP OPERATIONS TOOLBAR
+   SINGLE-ROW COMPACT OPERATIONS SWIMLANE (Maximizes Living World Area)
    -------------------------------------------------------------------------- */
 
 .tf-ops-toolbar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 6px 12px;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
   border-bottom: 1px solid var(--tf-border);
   border-radius: 0;
   background: linear-gradient(180deg, rgba(16, 35, 62, 0.98) 0%, rgba(10, 23, 42, 0.98) 100%);
   min-width: 0;
   width: 100%;
   flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
   z-index: 12;
 }
 
-.tf-dock-row {
+.tf-dock-row,
+.tf-ops-swimlane {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
+  gap: 5px;
+  flex-wrap: nowrap;
+  width: 100%;
+  min-width: max-content;
 }
 
 .tf-dock-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 7px;
+  gap: 3px;
+  padding: 2px 4px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid rgba(55, 92, 138, 0.55);
   background: rgba(8, 20, 38, 0.72);
-  min-width: 0;
-  max-width: 100%;
-  flex-wrap: wrap;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
 }
 
 .tf-dock-group-tag {
-  font-size: 10px;
-  font-weight: 900;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--tf-text-muted);
-  padding: 0 5px 0 3px;
-  white-space: nowrap;
+  display: none;
 }
 
 .tf-dock-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-height: 32px;
-  padding: 6px 13px;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 9px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid var(--tf-border-strong);
   background: var(--tf-bg-panel-elevated);
   color: var(--tf-text);
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 800;
-  line-height: 1.15;
+  line-height: 1.1;
   cursor: pointer;
   white-space: nowrap;
   transition: transform 120ms ease, filter 120ms ease, background-color 120ms ease, border-color 120ms ease;
@@ -235,7 +234,7 @@
   color: var(--tf-text-subtle);
 }
 
-.tf-wheel-drum-current {
+.tf-wheel-drum .tf-wheel-drum-current {
   font-size: 12px;
   font-weight: 900;
   color: #ffffff;
@@ -244,14 +243,14 @@
 .tf-depot-fallback-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-height: 28px;
-  padding: 4px 10px;
+  gap: 3px;
+  min-height: 26px;
+  padding: 3px 8px;
   border-radius: var(--tf-radius-pill);
   border: 1px solid rgba(52, 211, 153, 0.45);
   background: rgba(16, 185, 129, 0.14);
   color: #a7f3d0;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 800;
   white-space: nowrap;
 }
@@ -260,17 +259,17 @@
 .tf-dispatch-segment {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 
 .tf-dispatch-btn {
   border: 1px solid transparent;
   border-radius: var(--tf-radius-pill);
-  min-height: 30px;
-  padding: 5px 11px;
+  min-height: 26px;
+  padding: 3px 8px;
   background: transparent;
   color: var(--tf-text-muted);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 800;
   cursor: pointer;
   white-space: nowrap;
@@ -296,13 +295,13 @@
 .tf-clock-play {
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   border: 0;
   border-radius: 50%;
   background: var(--tf-return);
   color: var(--tf-bg-navy-deep);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 900;
   cursor: pointer;
   flex-shrink: 0;
@@ -314,17 +313,17 @@
 
 .tf-clock-speeds {
   display: inline-flex;
-  gap: 4px;
+  gap: 2px;
 }
 
 .tf-clock-speed-btn {
   border: 1px solid transparent;
   border-radius: var(--tf-radius-pill);
-  min-height: 30px;
-  padding: 5px 10px;
+  min-height: 26px;
+  padding: 3px 7px;
   background: transparent;
   color: var(--tf-text-muted);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 800;
   cursor: pointer;
 }
@@ -659,19 +658,21 @@
   }
 
   .tf-ops-toolbar {
-    padding: 5px 6px;
+    padding: 3px 6px;
     gap: 4px;
   }
 
-  .tf-dock-row {
+  .tf-dock-row,
+  .tf-ops-swimlane {
     gap: 4px;
     justify-content: flex-start;
+    flex-wrap: nowrap;
   }
 
   .tf-dock-group {
-    padding: 3px 4px;
-    gap: 4px;
-    flex-wrap: wrap;
+    padding: 2px 3px;
+    gap: 3px;
+    flex-wrap: nowrap;
     border-radius: var(--tf-radius-md);
   }
 
@@ -680,10 +681,10 @@
   }
 
   .tf-dock-pill {
-    min-height: 28px;
-    padding: 5px 9px;
-    font-size: 11px;
-    gap: 4px;
+    min-height: 26px;
+    padding: 4px 8px;
+    font-size: 10.5px;
+    gap: 3px;
   }
 
   .tf-wheel-control {
@@ -710,7 +711,7 @@
     font-size: 8px;
   }
 
-  .tf-wheel-drum-current {
+  .tf-wheel-drum .tf-wheel-drum-current {
     font-size: 10px;
   }
 
@@ -722,14 +723,14 @@
 
   .tf-dispatch-btn {
     min-height: 26px;
-    padding: 4px 8px;
+    padding: 3px 7px;
     font-size: 10.5px;
   }
 
   .tf-clock-group {
-    width: 100%;
-    justify-content: space-between;
-    margin-left: 0;
+    width: auto;
+    justify-content: flex-start;
+    margin-left: auto;
   }
 
   .tf-clock-play {

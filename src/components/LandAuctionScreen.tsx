@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { RIVAL_COMPANIES } from '../simulation/constants';
+import { useI18n } from '../i18n/I18nContext';
+import { RIVAL_COMPANIES, SIMULATION_DEFAULTS } from '../simulation/constants';
 import type { AuctionState, BidderId, Parcel as SimParcel, RivalCompany } from '../simulation/types';
 import type { Parcel as UiParcel } from '../ui/types';
 
@@ -76,8 +77,21 @@ export function LandAuctionScreen({
   onProceedToSurvey,
   onProceedToOperations,
 }: LandAuctionScreenProps) {
+  const { lang, money, compactMoney } = useI18n();
+  const isDe = lang === 'de';
+  const gridCols = SIMULATION_DEFAULTS.parcelGridCols;
+
   const selectedParcel =
-    parcels.find((p) => p.id === selectedParcelId) ?? parcels[0] ?? ({} as UiParcel);
+    parcels.find((p) => p.id === selectedParcelId) ??
+    parcels.find((p) => {
+      const rp = rawParcels?.find((r) => r.id === p.id);
+      return !rp?.alreadyDrilled;
+    }) ??
+    parcels[0] ??
+    ({} as UiParcel);
+
+  const selectedRawParcel = rawParcels?.find((r) => r.id === selectedParcel.id);
+  const isSelectedDrilled = Boolean(selectedRawParcel?.alreadyDrilled);
 
   const selectedAuction = auctions?.[selectedParcel.id];
   const currentBid =
@@ -171,8 +185,57 @@ export function LandAuctionScreen({
     playerWon && (allRivalsSecured || allAuctionsClosed || !auctions),
   );
 
-  // Disable bidding on other parcels once the player secures 1 parcel
-  const canPlayerBidOnSelected = isOpen && !playerWon;
+  // Compute which open map cells neighbor high-credit previously drilled sectors
+  const adjacentRichByParcelId = useMemo(() => {
+    const result: Record<string, { creditValue: number; lavaFieldCount: number; neighborLabel: string }> = {};
+    if (!rawParcels || rawParcels.length === 0) return result;
+    const drilled = rawParcels
+      .map((rp, idx) => {
+        const info = rp.previousRoundInfo;
+        if (!rp.alreadyDrilled || !info) return null;
+        const creditValue = info.earnedCredits ?? info.potentialCredits;
+        const col = rp.mapPosition?.col ?? idx % gridCols;
+        const row = rp.mapPosition?.row ?? Math.floor(idx / gridCols);
+        return {
+          col,
+          row,
+          creditValue,
+          lavaFieldCount: info.lavaFieldCount,
+          label: `${String.fromCharCode(65 + col)}${row + 1}`,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    if (drilled.length === 0) return result;
+
+    const maxCredit = Math.max(...drilled.map((d) => d.creditValue));
+    const richThreshold = Math.max(900, maxCredit * 0.65);
+
+    rawParcels.forEach((rp, idx) => {
+      if (rp.alreadyDrilled) return;
+      const col = rp.mapPosition?.col ?? idx % gridCols;
+      const row = rp.mapPosition?.row ?? Math.floor(idx / gridCols);
+      let best: { creditValue: number; lavaFieldCount: number; neighborLabel: string } | undefined;
+      for (const d of drilled) {
+        if (d.creditValue < richThreshold) continue;
+        if (Math.abs(col - d.col) <= 1 && Math.abs(row - d.row) <= 1) {
+          if (!best || d.creditValue > best.creditValue) {
+            best = {
+              creditValue: d.creditValue,
+              lavaFieldCount: d.lavaFieldCount,
+              neighborLabel: d.label,
+            };
+          }
+        }
+      }
+      if (best) {
+        result[rp.id] = best;
+      }
+    });
+    return result;
+  }, [rawParcels, gridCols]);
+
+  // Disable bidding on other parcels once the player secures 1 parcel or if already drilled
+  const canPlayerBidOnSelected = isOpen && !playerWon && !isSelectedDrilled;
 
   const [bidBump, setBidBump] = useState<number>(0);
   useEffect(() => {
@@ -193,12 +256,24 @@ export function LandAuctionScreen({
   };
 
   const heading = playerWon
-    ? 'Parcel secured'
+    ? isDe
+      ? 'Sektor gesichert'
+      : 'Parcel secured'
     : auctionEnded
-      ? 'Auction ended'
+      ? isDe
+        ? 'Auktion beendet'
+        : 'Auction ended'
       : headingMode === 'board'
-        ? 'Live parcel auction'
-        : 'Land Auction';
+        ? isDe
+          ? 'Live-Sektorauktion'
+          : 'Live parcel auction'
+        : isDe
+          ? 'Landauktion (24 Sektoren)'
+          : 'Land Auction (24 Sectors)';
+
+  const selectedAdjacentRich = selectedParcel.id
+    ? adjacentRichByParcelId[selectedParcel.id]
+    : undefined;
 
   return (
     <section
@@ -218,14 +293,23 @@ export function LandAuctionScreen({
               <h1 id="auction-heading">{heading}</h1>
             )}
             <span>
-              1 Parcel per Company · All 4 Operators Get Land · Public clues only — hidden heat stays unknown.
+              {isDe
+                ? '1 Sektor pro Firma · 4 Betreiber erhalten Land · Gebohrte Felder zeigen Lavafelder & Vorrunden-Kredite.'
+                : '1 Parcel per Company · All 4 Operators Get Land · Public clues only — hidden heat stays unknown.'}
             </span>
           </div>
         </div>
 
         <div className="tf-auction-header-right">
-          <span className="tf-auction-rule-pill" title="Each operator secures exactly 1 parcel per round">
-            1 Parcel / Co · 4 Operators
+          <span
+            className="tf-auction-rule-pill"
+            title={
+              isDe
+                ? 'Jeder Betreiber sichert pro Runde genau 1 Sektor'
+                : 'Each operator secures exactly 1 parcel per round'
+            }
+          >
+            {isDe ? '1 Sektor / Firma · 4 Betreiber' : '1 Parcel / Co · 4 Operators'}
           </span>
           {extensionCount > 0 && (
             <span className="tf-snipe-pill" title="Anti-sniping extension triggered">
@@ -238,31 +322,37 @@ export function LandAuctionScreen({
           </div>
           <div className="tf-pill tf-pill--cash" aria-label="Available capital">
             <span aria-hidden="true">⭐</span>
-            <strong>${budget.toLocaleString()}</strong>
+            <strong>{money(budget)}</strong>
             {committedCash > 0 && (
-              <small title="Committed in active bids">
-                ({committedCash} held)
+              <small title={isDe ? 'In aktiven Geboten gebunden' : 'Committed in active bids'}>
+                ({money(committedCash)} {isDe ? 'geb.' : 'held'})
               </small>
             )}
           </div>
         </div>
       </header>
 
-      {/* Main 2-Column Area: 2x3 Isometric Parcel Cards + Right/Bottom Bidding Dock */}
+      {/* Main 2-Column Area: 6x4 Spatial Planet Sector Map + Right/Bottom Bidding Dock */}
       <div className="tf-auction-main-layout">
         <div
-          className="tf-parcels-grid-2x3"
+          className="tf-parcels-grid-2x3 tf-parcels-map-6x4"
           role="region"
-          aria-label="Available land parcels"
+          aria-label={isDe ? 'Verfügbare Landfelder' : 'Available land parcels'}
         >
-          {parcels.slice(0, 6).map((parcel, index) => {
+          {parcels.slice(0, 24).map((parcel, index) => {
             const parcelAuction = auctions?.[parcel.id];
             const rawParcel = rawParcels?.find((r) => r.id === parcel.id);
             const parcelNumber = index + 1;
+            const col = rawParcel?.mapPosition?.col ?? index % gridCols;
+            const row = rawParcel?.mapPosition?.row ?? Math.floor(index / gridCols);
+            const coordCode = `${String.fromCharCode(65 + col)}${row + 1}`;
+            const isDrilled = Boolean(rawParcel?.alreadyDrilled && rawParcel.previousRoundInfo);
+            const prevInfo = rawParcel?.previousRoundInfo;
+            const adjacentRich = adjacentRichByParcelId[parcel.id];
             const isSelected = parcel.id === selectedParcel.id;
             const pCurrentBid = parcelAuction?.currentBid ?? parcel.currentBid;
             const pLeader = parcelAuction?.highBidder ?? parcel.bidder;
-            const pOpen = parcelAuction ? parcelAuction.status === 'open' : isOpen;
+            const pOpen = !isDrilled && (parcelAuction ? parcelAuction.status === 'open' : isOpen);
             const pWinner = parcelAuction?.winnerId ?? (pOpen ? null : pLeader);
             const leaderName = formatBidderName(pWinner ?? pLeader, displayRivals);
             const isPlayerLead = (pWinner ?? pLeader) === 'player' || (pWinner ?? pLeader) === 'You';
@@ -301,6 +391,8 @@ export function LandAuctionScreen({
                   isSelected ? 'is-selected' : ''
                 } ${!pOpen && isPlayerLead ? 'is-won' : ''} ${
                   !pOpen ? 'is-closed' : ''
+                } ${isDrilled ? 'is-drilled' : ''} ${
+                  adjacentRich && !isDrilled ? 'is-near-rich' : ''
                 } ${isLockedForPlayer ? 'is-bid-locked' : ''}`}
                 onClick={() => onSelectParcel(parcel)}
                 onKeyDown={(e) => {
@@ -312,34 +404,54 @@ export function LandAuctionScreen({
                 tabIndex={0}
                 role="button"
                 aria-pressed={isSelected}
-                aria-label={`Parcel #${parcelNumber}: ${parcel.name}`}
+                aria-label={`Parcel #${parcelNumber} (${coordCode}): ${parcel.name}`}
               >
                 <div className="tf-parcel-card-top">
-                  <span className="tf-parcel-num-badge">#{parcelNumber}</span>
+                  <span className="tf-parcel-num-badge">
+                    #{parcelNumber} · {coordCode}
+                  </span>
                   <span
                     className={`tf-parcel-status-tag ${
-                      !pOpen
-                        ? isPlayerLead
-                          ? 'is-player'
-                          : 'is-ended'
-                        : isPlayerLead
-                          ? 'is-player'
-                          : leaderName !== 'None'
-                            ? 'is-rival'
-                            : ''
+                      isDrilled
+                        ? 'is-drilled'
+                        : !pOpen
+                          ? isPlayerLead
+                            ? 'is-player'
+                            : 'is-ended'
+                          : isPlayerLead
+                            ? 'is-player'
+                            : leaderName !== 'None'
+                              ? 'is-rival'
+                              : adjacentRich
+                                ? 'is-hotspot'
+                                : ''
                     }`}
                   >
-                    {!pOpen
-                      ? isPlayerLead
-                        ? 'SECURED · YOU'
-                        : pWinner
-                          ? `SOLD · ${leaderName}`
-                          : 'UNCLAIMED'
-                      : isPlayerLead
-                        ? 'LEADING'
-                        : leaderName !== 'None'
-                          ? leaderName
-                          : 'OPEN'}
+                    {isDrilled && prevInfo
+                      ? isDe
+                        ? `GEBOHRT R${prevInfo.roundDrilled}`
+                        : `DRILLED R${prevInfo.roundDrilled}`
+                      : !pOpen
+                        ? isPlayerLead
+                          ? isDe
+                            ? 'GESICHERT'
+                            : 'SECURED · YOU'
+                          : pWinner
+                            ? leaderName
+                            : isDe
+                              ? 'FREI'
+                              : 'UNCLAIMED'
+                        : isPlayerLead
+                          ? isDe
+                            ? 'FÜHREND'
+                            : 'LEADING'
+                          : leaderName !== 'None'
+                            ? leaderName
+                            : adjacentRich
+                              ? `★ ${compactMoney(adjacentRich.creditValue)}`
+                              : isDe
+                                ? 'FREI'
+                                : 'OPEN'}
                   </span>
                 </div>
 
@@ -410,20 +522,35 @@ export function LandAuctionScreen({
                   </svg>
                 </div>
 
-                {/* Public Clues + Live Bid */}
+                {/* Public Clues / Post-Round Intelligence + Live Bid */}
                 <div className="tf-parcel-info">
                   <h3 className="tf-parcel-card-title">{parcel.name}</h3>
-                  <div className="tf-parcel-clues">
-                    <span>🌋 {fissures}</span>
-                    <span>📍 {marketDist}</span>
-                    {rawParcel && <span>☀ {surfaceTemp}</span>}
-                  </div>
-                  <div className="tf-parcel-bid-row">
-                    <strong>${pCurrentBid?.toLocaleString()}</strong>
-                    <span className="tf-parcel-bid-leader">
-                      {leaderName === 'None' ? 'No bids' : `by ${leaderName}`}
-                    </span>
-                  </div>
+                  {isDrilled && prevInfo ? (
+                    <div className="tf-parcel-drilled-summary">
+                      <span>🔥 {prevInfo.lavaFieldCount} {isDe ? 'Felder' : 'fields'}</span>
+                      <strong>
+                        {compactMoney(prevInfo.earnedCredits ?? prevInfo.potentialCredits)}
+                      </strong>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="tf-parcel-clues">
+                        <span>🌋 {fissures}</span>
+                        <span>📍 {marketDist}</span>
+                        {rawParcel && <span>☀ {surfaceTemp}</span>}
+                      </div>
+                      <div className="tf-parcel-bid-row">
+                        <strong>{money(pCurrentBid ?? 0)}</strong>
+                        <span className="tf-parcel-bid-leader">
+                          {leaderName === 'None'
+                            ? isDe
+                              ? 'Frei'
+                              : 'No bids'
+                            : `${isDe ? 'von' : 'by'} ${leaderName}`}
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
               </article>
             );
@@ -431,13 +558,39 @@ export function LandAuctionScreen({
         </div>
 
         {/* Right / Bottom Bidding Control Dock */}
-        <aside className="tf-bidding-panel" aria-label="Bidding controls">
+        <aside className="tf-bidding-panel" aria-label={isDe ? 'Gebotssteuerung' : 'Bidding controls'}>
           <div className="tf-bid-panel-header">
             <span className="tf-kicker">
-              Parcel #{selectedParcel.id?.split('-').pop() ?? '1'}
+              {isDe ? 'Sektor' : 'Parcel'} #{selectedParcel.id?.split('-').pop() ?? '1'}
             </span>
             <h3 className="tf-bidding-target-title">{selectedParcel.name}</h3>
             <p className="tf-bidding-target-desc">{selectedParcel.terrain}</p>
+            {selectedRawParcel?.previousRoundInfo && (
+              <div className="tf-dock-history-note">
+                <strong>
+                  {isDe
+                    ? `Vorrunde R${selectedRawParcel.previousRoundInfo.roundDrilled}: `
+                    : `Previous R${selectedRawParcel.previousRoundInfo.roundDrilled}: `}
+                  🔥 {selectedRawParcel.previousRoundInfo.lavaFieldCount}{' '}
+                  {isDe ? 'Lavafelder' : 'lava fields'}
+                </strong>
+                <span>
+                  {isDe ? 'Potenzial / Ertrag: ' : 'Credits: '}
+                  {money(
+                    selectedRawParcel.previousRoundInfo.earnedCredits ??
+                      selectedRawParcel.previousRoundInfo.potentialCredits,
+                  )}
+                </span>
+              </div>
+            )}
+            {!selectedRawParcel?.alreadyDrilled && selectedAdjacentRich && (
+              <div className="tf-dock-hotspot-note">
+                ★{' '}
+                {isDe
+                  ? `Nachbar von Sektor ${selectedAdjacentRich.neighborLabel} (${money(selectedAdjacentRich.creditValue)} · ${selectedAdjacentRich.lavaFieldCount} Felder)`
+                  : `Borders sector ${selectedAdjacentRich.neighborLabel} (${money(selectedAdjacentRich.creditValue)} · ${selectedAdjacentRich.lavaFieldCount} fields)`}
+              </div>
+            )}
           </div>
 
           {/* All 4 Operators Strip (You + 3 Rival Companies) with Secured Parcel Badges */}
@@ -447,23 +600,31 @@ export function LandAuctionScreen({
                 activeHighBidder === 'player' ? 'is-leading' : ''
               } ${playerSecured ? 'is-secured' : ''}`}
               style={{ '--rival-color': '#22c55e' } as React.CSSProperties}
-              title="Your company (1 parcel max)"
+              title={isDe ? 'Deine Firma (max. 1 Sektor)' : 'Your company (1 parcel max)'}
             >
               <div className="tf-rival-chip-top">
                 <span className="tf-rival-emblem" aria-hidden="true">
                   ★
                 </span>
-                <span className="tf-rival-name">You</span>
+                <span className="tf-rival-name">{isDe ? 'Du' : 'You'}</span>
               </div>
               <div className="tf-rival-meta">
                 {playerSecured ? (
                   <span className="tf-operator-parcel-badge is-player">
-                    #{playerSecured.parcelNumber} Won
+                    #{playerSecured.parcelNumber} {isDe ? 'Gew.' : 'Won'}
                   </span>
                 ) : (
-                  <span>{activeHighBidder === 'player' ? 'Lead' : 'Bidding'}</span>
+                  <span>
+                    {activeHighBidder === 'player'
+                      ? isDe
+                        ? 'Führt'
+                        : 'Lead'
+                      : isDe
+                        ? 'Bietet'
+                        : 'Bidding'}
+                  </span>
                 )}
-                <strong>${Math.round(budget)}</strong>
+                <strong>{money(budget)}</strong>
               </div>
             </div>
 
@@ -498,14 +659,24 @@ export function LandAuctionScreen({
                   <div className="tf-rival-meta">
                     {rivalSecured ? (
                       <span className="tf-operator-parcel-badge">
-                        #{rivalSecured.parcelNumber} Won
+                        #{rivalSecured.parcelNumber} {isDe ? 'Gew.' : 'Won'}
                       </span>
                     ) : (
                       <span>
-                        {isLeading ? 'Lead' : isDropped ? 'Out' : 'Ready'}
+                        {isLeading
+                          ? isDe
+                            ? 'Führt'
+                            : 'Lead'
+                          : isDropped
+                            ? isDe
+                              ? 'Raus'
+                              : 'Out'
+                            : isDe
+                              ? 'Bereit'
+                              : 'Ready'}
                       </span>
                     )}
-                    <strong>${Math.round(rivalBudget)}</strong>
+                    <strong>{money(rivalBudget)}</strong>
                   </div>
                 </div>
               );
@@ -515,27 +686,40 @@ export function LandAuctionScreen({
           {/* Current Bid + Stepped Your Bid */}
           <div className="tf-bid-display-cards">
             <div className="tf-bid-display-box">
-              <span className="tf-bid-box-label">Current Bid</span>
+              <span className="tf-bid-box-label">
+                {isDe ? 'Aktuelles Gebot' : 'Current Bid'}
+              </span>
               <div className="tf-bid-box-val">
                 <span>⭐</span>
-                <strong>${currentBid}</strong>
+                <strong>{money(currentBid)}</strong>
               </div>
               <small className="tf-bid-box-sub">
-                Leader: <b>{formatBidderName(activeHighBidder, displayRivals)}</b>
+                {isDe ? 'Führend: ' : 'Leader: '}
+                <b>
+                  {formatBidderName(activeHighBidder, displayRivals) === 'None'
+                    ? isDe
+                      ? 'Keine'
+                      : 'None'
+                    : formatBidderName(activeHighBidder, displayRivals) === 'You' && isDe
+                      ? 'Du'
+                      : formatBidderName(activeHighBidder, displayRivals)}
+                </b>
               </small>
             </div>
 
             <div className="tf-bid-display-box">
-              <span className="tf-bid-box-label">Your Bid</span>
+              <span className="tf-bid-box-label">
+                {isDe ? 'Dein Gebot' : 'Your Bid'}
+              </span>
               <div className="tf-stepper-control">
-                <span className="tf-stepper-number">${userBidAmount}</span>
+                <span className="tf-stepper-number">{money(userBidAmount)}</span>
                 <div className="tf-stepper-buttons">
                   <button
                     type="button"
                     className="tf-btn-step"
                     onClick={() => setBidBump((prev) => prev + 25)}
                     disabled={!canPlayerBidOnSelected}
-                    aria-label="Increase bid increment"
+                    aria-label={isDe ? 'Gebot erhöhen' : 'Increase bid increment'}
                   >
                     ▲
                   </button>
@@ -544,7 +728,7 @@ export function LandAuctionScreen({
                     className="tf-btn-step"
                     onClick={() => setBidBump((prev) => Math.max(0, prev - 25))}
                     disabled={!canPlayerBidOnSelected || bidBump <= 0}
-                    aria-label="Decrease bid increment"
+                    aria-label={isDe ? 'Gebot verringern' : 'Decrease bid increment'}
                   >
                     ▼
                   </button>
@@ -563,7 +747,7 @@ export function LandAuctionScreen({
                 disabled={!canPlayerBidOnSelected || baseNextBid + inc > budget}
                 onClick={() => setBidBump((prev) => prev + inc)}
               >
-                +${inc}
+                +€{inc}
               </button>
             ))}
           </div>
@@ -577,7 +761,8 @@ export function LandAuctionScreen({
                 onClick={() => triggerBid(baseNextBid)}
                 disabled={!canPlayerBidOnSelected || baseNextBid > budget}
               >
-                Bid ${baseNextBid.toLocaleString()}
+                {isDe ? 'Bieten ' : 'Bid '}
+                {money(baseNextBid)}
               </button>
 
               <button
@@ -586,17 +771,17 @@ export function LandAuctionScreen({
                 onClick={() => triggerBid(userBidAmount)}
                 disabled={!canPlayerBidOnSelected || userBidAmount > budget}
               >
-                Place Bid (${userBidAmount})
+                {isDe ? `Gebot (${money(userBidAmount)})` : `Place Bid (${money(userBidAmount)})`}
               </button>
             </div>
 
-            {isOpen && !playerWon && (
+            {isOpen && !playerWon && !isSelectedDrilled && (
               <button
                 type="button"
                 className="tf-btn-withdraw-quiet"
                 onClick={triggerWithdraw}
               >
-                Withdraw
+                {isDe ? 'Zurückziehen' : 'Withdraw'}
               </button>
             )}
 
@@ -607,8 +792,12 @@ export function LandAuctionScreen({
                 onClick={onProceedToOperations ?? onProceedToSurvey}
               >
                 {allOperatorsSecured
-                  ? 'All Operators Secured Land — Start Live Ops ▶'
-                  : 'Parcel Secured — Start Live Ops ▶'}
+                  ? isDe
+                    ? 'Alle Betreiber haben Land — Bohrbetrieb starten ▶'
+                    : 'All Operators Secured Land — Start Live Ops ▶'
+                  : isDe
+                    ? 'Sektor gesichert — Bohrbetrieb starten ▶'
+                    : 'Parcel Secured — Start Live Ops ▶'}
               </button>
             )}
           </div>
@@ -621,15 +810,29 @@ export function LandAuctionScreen({
           >
             <span className="tf-status-dot" />
             <span>
-              {playerWon
-                ? `You secured Parcel #${playerSecured?.parcelNumber ?? 1} (${playerSecured?.parcelName ?? selectedParcel.name})! 1-parcel limit reached — bidding on other parcels is locked.`
-                : auctionEnded
-                  ? `The rivals won this parcel (${formatBidderName(activeHighBidder, displayRivals)}). Select another card to bid.`
-                  : timeRemaining <= 5
-                    ? 'Closing soon! Late bids extend timer by +5s.'
-                    : activeHighBidder === 'player'
-                      ? 'You hold the high bid! Watch rival counters.'
-                      : 'Rival companies are evaluating surface clues.'}
+              {isSelectedDrilled && !playerWon
+                ? isDe
+                  ? 'Dieses Feld wurde bereits in einer Vorrunde gebohrt. Wähle ein angrenzendes freies Feld!'
+                  : 'This sector was already drilled in an earlier round. Pick a neighboring open sector!'
+                : playerWon
+                  ? isDe
+                    ? `Du hast Sektor #${playerSecured?.parcelNumber ?? 1} (${playerSecured?.parcelName ?? selectedParcel.name}) gesichert! 1-Sektor-Limit erreicht.`
+                    : `You secured Parcel #${playerSecured?.parcelNumber ?? 1} (${playerSecured?.parcelName ?? selectedParcel.name})! 1-parcel limit reached — bidding on other parcels is locked.`
+                  : auctionEnded
+                    ? isDe
+                      ? `Konkurrenz hat diesen Sektor gewonnen (${formatBidderName(activeHighBidder, displayRivals)}). Wähle ein anderes freies Feld.`
+                      : `The rivals won this parcel (${formatBidderName(activeHighBidder, displayRivals)}). Select another card to bid.`
+                    : timeRemaining <= 5
+                      ? isDe
+                        ? 'Auktion endet gleich! Späte Gebote verlängern um +5s.'
+                        : 'Closing soon! Late bids extend timer by +5s.'
+                      : activeHighBidder === 'player'
+                        ? isDe
+                          ? 'Du bist Höchstbietender! Beobachte die Karte.'
+                          : 'You hold the high bid! Watch rival counters.'
+                        : isDe
+                          ? 'Konkurrenten prüfen einige Top-Sektoren — viele andere Felder sind günstig zu haben.'
+                          : 'Rivals focus on select hotspots — explore all 24 sectors for bargains.'}
             </span>
           </div>
         </aside>
@@ -638,9 +841,22 @@ export function LandAuctionScreen({
       {/* Slim Bottom Banner */}
       <footer className="tf-bottom-trophy-banner">
         <span>
-          🏆 <strong>Highest Bidder Gets the Parcel!</strong> · 1 parcel per company
+          🏆{' '}
+          {isDe ? (
+            <>
+              <strong>Höchstgebot gewinnt den Sektor!</strong> · 1 Sektor pro Firma · 24 vernetzte Hitzefelder
+            </>
+          ) : (
+            <>
+              <strong>Highest Bidder Gets the Parcel!</strong> · 1 parcel per company · 24 connected map sectors
+            </>
+          )}
         </span>
-        <span>All 4 operators secure land · late bids +5s anti-snipe</span>
+        <span>
+          {isDe
+            ? 'Alle 4 Firmen sichern Land · +5s Schutz gegen Last-Second-Gebote'
+            : 'All 4 operators secure land · late bids +5s anti-snipe'}
+        </span>
       </footer>
     </section>
   );

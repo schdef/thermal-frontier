@@ -389,20 +389,121 @@ export function checkFaultCollisions(parcel: Parcel, path: Point[]): FaultObstac
   });
 }
 
+export const RESERVOIR_VERTICAL_ASPECT = 0.72;
+export const RESERVOIR_BOTTOM_DRAIN_TOLERANCE = 0.05;
+
+/**
+ * Top Y coordinate of the live molten lava surface inside a reservoir ellipse
+ * (drains top-down proportional to `remainingHeat / initialHeat`, matching the
+ * rendered subsurface fill in LiveOperationScreen & TurmoilDrillingScreen).
+ */
+export function getReservoirLavaTopY(
+  reservoir: Pick<Reservoir, 'center' | 'radius' | 'initialHeat' | 'remainingHeat'>,
+): number {
+  const ry = Math.max(0, reservoir.radius) * RESERVOIR_VERTICAL_ASPECT;
+  const fillRatio =
+    reservoir.initialHeat > 0
+      ? Math.max(0, Math.min(1, reservoir.remainingHeat / reservoir.initialHeat))
+      : 0;
+  return reservoir.center.y + ry - fillRatio * (ry * 2);
+}
+
+/**
+ * Compute the deepest Y coordinate along `path` that lies inside the drawn
+ * reservoir ellipse (`rx = radius`, `ry = radius * 0.72`), or `null` if no
+ * segment of `path` enters the ellipse.
+ */
+export function getMaxPipeDepthInReservoir(
+  path: Point[],
+  reservoir: Pick<Reservoir, 'center' | 'radius'>,
+): number | null {
+  if (path.length < 2 || reservoir.radius <= 0) return null;
+
+  const rx = reservoir.radius;
+  const ry = reservoir.radius * RESERVOIR_VERTICAL_ASPECT;
+  if (rx <= 0 || ry <= 0) return null;
+
+  let maxY: number | null = null;
+
+  for (let i = 1; i < path.length; i++) {
+    const p0 = path[i - 1];
+    const p1 = path[i];
+    const u0 = (p0.x - reservoir.center.x) / rx;
+    const v0 = (p0.y - reservoir.center.y) / ry;
+    const du = (p1.x - p0.x) / rx;
+    const dv = (p1.y - p0.y) / ry;
+
+    const a = du * du + dv * dv;
+    const b = 2 * (u0 * du + v0 * dv);
+    const c = u0 * u0 + v0 * v0;
+
+    if (a <= 1e-12) {
+      if (c <= 1 + 1e-9) {
+        const segMaxY = Math.max(p0.y, p1.y);
+        maxY = maxY === null ? segMaxY : Math.max(maxY, segMaxY);
+      }
+      continue;
+    }
+
+    const disc = b * b - 4 * a * (c - 1);
+    if (disc < -1e-9) continue;
+
+    const sqrtDisc = Math.sqrt(Math.max(0, disc));
+    const t1 = (-b - sqrtDisc) / (2 * a);
+    const t2 = (-b + sqrtDisc) / (2 * a);
+    const tEnter = Math.max(0, Math.min(t1, t2));
+    const tExit = Math.min(1, Math.max(t1, t2));
+
+    if (tEnter <= tExit + 1e-9) {
+      const yEnter = p0.y + tEnter * (p1.y - p0.y);
+      const yExit = p0.y + tExit * (p1.y - p0.y);
+      const segMaxY = Math.max(yEnter, yExit);
+      maxY = maxY === null ? segMaxY : Math.max(maxY, segMaxY);
+    }
+  }
+
+  return maxY;
+}
+
+/**
+ * Lowest `remainingHeat` reachable by `path` before the draining lava surface
+ * drops below the deepest pipe point inside the reservoir bubble.
+ */
+export function getPipeMinReachableHeat(
+  path: Point[],
+  reservoir: Pick<Reservoir, 'center' | 'radius' | 'initialHeat'>,
+): number {
+  const initialHeat = Math.max(0, reservoir.initialHeat);
+  if (initialHeat <= 0) return 0;
+
+  const maxY = getMaxPipeDepthInReservoir(path, reservoir);
+  if (maxY === null) return initialHeat;
+
+  const ry = reservoir.radius * RESERVOIR_VERTICAL_ASPECT;
+  if (ry <= 0) return initialHeat;
+
+  const chamberBottomY = reservoir.center.y + ry;
+  const rawMinFill = Math.max(0, Math.min(1, (chamberBottomY - maxY) / (2 * ry)));
+  const minFill = rawMinFill <= RESERVOIR_BOTTOM_DRAIN_TOLERANCE ? 0 : rawMinFill;
+  return initialHeat * minFill;
+}
+
+/**
+ * True only while `path` is physically submerged within the remaining molten lava
+ * inside `reservoir`'s ellipse bubble (below `lavaTopY` and with remaining heat > 0).
+ */
+export function isPipeWithinLavaBubble(
+  path: Point[],
+  reservoir: Pick<Reservoir, 'center' | 'radius' | 'initialHeat' | 'remainingHeat'>,
+): boolean {
+  if (reservoir.initialHeat <= 0 || reservoir.remainingHeat <= 0) return false;
+  return reservoir.remainingHeat > getPipeMinReachableHeat(path, reservoir) + 1e-6;
+}
+
 export function checkReservoirCollisions(parcel: Parcel, path: Point[]): Reservoir[] {
   if (path.length < 2) return [];
 
-  return parcel.reservoirs.filter((reservoir) =>
-    path.slice(1).some((point, index) =>
-      segmentIntersectsEllipse(
-        path[index],
-        point,
-        reservoir.center,
-        reservoir.radius,
-        reservoir.radius * 0.72,
-      ),
-    ),
-  );
+  return parcel.reservoirs.filter((reservoir) => isPipeWithinLavaBubble(path, reservoir));
 }
 
 export function checkMineralCollisions(
@@ -880,13 +981,13 @@ export function validateDrillingPath(
   for (const fault of estimate.faultCollisions) {
     if (!isBlockingFault(fault)) {
       warnings.push(
-        `Fault hazard crossed: ${fault.label} (${fault.severity}, +$${fault.costPenalty} penalty).`,
+        `Fault hazard crossed: ${fault.label} (${fault.severity}, +€${fault.costPenalty} penalty).`,
       );
     }
   }
   for (const aquifer of estimate.aquiferCollisions) {
     warnings.push(
-      `Pressurized aquifer breached (${aquifer.hazardLevel} hazard, +$${SIMULATION_DEFAULTS.aquiferPenaltyCost} sealing cost).`,
+      `Pressurized aquifer breached (${aquifer.hazardLevel} hazard, +€${SIMULATION_DEFAULTS.aquiferPenaltyCost} sealing cost).`,
     );
   }
 
@@ -894,7 +995,7 @@ export function validateDrillingPath(
     typeof options?.availableCash === 'number' && estimate.cost > options.availableCash;
   if (unaffordable) {
     reasons.push(
-      `Estimated drilling cost ($${estimate.cost}) exceeds available cash ($${options.availableCash}).`,
+      `Estimated drilling cost (€${estimate.cost}) exceeds available cash (€${options.availableCash}).`,
     );
   }
 
