@@ -6,17 +6,22 @@ import {
   SIMULATION_DEFAULTS,
 } from './constants';
 import {
+  DEFAULT_SURFACE_MAX_Y,
   advanceWellDrilling,
   collectDiamondBonusesForWells,
+  computeWellWideFlowMultiplier,
+  getConnectedWellComponents,
   getPipeMinReachableHeat,
   isPipeWithinLavaBubble,
   performUndergroundEchoScan,
+  propagateConnectedPipeNetwork,
   type DiamondBonusClaim,
 } from './drilling';
 import {
   calculateElectricityExport,
   cloneDualMarketDefaults,
   evaluateDualMarkets,
+  resolveAutoMarketAllocations,
   selectTargetMarketSide,
 } from './market';
 import { evaluateCirculationNetwork } from './pipes';
@@ -38,6 +43,7 @@ import type {
   ResourceDepletion,
   RoverUpgradeTier,
   ScanCarEntity,
+  ShiftTelemetrySample,
   TransportRoverDuty,
   TransportRoverEntity,
   TransportRoverRouteRole,
@@ -73,6 +79,8 @@ export interface CreateInitialPlantChainOptions {
   depotLevel?: number;
   roverCapacityLevel?: number;
   dispatchPolicy?: DispatchPolicy;
+  autoFollowBestMarket?: boolean;
+  marketSeed?: number;
   depotX?: number;
 }
 
@@ -231,7 +239,7 @@ export function createInitialPlantChainState(
   const wellheadCapacityTH =
     options?.wellheadCapacityTH ?? SIMULATION_DEFAULTS.wellheadCapacityTH;
   const marketAllocations = normalizeMarketAllocations(options?.marketAllocations);
-  const markets = cloneDualMarketDefaults();
+  const markets = cloneDualMarketDefaults(options?.marketSeed);
   const initialRoverX = depotLevel > 0 ? depotX : wellheadX;
   const initialRover = createTransportRover(
     'rover-1',
@@ -289,6 +297,7 @@ export function createInitialPlantChainState(
     depotLevel,
     roverCapacityLevel,
     dispatchPolicy,
+    autoFollowBestMarket: Boolean(options?.autoFollowBestMarket),
     markets,
     rovers,
     scanCars: [],
@@ -334,6 +343,7 @@ interface TappedReservoirRef {
   reservoir: Reservoir;
   requestedFlow: number;
   minReachableHeat: number;
+  maxExtractionMultiplier?: number;
 }
 
 function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
@@ -361,6 +371,7 @@ function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
 
   const allTappedReservoirIds = new Set<string>();
   const flowByReservoirId = new Map<string, number>();
+  const maxWideBoostByResId = new Map<string, number>();
   const minReachableHeatByReservoirId = new Map<string, number>();
   const submergedWellIds = new Set<string>();
 
@@ -380,10 +391,13 @@ function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
 
       if (submergedResIds.length > 0) {
         submergedWellIds.add(well.id);
+        const wideBoost = computeWellWideFlowMultiplier(well);
         const perReservoirFlow =
           well.flowContribution > 0 ? well.flowContribution / submergedResIds.length : Infinity;
         for (const resId of submergedResIds) {
           flowByReservoirId.set(resId, (flowByReservoirId.get(resId) ?? 0) + perReservoirFlow);
+          const prevBoost = maxWideBoostByResId.get(resId) ?? 1;
+          maxWideBoostByResId.set(resId, Math.max(prevBoost, wideBoost));
           const res = ownedReservoirById.get(resId)!;
           const pipeMinHeat = getPipeMinReachableHeat(well.path, res);
           const prevMin = minReachableHeatByReservoirId.get(resId);
@@ -423,6 +437,8 @@ function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
           state.activeReservoir && state.activeReservoir.id === reservoir.id
             ? state.activeReservoir
             : reservoir;
+        const maxWideBoost = maxWideBoostByResId.get(reservoir.id) ?? 1;
+        const maxAllowedFlow = latestReservoir.flowPotential * maxWideBoost;
         const rawRequested = flowByReservoirId.get(reservoir.id);
         const requestedFlow =
           rawRequested === undefined
@@ -430,8 +446,8 @@ function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
             : Math.max(
                 0,
                 Math.min(
-                  Number.isFinite(rawRequested) ? rawRequested : latestReservoir.flowPotential,
-                  latestReservoir.flowPotential,
+                  Number.isFinite(rawRequested) ? rawRequested : maxAllowedFlow,
+                  maxAllowedFlow,
                 ),
               );
         const minReachableHeat =
@@ -442,6 +458,7 @@ function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
           reservoir: latestReservoir,
           requestedFlow,
           minReachableHeat,
+          maxExtractionMultiplier: maxWideBoost,
         });
       }
     });
@@ -464,6 +481,48 @@ function collectTappedReservoirs(state: GameState, wells: WellRecord[]): {
     refs.some((ref) => ref.reservoir.remainingHeat > 0);
 
   return { refs, activeWellCount, submergedWellIds, hasUnsubmergedTappedHeat };
+}
+
+/**
+ * Derive the effective hot-pipe capacity multiplier across all submerged active wells.
+ * Strictly returns `1` when all active wells are unwidened (`wideFlowMultiplier === 1`).
+ */
+function computeEffectiveWidePipeCapacityMultiplier(
+  wells: WellRecord[],
+  submergedWellIds: Set<string>,
+): number {
+  if (submergedWellIds.size === 0) return 1;
+  const submergedWells = wells.filter((w) => submergedWellIds.has(w.id));
+  if (submergedWells.length === 0) return 1;
+
+  const multipliers = submergedWells.map((w) =>
+    w.wideSpans && w.wideSpans.length > 0
+      ? computeWellWideFlowMultiplier(w)
+      : Math.max(1, w.wideFlowMultiplier ?? 1),
+  );
+  if (multipliers.every((m) => m <= 1 + 1e-9)) {
+    return 1;
+  }
+  if (submergedWells.length === 1) {
+    return multipliers[0];
+  }
+
+  let totalBaseFlow = 0;
+  let totalBoostedFlow = 0;
+  let maxMult = 1;
+  for (let i = 0; i < submergedWells.length; i++) {
+    const mult = multipliers[i];
+    maxMult = Math.max(maxMult, mult);
+    const flow = Math.max(0, submergedWells[i].flowContribution ?? 0);
+    if (flow > 0) {
+      totalBoostedFlow += flow;
+      totalBaseFlow += flow / Math.max(1, mult);
+    }
+  }
+  if (totalBaseFlow > 0) {
+    return Math.max(1, Math.round((totalBoostedFlow / totalBaseFlow) * 1000) / 1000);
+  }
+  return maxMult;
 }
 
 function findParcelForWell(state: GameState, well: WellRecord): Parcel | undefined {
@@ -492,27 +551,49 @@ function stepLiveDrillingWells(
   newlyActivatedReservoir?: Reservoir;
 } {
   const drillSpeedLevel = state.drillSpeedLevel ?? 1;
+  const perm = state.permanentUpgrades;
   const discoveredSet = new Set<string>(state.discoveredReservoirIds ?? []);
   let newlyActivatedReservoir: Reservoir | undefined;
   let changed = false;
+  let completedAny = false;
 
   const nextWells = wells.map((well) => {
-    if (well.status === 'active' && (well.lavaFillProgress01 ?? 1) < 1) {
+    let workingWell = well;
+    if (workingWell.status === 'active' && (workingWell.lavaFillProgress01 ?? 1) < 1) {
       changed = true;
-      const cur = well.lavaFillProgress01 ?? 0;
+      const cur = workingWell.lavaFillProgress01 ?? 0;
       const nextFill = Math.min(1, cur + dt / LAVA_RISE_DURATION_SECONDS);
-      return {
-        ...well,
+      workingWell = {
+        ...workingWell,
         lavaFillProgress01: nextFill,
       };
     }
 
-    if (well.status !== 'drilling') return well;
-    const parcel = findParcelForWell(state, well);
-    if (!parcel) return well;
+    if (workingWell.activeReam) {
+      const parcel = findParcelForWell(state, workingWell);
+      if (parcel) {
+        changed = true;
+        const updated = advanceWellDrilling(workingWell, parcel, dt, drillSpeedLevel, {
+          plasmaCutterHead: perm?.plasmaCutterHead,
+          stasisAquiferSeal: perm?.stasisAquiferSeal,
+        });
+        if (!updated.activeReam) {
+          completedAny = true;
+        }
+        workingWell = updated;
+      }
+    }
+
+    if (workingWell.status !== 'drilling') return workingWell;
+    const parcel = findParcelForWell(state, workingWell);
+    if (!parcel) return workingWell;
     changed = true;
-    const updated = advanceWellDrilling(well, parcel, dt, drillSpeedLevel);
+    const updated = advanceWellDrilling(workingWell, parcel, dt, drillSpeedLevel, {
+      plasmaCutterHead: perm?.plasmaCutterHead,
+      stasisAquiferSeal: perm?.stasisAquiferSeal,
+    });
     if (updated.status !== 'drilling') {
+      completedAny = true;
       for (const resId of updated.tappedReservoirIds ?? []) {
         discoveredSet.add(resId);
         if (!newlyActivatedReservoir) {
@@ -529,8 +610,14 @@ function stepLiveDrillingWells(
     return updated;
   });
 
+  const finalWells = completedAny
+    ? propagateConnectedPipeNetwork(nextWells)
+    : changed
+      ? nextWells
+      : wells;
+
   return {
-    wells: changed ? nextWells : wells,
+    wells: finalWells,
     discoveredReservoirIds: Array.from(discoveredSet),
     newlyActivatedReservoir,
   };
@@ -657,6 +744,7 @@ function stepScanCarEntities(
   seed: number,
   elapsedAfter: number,
   existingEchoScans: EchoScanRecord[],
+  echoRadiusMultiplier = 1,
 ): { scanCars: ScanCarEntity[]; echoScans: EchoScanRecord[] } {
   if (scanCars.length === 0) {
     return { scanCars, echoScans: existingEchoScans };
@@ -721,7 +809,11 @@ function stepScanCarEntities(
           Math.round(elapsedAfter * 1000),
           [...existingEchoScans, ...addedScans],
           {
-            radiusX: SIMULATION_DEFAULTS.scanCarEchoRadiusX,
+            radiusX:
+              SIMULATION_DEFAULTS.scanCarEchoRadiusX *
+              (Number.isFinite(echoRadiusMultiplier) && echoRadiusMultiplier > 0
+                ? echoRadiusMultiplier
+                : 1),
             detectionScale: SCAN_CAR_LIVE_DETECTION_SCALE,
           },
         );
@@ -758,6 +850,15 @@ function stepScanCarEntities(
 interface WorkingWellhead extends WellheadExitState {
   inflowTH: number;
   overflowTH: number;
+}
+
+/** Return whether a working wellhead is actively receiving lava inflow. */
+function isHoleProducing(
+  holeCount: number,
+  hole: WorkingWellhead,
+  hasActiveSupply: boolean,
+): boolean {
+  return holeCount === 1 ? hasActiveSupply || hole.inflowTH > 0 : hole.inflowTH > 0;
 }
 
 interface RoverStepResult {
@@ -811,6 +912,7 @@ function stepTransportRovers(
     hasActiveSupply: boolean;
     marketAllocations: { west: number; east: number };
     markets: { west: MarketExchangeHub; east: MarketExchangeHub };
+    revenueMultiplier?: number;
   },
 ): RoverStepResult {
   const tier = getRoverUpgradeTier(params.roverCapacityLevel);
@@ -845,15 +947,35 @@ function stepTransportRovers(
   const spoutClaimedByHoleId = new Set<string>();
   const preClaimedSpoutRoverByHoleId = new Map<string, string>();
 
-  // Pre-claim single-bay spout per drilling hole for partially loaded idle vehicles already at that hole
+  // Pre-claim single-bay spout per drilling hole for partially loaded idle vehicles that can actually load
+  const initialDepotSpace = Math.max(0, storageCapacityTH - tankTH);
+  const initialHolesDryAndInactive =
+    holes.reduce((s, h) => s + Math.max(0, h.bufferTH), 0) <= 1e-6 &&
+    !holes.some((h) => h.inflowTH > 0 || h.overflowTH > 0);
   for (const hole of holes) {
-    const preClaim = reconciled.find(
-      (r) =>
+    let preClaim: TransportRoverEntity | undefined;
+    for (const r of reconciled) {
+      if ((r.duty ?? 'depot') === 'depot') {
+        if (initialDepotSpace <= 1e-6) continue;
+        const effectiveCap = Math.max(r.capacityTH, tier.capacityTH);
+        if (
+          r.cargoTH >= Math.min(effectiveCap, initialDepotSpace) - 1e-6 ||
+          (r.cargoTH > 0 && initialHolesDryAndInactive)
+        ) {
+          continue;
+        }
+      }
+      if (
         Math.abs(r.x - hole.x) <= 0.05 &&
         r.state === 'idle' &&
         r.cargoTH > 0 &&
-        r.cargoTH < Math.max(r.capacityTH, tier.capacityTH) - 1e-6,
-    );
+        r.cargoTH < Math.max(r.capacityTH, tier.capacityTH) - 1e-6
+      ) {
+        if (!preClaim || r.cargoTH > preClaim.cargoTH) {
+          preClaim = r;
+        }
+      }
+    }
     if (preClaim) {
       preClaimedSpoutRoverByHoleId.set(hole.id, preClaim.id);
     }
@@ -983,6 +1105,7 @@ function stepTransportRovers(
     //    assign Depot -> Market shuttles when depot has lava stored, otherwise balance across holes
     let depotToMarketCount = 0;
     const minDispatchRef = Math.max(1, tier.capacityTH * ROVER_MIN_DISPATCH_LOAD_FRACTION);
+    const firstShuttleMinTH = params.hasActiveSupply ? minDispatchRef : 1e-6;
     for (const r of remainingMarket) {
       const urgentHole = activeHoles.find(
         (h) =>
@@ -998,7 +1121,10 @@ function stepTransportRovers(
         continue;
       }
 
-      const depotThreshold = depotToMarketCount === 0 ? 1e-6 : Math.max(50, minDispatchRef * 2) * depotToMarketCount;
+      const depotThreshold =
+        depotToMarketCount === 0
+          ? firstShuttleMinTH
+          : Math.max(50, minDispatchRef * 2) * depotToMarketCount;
       if (tankTH > depotThreshold) {
         byRoverId.set(r.id, { routeRole: 'depot_to_market', assignedHole: undefined });
         depotToMarketCount += 1;
@@ -1093,7 +1219,7 @@ function stepTransportRovers(
   ): TransportRoverEntity => {
     activelyServedHoleIds.add(hole.id);
     const isHoleCoLocatedWithDepot = Math.abs(hole.x - params.depotX) <= 0.01;
-    const holeStillProducing = params.hasActiveSupply || hole.inflowTH > 0;
+    const holeStillProducing = isHoleProducing(holes.length, hole, params.hasActiveSupply);
 
     if (!canClaimSpoutAtHole(hole.id, rover.id)) {
       return {
@@ -1223,7 +1349,7 @@ function stepTransportRovers(
 
     const isHoleCoLocatedWithDepot = Math.abs(hole.x - params.depotX) <= 0.01;
     const maxCarryForDepot = Math.min(rover.capacityTH, depotSpace);
-    const holeStillProducing = params.hasActiveSupply || hole.inflowTH > 0;
+    const holeStillProducing = isHoleProducing(holes.length, hole, params.hasActiveSupply);
 
     const takeExit = Math.min(
       Math.max(0, maxCarryForDepot - rover.cargoTH),
@@ -1300,16 +1426,67 @@ function stepTransportRovers(
     };
     const moveDist = rover.speedUnitsPerSec * params.dt;
 
-    // 1. Outbound market delivery finishes regardless of duty change mid-flight
+    const moveAndStoreAtDepot = (currentRover: TransportRoverEntity): TransportRoverEntity => {
+      const move = moveRoverToward(currentRover.x, params.depotX, moveDist);
+      if (!move.arrived) {
+        return {
+          ...currentRover,
+          x: move.x,
+          targetWellheadX: undefined,
+          state: 'to_depot_store' as const,
+        };
+      }
+      const availableDepotSpace = Math.max(0, storageCapacityTH - tankTH);
+      const deposit = Math.min(currentRover.cargoTH, availableDepotSpace);
+      tankTH += deposit;
+      const leftover = Math.max(0, currentRover.cargoTH - deposit);
+      if (leftover > 0) {
+        return {
+          ...currentRover,
+          x: params.depotX,
+          targetWellheadX: undefined,
+          cargoTH: leftover,
+          state: 'to_depot_store' as const,
+        };
+      }
+      const nextHole = assignedHole ?? pickPriorityHole(currentRover);
+      if (Math.abs(nextHole.x - params.depotX) <= 0.01) {
+        return {
+          ...currentRover,
+          x: nextHole.x,
+          targetWellheadX: nextHole.x,
+          cargoTH: 0,
+          state: 'idle' as const,
+        };
+      }
+      return {
+        ...currentRover,
+        x: params.depotX,
+        targetWellheadX: nextHole.x,
+        cargoTH: 0,
+        state: 'to_wellhead' as const,
+      };
+    };
+
+    // 1. Divert unassigned outbound rovers to depot when depot space is available;
+    //    otherwise outbound market delivery finishes regardless of duty change mid-flight
     if (rover.state === 'outbound') {
+      if (duty === 'depot' && Math.max(0, storageCapacityTH - tankTH) > 1e-6) {
+        return moveAndStoreAtDepot(rover);
+      }
       const targetHub = params.markets[rover.targetSide];
       const move = moveRoverToward(rover.x, targetHub.x, moveDist);
 
       if (move.arrived) {
         const powerFactor = rover.cargoTH * MW_PER_TH_PER_SEC;
         const sale = calculateElectricityExport(powerFactor, 1, targetHub.currentPricePerMWh);
+        const revMult =
+          Number.isFinite(params.revenueMultiplier) && (params.revenueMultiplier ?? 1) > 0
+            ? params.revenueMultiplier!
+            : 1;
+        const earnedRevenue = Math.round(sale.revenue * revMult * 100) / 100;
         exportedMWh += sale.mwhExported;
-        revenue += sale.revenue;
+        revenue += earnedRevenue;
         deliveredTH += rover.cargoTH;
 
         if (routeRole === 'depot_to_market' && (duty === 'west' || duty === 'east') && tankTH > 1e-6) {
@@ -1318,10 +1495,11 @@ function stepTransportRovers(
             ...rover,
             x: ret.x,
             targetWellheadX: undefined,
+            targetSide: duty,
             state: ret.arrived ? ('idle' as const) : ('returning' as const),
             cargoTH: 0,
             tripsCompleted: rover.tripsCompleted + 1,
-            totalRevenueEarned: rover.totalRevenueEarned + sale.revenue,
+            totalRevenueEarned: rover.totalRevenueEarned + earnedRevenue,
           };
         }
 
@@ -1331,10 +1509,11 @@ function stepTransportRovers(
           ...rover,
           x: ret.x,
           targetWellheadX: returnHole.x,
+          targetSide: duty === 'west' || duty === 'east' ? duty : rover.targetSide,
           state: ret.arrived ? ('idle' as const) : ('returning' as const),
           cargoTH: 0,
           tripsCompleted: rover.tripsCompleted + 1,
-          totalRevenueEarned: rover.totalRevenueEarned + sale.revenue,
+          totalRevenueEarned: rover.totalRevenueEarned + earnedRevenue,
         };
       }
 
@@ -1367,10 +1546,33 @@ function stepTransportRovers(
       const returnHole = assignedHole ?? pickPriorityHole(rover);
       const move = moveRoverToward(rover.x, returnHole.x, moveDist);
       if (move.arrived) {
+        if (duty === 'west' || duty === 'east') {
+          return resolveMarketLoadAtWellhead(
+            {
+              ...rover,
+              x: returnHole.x,
+              targetWellheadX: returnHole.x,
+              state: 'idle' as const,
+            },
+            returnHole,
+            duty,
+          );
+        }
+        if (Math.max(0, storageCapacityTH - tankTH) > 1e-6) {
+          return resolveDepotLoadAtWellhead(
+            {
+              ...rover,
+              x: returnHole.x,
+              targetWellheadX: returnHole.x,
+              state: 'idle' as const,
+            },
+            returnHole,
+          );
+        }
         return {
           ...rover,
-          x: returnHole.x,
-          targetWellheadX: returnHole.x,
+          x: params.depotX,
+          targetWellheadX: undefined,
           state: 'idle' as const,
         };
       }
@@ -1581,37 +1783,37 @@ function stepTransportRovers(
 
     // 4. Local Depot duty ('depot' -> strictly 'hole_to_depot')
     if (rover.state === 'to_depot_store' || (rover.state === 'to_depot_load' && rover.cargoTH > 0)) {
-      const move = moveRoverToward(rover.x, params.depotX, moveDist);
-      if (!move.arrived) {
-        return { ...rover, x: move.x, state: 'to_depot_store' as const };
-      }
-      const depotSpace = Math.max(0, storageCapacityTH - tankTH);
-      const deposit = Math.min(rover.cargoTH, depotSpace);
-      tankTH += deposit;
-      const leftover = Math.max(0, rover.cargoTH - deposit);
-      if (leftover > 0) {
-        return { ...rover, x: params.depotX, cargoTH: leftover, state: 'to_depot_store' as const };
-      }
-      const nextHole = assignedHole ?? pickPriorityHole(rover);
-      if (Math.abs(nextHole.x - params.depotX) <= 0.01) {
-        return {
-          ...rover,
-          x: nextHole.x,
-          targetWellheadX: nextHole.x,
-          cargoTH: 0,
-          state: 'idle' as const,
-        };
-      }
-      return {
-        ...rover,
-        x: params.depotX,
-        targetWellheadX: nextHole.x,
-        cargoTH: 0,
-        state: 'to_wellhead' as const,
-      };
+      return moveAndStoreAtDepot(rover);
     }
 
     // 'idle', 'to_wellhead', or empty 'to_depot_load'
+    const depotSpace = Math.max(0, storageCapacityTH - tankTH);
+    if (depotSpace <= 1e-6) {
+      if (rover.cargoTH > 0) {
+        const move = moveRoverToward(rover.x, params.depotX, moveDist);
+        return {
+          ...rover,
+          x: move.x,
+          targetWellheadX: undefined,
+          state: 'to_depot_store' as const,
+        };
+      }
+      const move = moveRoverToward(rover.x, params.depotX, moveDist);
+      return {
+        ...rover,
+        x: move.x,
+        targetWellheadX: undefined,
+        state: 'idle' as const,
+      };
+    }
+
+    if (
+      rover.cargoTH >= Math.min(rover.capacityTH, depotSpace) - 1e-6 ||
+      (rover.cargoTH > 0 && sumWellheadTH() <= 1e-6 && !anyHoleHasInflow())
+    ) {
+      return moveAndStoreAtDepot(rover);
+    }
+
     const holeAtCurrent = findHoleAtX(rover.x);
     const depotTargetHole =
       rover.state === 'idle' &&
@@ -1703,6 +1905,7 @@ function resolveCurrentPlant(state: GameState): PlantChainState {
     depotLevel,
     roverCapacityLevel,
     dispatchPolicy: base.dispatchPolicy ?? 'auto',
+    autoFollowBestMarket: Boolean(base.autoFollowBestMarket),
     markets,
     rovers,
     scanCars,
@@ -1725,12 +1928,21 @@ function stepDrillPhaseOnly(dt: number, state: GameState): GameState {
   const currentPlant = resolveCurrentPlant(state);
   const wells = state.wells ?? [];
   const hasDrillingOrRising = wells.some(
-    (w) => w.status === 'drilling' || (w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1),
+    (w) =>
+      w.status === 'drilling' ||
+      (w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1) ||
+      Boolean(w.activeReam),
   );
   const hasScanCars = currentPlant.scanCars.length > 0;
   if (!hasDrillingOrRising && !hasScanCars) {
     return state;
   }
+
+  const commanderId = state.selectedCommanderId ?? 'solis';
+  const perm = state.permanentUpgrades;
+  const echoRadiusMultiplier =
+    (commanderId === 'solis' ? 1.2 : 1) * (perm?.tachyonEchoArray ? 1.35 : 1);
+  const diamondBonusMultiplier = commanderId === 'kel' ? 1.15 : 1;
 
   const drillResult = stepLiveDrillingWells(state, wells, dt);
   const ownedParcel = findPrimaryOwnedParcel(state);
@@ -1742,11 +1954,16 @@ function stepDrillPhaseOnly(dt: number, state: GameState): GameState {
     state.seed ?? 42,
     nextElapsed,
     state.echoScans ?? [],
+    echoRadiusMultiplier,
   );
 
   const nextActiveReservoir = state.activeReservoir ?? drillResult.newlyActivatedReservoir;
   const nextWellheadX = resolveWellheadX(drillResult.wells, currentPlant.wellheadX);
-  const diamondResult = collectDiamondBonusesForWells(state.parcels, drillResult.wells);
+  const diamondResult = collectDiamondBonusesForWells(
+    state.parcels,
+    drillResult.wells,
+    diamondBonusMultiplier,
+  );
   const diamondBonus = diamondResult.totalBonus;
 
   let nextCash = state.cash;
@@ -1809,6 +2026,14 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   const nextRoundTimeRemaining = Math.max(0, currentPlant.roundTimeRemainingSeconds - stepDt);
 
   // 1. Live drilling & scan cars
+  const commanderId = state.selectedCommanderId ?? 'solis';
+  const perm = state.permanentUpgrades;
+  const echoRadiusMultiplier =
+    (commanderId === 'solis' ? 1.2 : 1) * (perm?.tachyonEchoArray ? 1.35 : 1);
+  const revenueMultiplier =
+    (commanderId === 'krell' ? 1.1 : 1) * (perm?.subspaceMagmaConduit ? 1.12 : 1);
+  const diamondBonusMultiplier = commanderId === 'kel' ? 1.15 : 1;
+
   const drillResult = stepLiveDrillingWells(state, state.wells ?? [], stepDt);
   const ownedParcel = findPrimaryOwnedParcel(state);
   const scanResult = stepScanCarEntities(
@@ -1818,13 +2043,14 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     state.seed ?? 42,
     nextElapsed,
     state.echoScans ?? [],
+    echoRadiusMultiplier,
   );
 
   // 2. Reservoir extraction -> hot pipe -> heat exchanger -> thermal depot
   const returnLoopActive = state.returnFluidLoopActive ?? currentPlant.returnFluidLoop.active;
   const circulationFactor = returnLoopActive ? 1 : 0.15;
 
-  const { refs, activeWellCount, submergedWellIds, hasUnsubmergedTappedHeat } =
+  const { refs, activeWellCount, submergedWellIds } =
     collectTappedReservoirs(state, drillResult.wells);
   const updatedReservoirsById = new Map<string, Reservoir>();
 
@@ -1846,6 +2072,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     const prod = produceFromReservoir(ref.reservoir, {
       flowRate: requestedForStep,
       seconds: stepDt,
+      maxExtractionMultiplier: ref.maxExtractionMultiplier,
     });
     const clampedRemaining = Math.max(ref.minReachableHeat, prod.reservoir.remainingHeat);
     const actualThermalOutput = Math.max(0, ref.reservoir.remainingHeat - clampedRemaining);
@@ -1908,12 +2135,17 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   const pipeType = currentPlant.hotPipe.type ?? state.pipeType ?? 'basic';
   const pipeLength = currentPlant.hotPipe.length || state.networkLength || 0;
   const exchangerUpgradeLevel = state.upgrades?.exchanger ?? currentPlant.heatExchanger.upgradeLevel ?? 0;
+  const hotPipeCapacityMultiplier = computeEffectiveWidePipeCapacityMultiplier(
+    drillResult.wells,
+    submergedWellIds,
+  );
 
   const network = evaluateCirculationNetwork({
     wellFlow: totalRawWellFlow,
     wellheadTempC: avgWellTempC,
     hotPipeType: pipeType,
     hotPipeLength: pipeLength,
+    hotPipeCapacityMultiplier,
     exchangerBaseEfficiency: SIMULATION_DEFAULTS.exchangerBaseEfficiency,
     exchangerUpgradeLevel,
     returnLoopActive,
@@ -1946,19 +2178,50 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
       ? currentPlant.wellheadFloodMaxSec
       : WELLHEAD_FLOOD_BUFFER_SECONDS;
 
-  const surfacedActiveWells = drillResult.wells.filter(
-    (w) =>
-      w.status === 'active' &&
-      (w.lavaFillProgress01 ?? 1) >= 1 &&
-      submergedWellIds.has(w.id),
-  );
+  const connectedComponents = getConnectedWellComponents(drillResult.wells);
   const weightByHoleX = new Map<number, number>();
-  for (const w of surfacedActiveWells) {
-    const holeX = resolveWellRootSurfaceX(w, drillResult.wells);
-    weightByHoleX.set(
-      holeX,
-      (weightByHoleX.get(holeX) ?? 0) + Math.max(0.1, w.flowContribution || 1),
+  for (const component of connectedComponents) {
+    const submergedActive = component.filter(
+      (w) =>
+        w.status === 'active' &&
+        (w.lavaFillProgress01 ?? 1) >= 1 &&
+        submergedWellIds.has(w.id),
     );
+    if (submergedActive.length === 0) continue;
+
+    const componentFlow = submergedActive.reduce(
+      (sum, w) => sum + Math.max(0.1, w.flowContribution || 1),
+      0,
+    );
+    const surfaceExitXs = Array.from(
+      new Set(
+        component
+          .filter(
+            (w) =>
+              w.status === 'active' &&
+              (w.lavaFillProgress01 ?? 1) >= 1 &&
+              !w.parentWellId &&
+              w.path.length > 0 &&
+              w.path[0].y <= DEFAULT_SURFACE_MAX_Y,
+          )
+          .map((w) => resolveWellRootSurfaceX(w, drillResult.wells)),
+      ),
+    );
+
+    if (surfaceExitXs.length > 0) {
+      const sharePerExit = componentFlow / surfaceExitXs.length;
+      for (const holeX of surfaceExitXs) {
+        weightByHoleX.set(holeX, (weightByHoleX.get(holeX) ?? 0) + sharePerExit);
+      }
+    } else {
+      for (const w of submergedActive) {
+        const holeX = resolveWellRootSurfaceX(w, drillResult.wells);
+        weightByHoleX.set(
+          holeX,
+          (weightByHoleX.get(holeX) ?? 0) + Math.max(0.1, w.flowContribution || 1),
+        );
+      }
+    }
   }
 
   const prevWellheads = currentPlant.wellheads ?? [];
@@ -2029,6 +2292,15 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
 
   // 3. Dual oscillating markets + transport rovers
   const nextMarkets = evaluateDualMarkets(nextElapsed, currentPlant.markets);
+  const autoFollowBestMarket = Boolean(currentPlant.autoFollowBestMarket);
+  let effectiveAllocations = currentPlant.marketAllocations;
+  if (currentPlant.dispatchPolicy === 'auto' && autoFollowBestMarket) {
+    const totalMarketAssigned =
+      currentPlant.marketAllocations.west + currentPlant.marketAllocations.east;
+    if (totalMarketAssigned > 0) {
+      effectiveAllocations = resolveAutoMarketAllocations(nextMarkets, totalMarketAssigned);
+    }
+  }
   const allReservoirsDepleted = refs.length > 0 && totalRemainingHeat <= 0;
   const hasActiveSupply =
     totalThermalOutput > 0 &&
@@ -2048,8 +2320,9 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     storageCapacityTH,
     roverCapacityLevel: currentPlant.roverCapacityLevel,
     hasActiveSupply,
-    marketAllocations: currentPlant.marketAllocations,
+    marketAllocations: effectiveAllocations,
     markets: nextMarkets,
+    revenueMultiplier,
   });
 
   const nextWellheadBufferTH = roverStep.wellheadBufferTH;
@@ -2064,7 +2337,6 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
 
   const nextWellheads: WellheadExitState[] = roverStep.wellheads.map((wh) => {
     const holeMaxSec = wh.floodMaxSec > 0 ? wh.floodMaxSec : floodMaxSec;
-    const holeWarnTH = wh.capacityTH * WELLHEAD_FLOOD_WARN_RATIO;
     const holeLoadedTH = roverStep.loadedTHByHoleId.get(wh.id) ?? 0;
     const hasActiveTransporterOnHole =
       roverStep.activelyServedHoleIds.has(wh.id) || holeLoadedTH > 0;
@@ -2078,11 +2350,6 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     let timer: number;
     if (holeBackingUp) {
       timer = Math.min(holeMaxSec, Math.max(0, wh.floodTimerSec) + stepDt);
-    } else if (wh.floodTimerSec > 0) {
-      const loadReduction =
-        holeLoadedTH > 0 ? (holeLoadedTH / Math.max(1, wh.capacityTH * 0.45)) * holeMaxSec : 0;
-      const drainRate = wh.bufferTH < holeWarnTH * 0.35 ? 1.5 : 1.0;
-      timer = Math.max(0, wh.floodTimerSec - Math.max(loadReduction, stepDt * drainRate));
     } else {
       timer = 0;
     }
@@ -2114,7 +2381,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   const electricalOutputMW = (exchangerOutputTH * MW_PER_TH_PER_SEC) / stepDt;
   const deliveredRateMW = (roverStep.deliveredTH * MW_PER_TH_PER_SEC) / stepDt;
   const hasMarketAllocation =
-    currentPlant.marketAllocations.west > 0 || currentPlant.marketAllocations.east > 0;
+    effectiveAllocations.west > 0 || effectiveAllocations.east > 0;
   const rawExportRateMW =
     !hasMarketAllocation && roverStep.outboundConvoyMW <= 0
       ? deliveredRateMW
@@ -2122,9 +2389,9 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   const exportRateMW = Math.min(exportCapacityMW, rawExportRateMW);
 
   const activeTargetSide: MarketExchangeSide =
-    currentPlant.marketAllocations.west > 0 && currentPlant.marketAllocations.east === 0
+    effectiveAllocations.west > 0 && effectiveAllocations.east === 0
       ? 'west'
-      : currentPlant.marketAllocations.east > 0 && currentPlant.marketAllocations.west === 0
+      : effectiveAllocations.east > 0 && effectiveAllocations.west === 0
         ? 'east'
         : selectTargetMarketSide(nextMarkets, currentPlant.dispatchPolicy);
   const marketPricePerMWh =
@@ -2143,6 +2410,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   const operatingCostDelta = operatingCostPerSecond * stepDt + floodPenaltyDelta;
 
   const hasDrillingWell = drillResult.wells.some((w) => w.status === 'drilling');
+  const hasReamingWell = drillResult.wells.some((w) => Boolean(w.activeReam));
   const hasLavaRisingWell = drillResult.wells.some(
     (w) => w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1,
   );
@@ -2157,6 +2425,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
   let nextOperatingState: PlantOperatingState =
     currentPlant.operatingState === 'idle' &&
     !hasDrillingWell &&
+    !hasReamingWell &&
     !hasLavaRisingWell &&
     scanResult.scanCars.length === 0
       ? 'idle'
@@ -2165,6 +2434,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     nextOperatingState = 'completed';
   } else if (
     !hasDrillingWell &&
+    !hasReamingWell &&
     !hasLavaRisingWell &&
     ((refs.length > 0 && isDepletedStop) ||
       (refs.length === 0 &&
@@ -2190,7 +2460,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     return changed ? { ...parcel, reservoirs: nextReservoirs } : parcel;
   });
 
-  const nextWells: WellRecord[] = drillResult.wells.map((well) => {
+  const updatedWells: WellRecord[] = drillResult.wells.map((well) => {
     if (well.status !== 'active' || (well.tappedReservoirIds?.length ?? 0) === 0) {
       return well;
     }
@@ -2207,8 +2477,13 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
       status: allWellResDepleted ? 'depleted' : 'active',
     };
   });
+  const nextWells: WellRecord[] = propagateConnectedPipeNetwork(updatedWells);
 
-  const diamondResult = collectDiamondBonusesForWells(baseParcels, nextWells);
+  const diamondResult = collectDiamondBonusesForWells(
+    baseParcels,
+    nextWells,
+    diamondBonusMultiplier,
+  );
   const nextParcels = diamondResult.parcels;
   const diamondBonus = diamondResult.totalBonus;
 
@@ -2263,6 +2538,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     depotLevel,
     roverCapacityLevel: currentPlant.roverCapacityLevel,
     dispatchPolicy: currentPlant.dispatchPolicy,
+    autoFollowBestMarket,
     markets: nextMarkets,
     rovers: roverStep.rovers,
     scanCars: scanResult.scanCars,
@@ -2272,7 +2548,7 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     wellheadCapacityTH,
     wellheadX,
     wellheads: nextWellheads,
-    marketAllocations: currentPlant.marketAllocations,
+    marketAllocations: effectiveAllocations,
     overflowTH: nextOverflowTH,
     wellheadFloodTimerSec: nextFloodTimer,
     wellheadFloodMaxSec: floodMaxSec,
@@ -2313,13 +2589,6 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     notice =
       state.notice ||
       'Scan subsurface or drill a borehole to tap thermal reservoirs.';
-  } else if (
-    hasUnsubmergedTappedHeat &&
-    totalThermalOutput <= 0 &&
-    !isLavaFlooding &&
-    nextFloodTimer <= 0
-  ) {
-    notice = 'Pipe above lava level — branch or drill deeper into the lava bubble to keep extracting.';
   } else if (!returnLoopActive) {
     notice = 'Return fluid pipe disconnected: continuous circulation heavily throttled.';
   } else if (isLavaFlooding) {
@@ -2353,6 +2622,27 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     }
   }
 
+  const existingTelemetry = state.telemetryHistory ?? [];
+  const lastSample = existingTelemetry[existingTelemetry.length - 1];
+  const shouldRecordTelemetry =
+    !lastSample ||
+    nextElapsed - lastSample.tSec >= 5 - 1e-6 ||
+    nextRoundTimeRemaining <= 0;
+  const nextTelemetryHistory: ShiftTelemetrySample[] = shouldRecordTelemetry
+    ? [
+        ...existingTelemetry,
+        {
+          tSec: Math.round(nextElapsed * 10) / 10,
+          cash: Math.round(nextCash * 100) / 100,
+          revenue: Math.round(nextTotalRevenue * 100) / 100,
+          westPrice: nextMarkets.west.currentPricePerMWh,
+          eastPrice: nextMarkets.east.currentPricePerMWh,
+          storedTH: Math.round(nextStorageTankTH * 10) / 10,
+          spillPenaltyTotal: Math.round(nextFloodPenaltyTotal * 100) / 100,
+        },
+      ].slice(-150)
+    : existingTelemetry;
+
   return {
     ...state,
     parcels: nextParcels,
@@ -2384,9 +2674,10 @@ function stepOperateSingle(dt: number, state: GameState): GameState {
     echoScans: scanResult.echoScans,
     rovers: roverStep.rovers,
     markets: nextMarkets,
-    marketAllocations: currentPlant.marketAllocations,
+    marketAllocations: effectiveAllocations,
     depotLevel,
     roverCapacityLevel: currentPlant.roverCapacityLevel,
+    telemetryHistory: nextTelemetryHistory,
     notice,
   };
 }

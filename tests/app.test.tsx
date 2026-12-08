@@ -47,7 +47,7 @@ describe('Thermal Frontier game shell', () => {
     expect(markup).toContain('tf-phase-rail');
   });
 
-  test('renders Live Ops with 10:00 round clock, +1k grant button, and doubled rover capacity tiers', () => {
+  test('renders Live Ops with 10:00 round clock, +1k grant button, and rebalanced rover capacity tiers', () => {
     const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
     const ownedId = base.parcels[0].id;
     saveSession({
@@ -62,7 +62,7 @@ describe('Thermal Frontier game shell', () => {
     expect(markup).toContain('10:00');
     expect(markup).toContain('+1k');
     expect(markup).not.toContain('+1 Mio');
-    expect(markup).toContain('130 TH, 21 u/s');
+    expect(markup).toContain('39 TH, 21 u/s');
   });
 
   test('supports German (de) language with € currency across Planet Select and Land Auction', () => {

@@ -10,6 +10,7 @@ import './styles/survey.css';
 import './styles/drilling.css';
 import './styles/production.css';
 import './styles/live-ops.css';
+import './styles/hub.css';
 
 const rootElement = document.getElementById('root');
 

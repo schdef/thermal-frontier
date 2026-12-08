@@ -25,6 +25,7 @@ export interface CirculationNetworkInput {
   wellheadTempC: number;
   hotPipeType: PipeTypeId;
   hotPipeLength: number;
+  hotPipeCapacityMultiplier?: number;
   exchangerBaseEfficiency?: number;
   exchangerUpgradeLevel?: number;
   returnLoopActive: boolean;
@@ -58,14 +59,22 @@ export interface CirculationNetworkResult {
   };
 }
 
-export function evaluatePipe(request: PipeRequest, pipe: { type: PipeType }): PipeResult {
+export function evaluatePipe(
+  request: PipeRequest,
+  pipe: { type: PipeType; capacityMultiplier?: number },
+): PipeResult {
   const specification = SIMULATION_DEFAULTS.pipe[pipe.type] ?? SIMULATION_DEFAULTS.pipe.basic;
+  const capacityMultiplier =
+    typeof pipe.capacityMultiplier === 'number' && Number.isFinite(pipe.capacityMultiplier)
+      ? Math.max(1, pipe.capacityMultiplier)
+      : 1;
+  const effectiveCapacity = specification.capacity * capacityMultiplier;
   const safeLength = Math.max(0, request.length);
-  const flow = Math.max(0, Math.min(request.requestedFlow, specification.capacity));
+  const flow = Math.max(0, Math.min(request.requestedFlow, effectiveCapacity));
   const heatLoss =
     request.inletTemperature * (1 - Math.exp(-specification.heatLossPerDistance * safeLength));
   return {
-    capacity: specification.capacity,
+    capacity: effectiveCapacity,
     flow,
     outletTemperature: Math.max(0, request.inletTemperature - heatLoss),
     heatLoss,
@@ -87,13 +96,19 @@ export function evaluateCirculationNetwork(
   const safeLength = Math.max(0, input.hotPipeLength);
   const inletTempC = Math.max(0, input.wellheadTempC);
 
+  const capacityMultiplier =
+    typeof input.hotPipeCapacityMultiplier === 'number' &&
+    Number.isFinite(input.hotPipeCapacityMultiplier)
+      ? Math.max(1, input.hotPipeCapacityMultiplier)
+      : 1;
+
   const hotPipeEval = evaluatePipe(
     {
       length: safeLength,
       requestedFlow: effectiveWellFlow,
       inletTemperature: inletTempC,
     },
-    { type: input.hotPipeType },
+    { type: input.hotPipeType, capacityMultiplier },
   );
 
   const upgradeLevel = Math.max(0, input.exchangerUpgradeLevel ?? 0);
@@ -109,7 +124,7 @@ export function evaluateCirculationNetwork(
 
   const returnFlow =
     input.returnLoopActive && hotPipeEval.flow > 0
-      ? Math.min(hotPipeEval.flow, returnSpec.capacity)
+      ? Math.min(hotPipeEval.flow, returnSpec.capacity * capacityMultiplier)
       : 0;
   const returnTempC =
     input.returnLoopActive && hotPipeEval.flow > 0

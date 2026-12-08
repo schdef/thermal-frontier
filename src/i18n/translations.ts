@@ -82,6 +82,7 @@ export interface TranslationDictionary {
     auction: string;
     liveOps: string;
     report: string;
+    hub: string;
   };
   nextAction: {
     planet: string;
@@ -89,6 +90,7 @@ export interface TranslationDictionary {
     auctionDone: string;
     liveOps: string;
     report: string;
+    hub: string;
   };
   resourceBar: {
     stats: string;
@@ -254,13 +256,15 @@ const EN_TRANSLATIONS: TranslationDictionary = {
     auction: 'Auction',
     liveOps: 'Live Ops',
     report: 'Report',
+    hub: 'Station',
   },
   nextAction: {
-    planet: 'Select a planet to start.',
+    planet: 'Select a commander & planet to start.',
     auctionOpen: 'Inspect the 24-sector map and win a parcel in the auction.',
     auctionDone: 'Land secured — enter live drilling & extraction operations.',
     liveOps: 'Scan for reservoirs, drill pipes, and haul lava to market.',
-    report: 'Review round earnings and advance to the next land sector.',
+    report: 'Review round earnings and dock at the Orbital Station Hub.',
+    hub: 'Install Xenotech R&D, unlock new worlds, or launch the next auction.',
   },
   resourceBar: {
     stats: 'Status',
@@ -426,13 +430,15 @@ const DE_TRANSLATIONS: TranslationDictionary = {
     auction: 'Auktion',
     liveOps: 'Betrieb',
     report: 'Bericht',
+    hub: 'Station',
   },
   nextAction: {
-    planet: 'Wähle einen Planeten, um zu starten.',
+    planet: 'Wähle Commander & Planet, um zu starten.',
     auctionOpen: 'Prüfe die 24-Felder-Karte und ersteigere ein Landfeld.',
     auctionDone: 'Land gesichert — starte jetzt Bohrung und Förderung.',
     liveOps: 'Scanne nach Reservoirs, bohre Leitungen und liefere Lava zum Markt.',
-    report: 'Prüfe das Rundenergebnis und wähle im nächsten Durchgang ein neues Feld.',
+    report: 'Prüfe dein Ergebnis und fliege weiter zur Orbitalstation.',
+    hub: 'Erforsche Xenotech-Upgrades, öffne neue Planeten oder starte die nächste Auktion.',
   },
   resourceBar: {
     stats: 'Status',

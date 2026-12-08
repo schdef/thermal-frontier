@@ -19,11 +19,13 @@ export const PHASES: Array<{
   { id: 'auction', number: '2', label: 'Auction', shortLabel: 'Auction', icon: '🔨' },
   { id: 'operate', number: '3', label: 'Live Ops', shortLabel: 'Live Ops', icon: '⚙' },
   { id: 'settled', number: '4', label: 'Report', shortLabel: 'Report', icon: '🏁' },
+  { id: 'hub', number: '5', label: 'Station', shortLabel: 'Station', icon: '🛰' },
 ];
 
 function normalizePhaseToStep(phase: RoundPhase): RoundPhase {
   if (phase === 'planet') return 'planet';
   if (phase === 'auction') return 'auction';
+  if (phase === 'hub') return 'hub';
   if (phase === 'report' || phase === 'settled') return 'settled';
   return 'operate';
 }
@@ -36,6 +38,7 @@ export function PhaseRail({ phase, onSelectPhase, disabledPhases = [] }: PhaseRa
     if (id === 'planet') return t.phases.planet;
     if (id === 'auction') return t.phases.auction;
     if (id === 'operate') return t.phases.liveOps;
+    if (id === 'hub') return t.phases.hub;
     return t.phases.report;
   };
 

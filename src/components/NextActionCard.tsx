@@ -56,6 +56,12 @@ const actionCopy: Record<RoundPhase, { eyebrow: string; title: string; body: str
     body: 'The ledger separates land, surveys, drilling, pipes, upgrades, operations, and revenue so the next decision gets easier.',
     cue: 'Open the settlement report',
   },
+  hub: {
+    eyebrow: 'Orbital Jump-Station',
+    title: 'Upgrade Xenotech R&D or jump to new worlds.',
+    body: 'Install permanent technology modules, track rival corporate net worth, and deploy into unlocked sectors.',
+    cue: 'Launch the next round auction',
+  },
 };
 
 export function NextActionCard({ phase, notice, visible = false }: NextActionCardProps) {
@@ -65,8 +71,9 @@ export function NextActionCard({ phase, notice, visible = false }: NextActionCar
     planet: { eyebrow: 'Orbit', title: 'Planetendaten prüfen und landen.', cue: 'Runde starten für die Auktion' },
     auction: { eyebrow: 'Erster Schritt', title: 'Sektor auf der 24-Felder-Karte ersteigern.', cue: 'Wähle ein Landfeld in einem Hitzegürtel' },
     operate: { eyebrow: 'Betrieb läuft', title: 'Scannen, bohren und Transporter koordinieren.', cue: 'Halte alle Bohrlöcher besetzt' },
-    settled: { eyebrow: 'Runde abgeschlossen', title: 'Gewinn, Verlust und Lavafelder auswerten.', cue: 'Bericht öffnen und nächstes Feld wählen' },
-    report: { eyebrow: 'Runde abgeschlossen', title: 'Gewinn, Verlust und Lavafelder auswerten.', cue: 'Bericht öffnen und nächstes Feld wählen' },
+    settled: { eyebrow: 'Runde abgeschlossen', title: 'Gewinn, Verlust und Lavafelder auswerten.', cue: 'Bericht öffnen und zur Orbitalstation' },
+    report: { eyebrow: 'Runde abgeschlossen', title: 'Gewinn, Verlust und Lavafelder auswerten.', cue: 'Bericht öffnen und zur Orbitalstation' },
+    hub: { eyebrow: 'Orbitalstation', title: 'Xenotech erforschen oder Sprungtor wählen.', cue: 'Nächste Auktion starten' },
   };
   const copy =
     lang === 'de' && deHints[phase]

@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { ZEPHYR_7_CONFIG } from '../../src/simulation/constants';
 import { createLiveWellOrder } from '../../src/simulation/drilling';
 import { generatePlanetParcels } from '../../src/simulation/generation';
-import { settleGameState, settleRound } from '../../src/simulation/settlement';
+import {
+  TIME_BONUS_CREDITS_PER_MINUTE,
+  computeTimeBonusCredits,
+  settleGameState,
+  settleRound,
+} from '../../src/simulation/settlement';
 import { createInitialPlantChainState, updateSimulation } from '../../src/simulation/update';
 import type { GameState, LedgerEntry } from '../../src/game/types';
 
@@ -322,5 +327,78 @@ describe('round settlement (real computed metrics, zero hardcoded placeholders)'
     expect(ended.settlement!.revenue).toBeGreaterThan(0);
     expect(ended.settlement!.reservoirsTapped).toBe(1);
     expect(ended.settlement!.wellsDrilled).toBe(1);
+  });
+
+  it('computes pro-rated early-finish time bonus credits at 100 per remaining minute', () => {
+    expect(TIME_BONUS_CREDITS_PER_MINUTE).toBe(100);
+    expect(computeTimeBonusCredits(0)).toBe(0);
+    expect(computeTimeBonusCredits(-15)).toBe(0);
+    expect(computeTimeBonusCredits(Number.NaN)).toBe(0);
+    expect(computeTimeBonusCredits(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(computeTimeBonusCredits(30)).toBe(50);
+    expect(computeTimeBonusCredits(60)).toBe(100);
+    expect(computeTimeBonusCredits(90)).toBe(150);
+    expect(computeTimeBonusCredits(150)).toBe(250);
+    expect(computeTimeBonusCredits(180)).toBe(300);
+    expect(computeTimeBonusCredits(600)).toBe(1_000);
+  });
+
+  it('includes timeBonus in settleRound profit and ROI without inflating operational revenue', () => {
+    const withBonus = settleRound({
+      revenue: 500,
+      costs: { land: 200, survey: 50, drilling: 150, pipes: 0, upgrades: 0, operating: 0 },
+      remainingHeat: 500,
+      startingHeat: 1_000,
+      unsoldTH: 0,
+      closingPrice: 40,
+      timeBonus: 300,
+      remainingTimeSeconds: 180,
+    });
+
+    expect(withBonus.revenue).toBe(500);
+    expect(withBonus.timeBonus).toBe(300);
+    expect(withBonus.remainingTimeSeconds).toBe(180);
+    expect(withBonus.totalCosts).toBe(400);
+    expect(withBonus.profit).toBe(400); // 500 + 300 - 400
+    expect(withBonus.profitPercentage).toBe(100);
+    expect(withBonus.roiPercent).toBe(100);
+
+    const zeroCostWithBonusOnly = settleRound({
+      revenue: 0,
+      costs: { land: 0, survey: 0, drilling: 0, pipes: 0, upgrades: 0, operating: 0 },
+      remainingHeat: 1_000,
+      startingHeat: 1_000,
+      unsoldTH: 0,
+      closingPrice: 40,
+      timeBonus: 150,
+      remainingTimeSeconds: 90,
+    });
+    expect(zeroCostWithBonusOnly.profit).toBe(150);
+    expect(zeroCostWithBonusOnly.profitPercentage).toBe(100);
+    expect(zeroCostWithBonusOnly.roiPercent).toBe(100);
+  });
+
+  it('only includes time bonus in settleGameState when includeTimeBonus is explicitly enabled', () => {
+    const base = makeSettlementBaseState();
+    const state: GameState = {
+      ...base,
+      salesRevenue: 600,
+      plant: {
+        ...base.plant,
+        totalExportRevenue: 600,
+        roundTimeRemainingSeconds: 150,
+      },
+    };
+
+    const snapshot = settleGameState(state);
+    expect(snapshot.timeBonus).toBeUndefined();
+    expect(snapshot.remainingTimeSeconds).toBeUndefined();
+    expect(snapshot.profit).toBe(600 - snapshot.totalCosts);
+
+    const finalized = settleGameState(state, { includeTimeBonus: true });
+    expect(finalized.revenue).toBe(600);
+    expect(finalized.timeBonus).toBe(250);
+    expect(finalized.remainingTimeSeconds).toBe(150);
+    expect(finalized.profit).toBe(600 + 250 - finalized.totalCosts);
   });
 });

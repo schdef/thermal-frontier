@@ -113,11 +113,93 @@ function computeSpatialThermalBeltScores(
   });
 }
 
+type ExtraPocketTier = 'small' | 'medium' | 'large';
+
+/**
+ * Deterministic PRNG for extra subterranean lava pockets and conserved baseline heat calculation.
+ */
+function createExtraReservoirRng(seed: number, parcelIndex: number): () => number {
+  return seededRandom(
+    (Math.imul(seed ^ 0x9e3779b9, 2654435761) + (parcelIndex + 1) * 1013904223) >>> 0,
+  );
+}
+
+/**
+ * Select the size tier ('small' | 'medium' | 'large') for an extra subterranean lava pocket.
+ */
+function pickExtraPocketTier(
+  rng: () => number,
+  rIdx: number,
+  thermalBeltScore: number,
+): ExtraPocketTier {
+  if (rIdx === 2) {
+    return 'small';
+  }
+  if (rIdx === 3) {
+    const roll = rng();
+    return roll < (thermalBeltScore >= 0.6 ? 0.65 : 0.4) ? 'large' : 'small';
+  }
+  const roll = rng();
+  return thermalBeltScore >= 0.6
+    ? roll < 0.25
+      ? 'small'
+      : roll < 0.6
+        ? 'medium'
+        : 'large'
+    : roll < 0.55
+      ? 'small'
+      : roll < 0.85
+        ? 'medium'
+        : 'large';
+}
+
+/**
+ * Compute the conserved baseline parcel thermal inventory (TH) using the previous 4-8
+ * reservoir count and unscaled pocket radii so 6-12 pockets redistribute the same total lava.
+ */
+export function computeBaselineParcelHeatTH(
+  seed: number,
+  parcelIndex: number,
+  thermalBeltScore: number,
+  rawPrimaryRadius: number,
+  primaryDensity: number,
+  rawSecondaryRadius: number,
+  secondaryDensity: number,
+): number {
+  const baselineRng = createExtraReservoirRng(seed, parcelIndex);
+  const oldBeltBonus =
+    thermalBeltScore >= 0.72
+      ? 2 + Math.floor(baselineRng() * 3)
+      : thermalBeltScore >= 0.45
+        ? 1 + Math.floor(baselineRng() * 3)
+        : Math.floor(baselineRng() * 2);
+  const baselineCount = clamp(4 + oldBeltBonus, 4, 8);
+
+  let totalHeat =
+    computeReservoirCapacityTH(rawPrimaryRadius, primaryDensity, 11) +
+    computeReservoirCapacityTH(rawSecondaryRadius, secondaryDensity, 10);
+
+  for (let rIdx = 2; rIdx < baselineCount; rIdx += 1) {
+    const sizeTier = pickExtraPocketTier(baselineRng, rIdx, thermalBeltScore);
+    const radius =
+      sizeTier === 'small'
+        ? Math.round(randomBetween(baselineRng, 4, 6))
+        : sizeTier === 'medium'
+          ? Math.round(randomBetween(baselineRng, 7, 10))
+          : Math.round(randomBetween(baselineRng, 11, 14));
+    const heatPerRadiusSq = sizeTier === 'small' ? 10 : sizeTier === 'medium' ? 10.5 : 11;
+    const density = randomBetween(baselineRng, 0.88, 1.08) * (0.85 + thermalBeltScore * 0.28);
+    totalHeat += computeReservoirCapacityTH(radius, density, heatPerRadiusSq);
+  }
+
+  return totalHeat;
+}
+
 /**
  * Generate deterministic parcels for any PlanetConfig using Mulberry32 PRNG.
- * Produces underground geology (4-8 varied reservoirs correlated to spatial thermal belts,
- * layers, aquifers, faults, minerals) and correlated 2D top-down surfaceFeatures without
- * leaking exact subsurface reservoir geometry in publicClues.
+ * Produces underground geology (6-12 varied reservoirs correlated to spatial thermal belts
+ * with conserved total parcel heat, layers, aquifers, faults, minerals) and correlated 2D
+ * top-down surfaceFeatures without leaking exact subsurface reservoir geometry in publicClues.
  */
 export function generatePlanetParcels(
   planet: PlanetConfig,
@@ -162,11 +244,12 @@ export function generatePlanetParcels(
       thermalConductivity: blueprint.type === 'insulating' ? 0.7 : blueprint.type === 'obsidian' ? 1.25 : 1.0,
     }));
 
-    // Primary & secondary reservoirs preserve core seed geometry, plus 2-6 extra pockets -> 4-8 total reservoirs per parcel
+    // Primary & secondary reservoirs preserve core seed geometry, plus 4-10 extra pockets -> 6-12 total reservoirs per parcel
     const primaryY = randomBetween(random, 62, 86);
     const primaryX = randomBetween(random, 22, 78);
     const primaryTemp = Math.round(clamp(getBiomeReservoirTemp(biome, random), minThermalC, maxThermalC));
-    const primaryRadius = Math.round(randomBetween(random, 9, 14));
+    const rawPrimaryRadius = Math.round(randomBetween(random, 9, 14));
+    const primaryRadius = Math.max(7, Math.round(rawPrimaryRadius * 0.82));
     const primaryDensity = randomBetween(random, 0.92, 1.08);
     const primaryInitialHeat = computeReservoirCapacityTH(primaryRadius, primaryDensity, 11);
     const primaryFlow = Math.round(randomBetween(random, 8, 14));
@@ -179,7 +262,8 @@ export function generatePlanetParcels(
     const secondaryTemp = Math.round(
       clamp(primaryTemp * randomBetween(random, 0.72, 0.88), minThermalC * 0.8, maxThermalC),
     );
-    const secondaryRadius = Math.round(randomBetween(random, 7, 11));
+    const rawSecondaryRadius = Math.round(randomBetween(random, 7, 11));
+    const secondaryRadius = Math.max(5, Math.round(rawSecondaryRadius * 0.82));
     const secondaryDensity = randomBetween(random, 0.92, 1.08);
     const secondaryInitialHeat = computeReservoirCapacityTH(secondaryRadius, secondaryDensity, 10);
     const secondaryFlow = Math.round(randomBetween(random, 5, 10));
@@ -218,47 +302,25 @@ export function generatePlanetParcels(
       },
     ];
 
-    const extraRng = seededRandom(
-      (Math.imul(seed ^ 0x9e3779b9, 2654435761) + (parcelIndex + 1) * 1013904223) >>> 0,
-    );
-    // Spatially connected thermal belts yield 6-8 reservoirs; cooler basins yield 4-5 pockets.
+    const extraRng = createExtraReservoirRng(seed, parcelIndex);
+    // Spatially connected thermal belts yield 9-12 reservoirs; moderate belts 7-10; cooler basins 6-8.
     const beltBonusCount =
       thermalBeltScore >= 0.72
-        ? 2 + Math.floor(extraRng() * 3) // 6-8 total
+        ? 3 + Math.floor(extraRng() * 4) // 9-12 total
         : thermalBeltScore >= 0.45
-          ? 1 + Math.floor(extraRng() * 3) // 5-7 total
-          : Math.floor(extraRng() * 2); // 4-5 total
-    const totalReservoirCount = clamp(4 + beltBonusCount, 4, 8);
+          ? 1 + Math.floor(extraRng() * 4) // 7-10 total
+          : Math.floor(extraRng() * 3); // 6-8 total
+    const totalReservoirCount = clamp(6 + beltBonusCount, 6, 12);
 
     for (let rIdx = 2; rIdx < totalReservoirCount; rIdx += 1) {
-      let sizeTier: 'small' | 'medium' | 'large';
-      if (rIdx === 2) {
-        sizeTier = 'small';
-      } else if (rIdx === 3) {
-        const roll = extraRng();
-        sizeTier = roll < (thermalBeltScore >= 0.6 ? 0.65 : 0.4) ? 'large' : 'small';
-      } else {
-        const roll = extraRng();
-        sizeTier =
-          thermalBeltScore >= 0.6
-            ? roll < 0.25
-              ? 'small'
-              : roll < 0.6
-                ? 'medium'
-                : 'large'
-            : roll < 0.55
-              ? 'small'
-              : roll < 0.85
-                ? 'medium'
-                : 'large';
-      }
+      const sizeTier = pickExtraPocketTier(extraRng, rIdx, thermalBeltScore);
 
       const radius =
         sizeTier === 'small'
-          ? Math.round(randomBetween(extraRng, 4, 6))
+          ? Math.round(randomBetween(extraRng, 3, 5))
           : sizeTier === 'medium'
-            ? Math.round(randomBetween(extraRng, 7, 10))
-            : Math.round(randomBetween(extraRng, 11, 14));
+            ? Math.round(randomBetween(extraRng, 5, 8))
+            : Math.round(randomBetween(extraRng, 8, 11));
       const flowPotential =
         sizeTier === 'small'
           ? Math.round(randomBetween(extraRng, 4, 7))
@@ -345,6 +407,39 @@ export function generatePlanetParcels(
         type: resType,
         depthMeters: Math.round(chosenY * 5),
       });
+    }
+
+    // Conserve exact total lava heat per parcel relative to the 4-8 reservoir baseline.
+    const targetTotalHeatTH = computeBaselineParcelHeatTH(
+      seed,
+      parcelIndex,
+      thermalBeltScore,
+      rawPrimaryRadius,
+      primaryDensity,
+      rawSecondaryRadius,
+      secondaryDensity,
+    );
+    const rawTotalHeatTH = reservoirs.reduce((sum, r) => sum + r.initialHeat, 0);
+    if (rawTotalHeatTH > 0) {
+      const scale = targetTotalHeatTH / rawTotalHeatTH;
+      for (const r of reservoirs) {
+        const scaledHeat = Math.max(40, Math.round(r.initialHeat * scale));
+        r.initialHeat = scaledHeat;
+        r.remainingHeat = scaledHeat;
+      }
+      const scaledSum = reservoirs.reduce((sum, r) => sum + r.initialHeat, 0);
+      const remainder = targetTotalHeatTH - scaledSum;
+      if (remainder !== 0 && reservoirs.length > 0) {
+        let largestIdx = 0;
+        for (let i = 1; i < reservoirs.length; i += 1) {
+          if (reservoirs[i].initialHeat > reservoirs[largestIdx].initialHeat) {
+            largestIdx = i;
+          }
+        }
+        const adjusted = Math.max(40, reservoirs[largestIdx].initialHeat + remainder);
+        reservoirs[largestIdx].initialHeat = adjusted;
+        reservoirs[largestIdx].remainingHeat = adjusted;
+      }
     }
 
     // Subterranean Aquifer

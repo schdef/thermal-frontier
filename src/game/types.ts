@@ -1,10 +1,12 @@
 import type {
   AuctionState,
   BidderId,
+  CommanderId,
   DrilledFieldHistoryEntry,
   EchoScanRecord,
   MarketExchangeHub,
   Parcel,
+  PermanentTechUpgrades,
   PipeTypeId,
   PlanetConfig,
   PlantChainState,
@@ -15,6 +17,7 @@ import type {
   RoundSettlement,
   RoverScanResult,
   ScanCarEntity,
+  ShiftTelemetrySample,
   SurveyResult,
   SurveyScanRecord,
   TransportRoverEntity,
@@ -32,7 +35,8 @@ export type RoundPhase =
   | 'operate'
   | 'production'
   | 'report'
-  | 'settled';
+  | 'settled'
+  | 'hub';
 
 export type GamePhase = RoundPhase;
 
@@ -74,6 +78,7 @@ export interface SessionOptions {
   planetId?: string;
   campaignRound?: number;
   totalCampaignProfit?: number;
+  commanderId?: CommanderId;
 }
 
 export interface SurveyRecord {
@@ -114,7 +119,8 @@ export type LedgerCategory =
   | 'upgrades'
   | 'operating'
   | 'sale'
-  | 'grant';
+  | 'grant'
+  | 'loan';
 
 export interface LedgerEntry {
   kind: 'cost' | 'revenue';
@@ -197,6 +203,14 @@ export interface GameState {
   roundHistory: RoundSummary[];
   campaignSeed?: number;
   drilledFieldHistory?: Record<number, DrilledFieldHistoryEntry>;
+  selectedCommanderId?: CommanderId;
+  permanentUpgrades?: PermanentTechUpgrades;
+  rivalNetWorth?: Record<string, number>;
+  unlockedPlanetIds?: string[];
+  debtPrincipal?: number;
+  debtInterestRate?: number;
+  loanLimit?: number;
+  telemetryHistory?: ShiftTelemetrySample[];
   notice: string;
 }
 

@@ -4,9 +4,14 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import App from '../src/App';
 import { LandAuctionScreen } from '../src/components/LandAuctionScreen';
-import { LiveOperationScreen } from '../src/components/LiveOperationScreen';
+import {
+  LiveOperationScreen,
+  simXToWorldX,
+  simYToWorldY,
+} from '../src/components/LiveOperationScreen';
 import { PlanetSelectScreen } from '../src/components/PlanetSelectScreen';
 import { RoundReportScreen } from '../src/components/RoundReportScreen';
+import { StationHubScreen } from '../src/components/StationHubScreen';
 import { createAuctionSet } from '../src/simulation/auction';
 import { generateCaldera7Parcels } from '../src/simulation/generation';
 import { createInitialPlantChainState } from '../src/simulation/update';
@@ -297,7 +302,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(markup).toContain('East →');
     expect(markup).toContain('Hold');
     expect(markup).toContain('🚚 Rover+ (€95)');
-    expect(markup).toContain('Pressurized cargo bay &amp; boosted drive (130 TH, 21 u/s)');
+    expect(markup).toContain('Pressurized cargo bay &amp; boosted drive (39 TH, 21 u/s)');
     expect(markup).toContain('🛢 Depot+ (€140)');
     expect(markup).toContain('+1k');
     expect(markup).toContain('10:00');
@@ -1009,7 +1014,7 @@ describe('4-Step UI & Screen Experience Specifications', () => {
     expect(markup).toContain('★ €2.9k');
   });
 
-  it('LiveOperationScreen shows unsubmerged pipe tip warning when lava drops below pipe and restores lava column when drilled deeper', () => {
+  it('LiveOperationScreen renders upward bottom-to-top animated lava flow for any pipe inside a live bubble and stops when outside or empty', () => {
     const parcel = generateCaldera7Parcels(42)[0];
     const halfRes = {
       ...parcel.reservoirs[0],
@@ -1020,11 +1025,14 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       ...parcel,
       reservoirs: [halfRes, ...parcel.reservoirs.slice(1)],
     };
-    const shallowWell = {
-      id: 'well-shallow',
+    const shallowInsideWell = {
+      id: 'well-shallow-inside',
       name: 'W-01',
       parcelId: parcel.id,
-      path: [{ x: halfRes.center.x, y: 18 }, { x: halfRes.center.x, y: halfRes.center.y }],
+      path: [
+        { x: halfRes.center.x, y: 18 },
+        { x: halfRes.center.x, y: halfRes.center.y - halfRes.radius * 0.35 },
+      ],
       totalLength: 55,
       maxDepth: 375,
       cost: 80,
@@ -1039,12 +1047,12 @@ describe('4-Step UI & Screen Experience Specifications', () => {
       lavaFillProgress01: 1,
     };
 
-    const unsubmergedMarkup = renderToStaticMarkup(
+    const insideMarkup = renderToStaticMarkup(
       <LiveOperationScreen
         cash={1000}
         parcel={parcelWithHalf}
         plant={createInitialPlantChainState()}
-        wells={[shallowWell]}
+        wells={[shallowInsideWell]}
         isPaused={false}
         speed={1}
         onTogglePause={() => undefined}
@@ -1052,24 +1060,245 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         onFinishRound={() => undefined}
       />,
     );
-    expect(unsubmergedMarkup).not.toContain('tf-lava-column');
-    expect(unsubmergedMarkup).toContain('tf-pipe-above-lava-tip');
-    expect(unsubmergedMarkup).toContain('Pipe above lava level');
+    expect(insideMarkup).toContain('tf-lava-column');
+    expect(insideMarkup).toContain('tf-lava-flow-up');
+    expect(insideMarkup).toContain('tf-lava-flow-up-fast');
 
-    const deepWell = {
-      ...shallowWell,
-      id: 'well-deep',
+    const emptyResParcel = {
+      ...parcel,
+      reservoirs: [{ ...halfRes, remainingHeat: 0 }, ...parcel.reservoirs.slice(1)],
+    };
+    const depletedMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={emptyResParcel}
+        plant={createInitialPlantChainState()}
+        wells={[shallowInsideWell]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(depletedMarkup).not.toContain('tf-lava-column');
+    expect(depletedMarkup).not.toContain('tf-lava-flow-up');
+  });
+
+  it('StationHubScreen renders syndicate standings, Xenotech R&D cards, and Jump-Ring planet unlocks', () => {
+    const markup = renderToStaticMarkup(
+      <StationHubScreen
+        campaignRound={1}
+        cash={5_600}
+        playerNetWorth={6_200}
+        totalCampaignProfit={5_200}
+        careerRevenue={8_400}
+        selectedCommanderId="solis"
+        permanentUpgrades={{
+          plasmaCutterHead: true,
+          stasisAquiferSeal: false,
+          tachyonEchoArray: false,
+          subspaceMagmaConduit: false,
+        }}
+        currentPlanetId="zephyr-7"
+        unlockedPlanetIds={['zephyr-7', 'frost-3']}
+        onPurchaseTech={() => undefined}
+        onSwitchPlanet={() => undefined}
+        onLaunchNextAuction={() => undefined}
+      />,
+    );
+
+    expect(markup).toContain('Orbital Jump-Station Concourse');
+    expect(markup).toContain('Cmdr. Talia Solis');
+    expect(markup).toContain('Plasma Cutter Head');
+    expect(markup).toContain('Installed ✓');
+    expect(markup).toContain('Frost-3');
+    expect(markup).toContain('Select World');
+    expect(markup).toContain('Magma-9');
+    expect(markup).toContain('Launch Round 2 Auction ▶');
+  });
+
+  it('RoundReportScreen switches interactively between Overview, Telemetry SVG chart, and Expenses donut tabs', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <RoundReportScreen
+          campaignRound={1}
+          totalProfit={1_425}
+          profitPercentage={95}
+          depletion={{
+            thermalDepletionPercent: 55,
+            thermalRemainingPercent: 45,
+            mineralsDepletionPercent: 20,
+            stableGroundDepletionPercent: 10,
+            stableGroundRemainingPercent: 90,
+          }}
+          lines={[{ label: 'Profit', value: '+€1,425', tone: 'positive' }]}
+          settlement={{
+            revenue: 2_500,
+            totalCosts: 1_075,
+            profit: 1_425,
+            profitPercentage: 132,
+            roiPercent: 132.6,
+            depletionFraction: 0.55,
+            unsoldValue: 0,
+            costs: { land: 400, survey: 150, drilling: 300, pipes: 50, upgrades: 90, operating: 10 },
+            depletion: {
+              thermalDepletionPercent: 55,
+              thermalRemainingPercent: 45,
+              mineralsDepletionPercent: 20,
+              stableGroundDepletionPercent: 10,
+              stableGroundRemainingPercent: 90,
+            },
+            powerGeneratedMWh: 22,
+            wellsDrilled: 1,
+            reservoirsTapped: 1,
+            loanPrincipal: 500,
+            loanInterest: 75,
+          }}
+          telemetryHistory={[
+            { tSec: 0, cash: 1000, revenue: 0, westPrice: 38, eastPrice: 41, storedTH: 0, spillPenaltyTotal: 0 },
+            { tSec: 15, cash: 1800, revenue: 1200, westPrice: 44, eastPrice: 37, storedTH: 140, spillPenaltyTotal: 0 },
+          ]}
+          onContinue={() => undefined}
+        />,
+      );
+    });
+
+    const telemetryTab = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Telemetry',
+    ) as HTMLButtonElement;
+    expect(telemetryTab).toBeTruthy();
+    await act(async () => telemetryTab.click());
+    expect(container.querySelector('.tf-telemetry-svg')).toBeTruthy();
+
+    const expensesTab = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Expenses',
+    ) as HTMLButtonElement;
+    await act(async () => expensesTab.click());
+    expect(container.textContent).toContain('Loan Interest');
+    expect(container.textContent).toContain('€75');
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('LiveOperationScreen renders Final-60s alert, End-of-Shift Lidar Reveal of untouched pockets, Loan button, and Holotutorial', () => {
+    const parcel = generateCaldera7Parcels(42)[0];
+    const plant = createInitialPlantChainState();
+    plant.roundTimeRemainingSeconds = 42;
+
+    const markup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={800}
+        parcel={parcel}
+        plant={plant}
+        isPaused={false}
+        speed={1}
+        isShiftRevealActive={true}
+        showTutorial={true}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+
+    expect(markup).toContain('End-of-Shift Subsurface Lidar Reveal');
+    expect(markup).toContain('Open Shift Report ▶');
+    expect(markup).toContain('Skip Tutorial');
+    expect(markup).toContain('💳 Loan');
+    // Lidar reveal exposes every reservoir chamber even before drilling
+    expect(markup.match(/tf-magma-chamber/g)?.length).toBe(parcel.reservoirs.length);
+  });
+
+  it('LiveOperationScreen renders connectToPoint junction collar and active lava glow across connected pipe components', () => {
+    const parcel = generateCaldera7Parcels(42)[0];
+    const halfRes = {
+      ...parcel.reservoirs[0],
+      initialHeat: 1_000,
+      remainingHeat: 500,
+    };
+    const parcelWithHalf = {
+      ...parcel,
+      reservoirs: [halfRes, ...parcel.reservoirs.slice(1)],
+    };
+    const otherX = halfRes.center.x > 50 ? 25 : 75;
+    const activeWell = {
+      id: 'well-active',
+      name: 'W-01',
+      parcelId: parcel.id,
       path: [
         { x: halfRes.center.x, y: 18 },
-        { x: halfRes.center.x, y: Math.min(99, halfRes.center.y + halfRes.radius * 0.72) },
+        { x: halfRes.center.x, y: halfRes.center.y },
       ],
+      totalLength: Math.abs(halfRes.center.y - 18),
+      maxDepth: 400,
+      cost: 80,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [halfRes.id],
+      flowContribution: halfRes.flowPotential,
+      wellheadTempC: halfRes.temperature,
+      status: 'active' as const,
+      drillProgress01: 1,
+      lavaFillProgress01: 1,
     };
-    const submergedMarkup = renderToStaticMarkup(
+    const dryWell = {
+      id: 'well-dry',
+      name: 'W-02',
+      parcelId: parcel.id,
+      path: [
+        { x: otherX, y: 18 },
+        { x: otherX, y: 78 },
+      ],
+      totalLength: 60,
+      maxDepth: 400,
+      cost: 70,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [],
+      flowContribution: 0,
+      wellheadTempC: 0,
+      status: 'dry' as const,
+      drillProgress01: 1,
+    };
+    const connectorWell = {
+      id: 'well-connector',
+      name: 'W-03',
+      parcelId: parcel.id,
+      parentWellId: dryWell.id,
+      branchFromPoint: { x: otherX, y: 45 },
+      connectedWellId: activeWell.id,
+      connectToPoint: { x: halfRes.center.x, y: 45 },
+      path: [
+        { x: otherX, y: 45 },
+        { x: halfRes.center.x, y: 45 },
+      ],
+      totalLength: Math.abs(halfRes.center.x - otherX),
+      maxDepth: 250,
+      cost: 40,
+      crossedLayers: ['obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [],
+      flowContribution: 0,
+      wellheadTempC: halfRes.temperature,
+      status: 'active' as const,
+      drillProgress01: 1,
+      lavaFillProgress01: 1,
+    };
+
+    const connectedMarkup = renderToStaticMarkup(
       <LiveOperationScreen
         cash={1000}
         parcel={parcelWithHalf}
         plant={createInitialPlantChainState()}
-        wells={[deepWell]}
+        wells={[activeWell, dryWell, connectorWell]}
         isPaused={false}
         speed={1}
         onTogglePause={() => undefined}
@@ -1077,8 +1306,620 @@ describe('4-Step UI & Screen Experience Specifications', () => {
         onFinishRound={() => undefined}
       />,
     );
-    expect(submergedMarkup).toContain('tf-lava-column');
-    expect(submergedMarkup).not.toContain('tf-pipe-above-lava-tip');
-    expect(submergedMarkup).not.toContain('Pipe above lava level');
+
+    expect(connectedMarkup).toContain('tf-pipe-connect-collar');
+    expect(connectedMarkup.match(/tf-lava-column/g)?.length).toBe(3);
+
+    const emptyResParcel = {
+      ...parcel,
+      reservoirs: [{ ...halfRes, remainingHeat: 0 }, ...parcel.reservoirs.slice(1)],
+    };
+    const depletedMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        parcel={emptyResParcel}
+        plant={createInitialPlantChainState()}
+        wells={[activeWell, dryWell, connectorWell]}
+        isPaused={false}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+
+    expect(depletedMarkup).toContain('tf-pipe-connect-collar');
+    expect(depletedMarkup).not.toContain('tf-lava-column');
+  });
+
+  it('LiveOperationScreen pointer plotting supports BRANCH on Pipe A -> CONNECT on Pipe B -> Drill', async () => {
+    const parcel = generateCaldera7Parcels(42)[0];
+    const onStartDrilling = vi.fn();
+    const pipeA = {
+      id: 'well-a',
+      name: 'W-01',
+      parcelId: parcel.id,
+      path: [
+        { x: 30, y: 18 },
+        { x: 30, y: 80 },
+      ],
+      totalLength: 62,
+      maxDepth: 400,
+      cost: 80,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [parcel.reservoirs[0].id],
+      flowContribution: 8,
+      wellheadTempC: 260,
+      status: 'active' as const,
+      drillProgress01: 1,
+      lavaFillProgress01: 1,
+    };
+    const pipeB = {
+      id: 'well-b',
+      name: 'W-02',
+      parcelId: parcel.id,
+      path: [
+        { x: 60, y: 18 },
+        { x: 60, y: 80 },
+      ],
+      totalLength: 62,
+      maxDepth: 400,
+      cost: 80,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [],
+      flowContribution: 0,
+      wellheadTempC: 0,
+      status: 'dry' as const,
+      drillProgress01: 1,
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <LiveOperationScreen
+          cash={2000}
+          parcel={parcel}
+          plant={createInitialPlantChainState()}
+          wells={[pipeA, pipeB]}
+          isPaused={false}
+          speed={1}
+          onStartDrilling={onStartDrilling}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      );
+    });
+
+    const svg = container.querySelector('.tf-live-world-svg') as SVGSVGElement;
+    expect(svg).toBeTruthy();
+    svg.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        width: 180,
+        height: 94,
+        right: 180,
+        bottom: 94,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const pipeAX = simXToWorldX(30, 180);
+    const pipeAY = simYToWorldY(50);
+    const pipeBX = simXToWorldX(60, 180);
+    const pipeBY = simYToWorldY(50);
+
+    const makePointerEvent = (type: string, clientX: number, clientY: number) =>
+      Object.assign(
+        new MouseEvent(type, { clientX, clientY, bubbles: true }),
+        { pointerId: 1 },
+      );
+
+    // 1. Hover over Pipe A -> shows BRANCH snap indicator
+    await act(async () => {
+      svg.dispatchEvent(makePointerEvent('pointermove', pipeAX, pipeAY));
+    });
+    expect(container.querySelector('.tf-branch-snap-indicator')?.textContent).toContain('BRANCH');
+
+    // 2. Click Pipe A -> locks branch start
+    await act(async () => {
+      svg.dispatchEvent(makePointerEvent('pointerdown', pipeAX, pipeAY));
+    });
+    await act(async () => {
+      svg.dispatchEvent(makePointerEvent('pointerup', pipeAX, pipeAY));
+    });
+
+    // 3. Hover over Pipe B -> shows CONNECT snap indicator (not BRANCH)
+    await act(async () => {
+      svg.dispatchEvent(makePointerEvent('pointermove', pipeBX, pipeBY));
+    });
+    expect(container.querySelector('.tf-branch-snap-indicator')).toBeNull();
+    expect(container.querySelector('.tf-connect-snap-indicator')?.textContent).toContain('CONNECT');
+
+    // 4. Click Pipe B -> plots connector segment
+    await act(async () => {
+      svg.dispatchEvent(makePointerEvent('pointerdown', pipeBX, pipeBY));
+    });
+    await act(async () => {
+      svg.dispatchEvent(makePointerEvent('pointerup', pipeBX, pipeBY));
+    });
+    expect(container.querySelector('.tf-planned-borehole')).toBeTruthy();
+
+    // 5. Click Drill -> submits path connecting Pipe A (30,50) to Pipe B (60,50)
+    const drillBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Drill ('),
+    ) as HTMLButtonElement;
+    expect(drillBtn).toBeTruthy();
+    expect(drillBtn.disabled).toBe(false);
+
+    await act(async () => {
+      drillBtn.click();
+    });
+
+    expect(onStartDrilling).toHaveBeenCalledTimes(1);
+    expect(onStartDrilling).toHaveBeenCalledWith([
+      { x: 30, y: 50 },
+      { x: 60, y: 50 },
+    ]);
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('LiveOperationScreen renders Ground Fog of War mask during live play, clears only drilled paths, and lifts on Shift Reveal', async () => {
+    const parcel = generateCaldera7Parcels(42)[0];
+    const plant = createInitialPlantChainState();
+
+    // 1) Untapped parcel & planned-only well during live play
+    const plannedWell = {
+      id: 'well-planned',
+      name: 'W-Plan',
+      parcelId: parcel.id,
+      path: [
+        { x: 40, y: 18 },
+        { x: 40, y: 88 },
+      ],
+      totalLength: 70,
+      maxDepth: 440,
+      cost: 80,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [],
+      flowContribution: 0,
+      wellheadTempC: 0,
+      status: 'planned' as const,
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <LiveOperationScreen
+          cash={1000}
+          parcel={parcel}
+          plant={plant}
+          wells={[plannedWell]}
+          echoScans={[
+            {
+              id: 'echo-fog-test',
+              parcelId: parcel.id,
+              scanX: 34,
+              radiusX: 28,
+              cost: 35,
+              timestamp: 1,
+              pings: [
+                {
+                  id: 'ping-fog-1',
+                  kind: 'thermal',
+                  approxX: 38,
+                  approxY: 74,
+                  radius: 10,
+                  strength: 0.85,
+                  tempBand: '240–300°C',
+                  label: 'Thermal Anomaly Echo',
+                },
+              ],
+            },
+          ]}
+          isPaused={true}
+          speed={1}
+          isShiftRevealActive={false}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      );
+    });
+
+    const fogGroup = container.querySelector('.tf-ground-fog-of-war');
+    const fogMask = container.querySelector('#liveGroundFogMask');
+    expect(fogGroup).toBeTruthy();
+    expect(fogGroup?.getAttribute('mask')).toBe('url(#liveGroundFogMask)');
+    expect(fogMask).toBeTruthy();
+    // Neither untapped parcel nor planned well creates any drilled cutout inside the fog mask
+    expect(fogMask?.querySelectorAll('polyline').length).toBe(0);
+    expect(fogMask?.querySelectorAll('circle').length).toBe(0);
+
+    // Layer ordering: fog overlay sits above rock strata/snap guides and below depth ticks & echo pings
+    const html = container.innerHTML;
+    const strataIdx = html.indexOf('×');
+    const fogIdx = html.indexOf('tf-ground-fog-of-war');
+    const depthTickIdx = html.indexOf('250m');
+    const echoPingIdx = html.indexOf('tf-echo-ping');
+    expect(strataIdx).toBeGreaterThan(-1);
+    expect(fogIdx).toBeGreaterThan(strataIdx);
+    expect(depthTickIdx).toBeGreaterThan(fogIdx);
+    expect(echoPingIdx).toBeGreaterThan(fogIdx);
+
+    // 2) Drilling well clears fog ONLY up to live drill bit (not planned tip at y=90)
+    const drillingWell = {
+      id: 'well-drilling-fog',
+      name: 'W-Drill',
+      parcelId: parcel.id,
+      path: [
+        { x: 50, y: 18 },
+        { x: 50, y: 90 },
+      ],
+      totalLength: 72,
+      maxDepth: 450,
+      cost: 90,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [],
+      flowContribution: 0,
+      wellheadTempC: 0,
+      status: 'drilling' as const,
+      drillProgress01: 0.5,
+      drillDurationSeconds: 10,
+    };
+
+    await act(async () => {
+      root.render(
+        <LiveOperationScreen
+          cash={1000}
+          parcel={parcel}
+          plant={plant}
+          wells={[plannedWell, drillingWell]}
+          isPaused={true}
+          speed={1}
+          isShiftRevealActive={false}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      );
+    });
+
+    const maskWithDrill = container.querySelector('#liveGroundFogMask');
+    const polylines = Array.from(maskWithDrill?.querySelectorAll('polyline') ?? []);
+    const circles = Array.from(maskWithDrill?.querySelectorAll('circle') ?? []);
+    // Only the 1 drilling well (not the planned well) produces the 2 concentric cutout polylines + 2 circles
+    expect(polylines.length).toBe(2);
+    expect(circles.length).toBe(2);
+
+    const expectedMidY = simYToWorldY(54); // 18 + 0.5 * (90 - 18) = 54
+    const expectedTipY = simYToWorldY(90);
+    const pointsAttr = polylines[1]?.getAttribute('points') ?? '';
+    expect(pointsAttr).toContain(expectedMidY.toFixed(2));
+    expect(pointsAttr).not.toContain(expectedTipY.toFixed(2));
+    expect(Number(circles[1]?.getAttribute('cy'))).toBeCloseTo(expectedMidY, 1);
+
+    // 3) Shift-End Reveal lifts the ground fog of war completely
+    await act(async () => {
+      root.render(
+        <LiveOperationScreen
+          cash={1000}
+          parcel={parcel}
+          plant={plant}
+          wells={[plannedWell, drillingWell]}
+          isPaused={true}
+          speed={1}
+          isShiftRevealActive={true}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      );
+    });
+
+    expect(container.querySelector('.tf-ground-fog-of-war')).toBeNull();
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('renders animated AlienAvatar characters across PlanetSelect, LandAuction, and RoundReport', () => {
+    const planetMarkup = renderToStaticMarkup(
+      <PlanetSelectScreen
+        campaignRound={1}
+        playerCash={1000}
+        selectedCommanderId="kel"
+        onStartRound={() => undefined}
+      />,
+    );
+    expect(planetMarkup).toContain('tf-alien-avatar');
+    expect(planetMarkup).toContain('tf-alien-avatar--kel');
+    expect(planetMarkup).toContain('tf-commander-showcase');
+
+    const simParcels = generateCaldera7Parcels(42);
+    const auctions = createAuctionSet(simParcels, { playerCash: 1000, seed: 42 });
+    const uiParcels = simParcels.map((p, idx) => ({
+      id: p.id,
+      name: p.name ?? `Parcel ${idx + 1}`,
+      region: 'Zephyr-7',
+      terrain: 'Basalt',
+      clue: '100°C',
+      temperature: '100°C',
+      depth: '2 fissures',
+      potential: 'High',
+      marketDistance: '10 km',
+      currentBid: auctions[p.id].currentBid,
+      nextBid: auctions[p.id].nextMinimumBid,
+      bidder: 'None',
+      timeLeft: '40s',
+      trend: 'steady' as const,
+    }));
+
+    const auctionMarkup = renderToStaticMarkup(
+      <LandAuctionScreen
+        parcels={uiParcels}
+        auctions={auctions}
+        selectedCommanderId="ordo"
+        budget={900}
+        selectedParcelId={simParcels[0].id}
+        onSelectParcel={() => undefined}
+        onBid={() => undefined}
+        onWithdraw={() => undefined}
+      />,
+    );
+    expect(auctionMarkup).toContain('tf-alien-avatar--ordo');
+    expect(auctionMarkup).toContain('tf-alien-avatar--kel');
+    expect(auctionMarkup).toContain('tf-alien-avatar--krell');
+
+    const reportMarkup = renderToStaticMarkup(
+      <RoundReportScreen
+        campaignRound={1}
+        totalProfit={-320}
+        profitPercentage={-15}
+        selectedCommanderId="solis"
+        rivalNetWorth={{ 'Vanguard Thermal': 1420 }}
+        depletion={{
+          thermalDepletionPercent: 20,
+          thermalRemainingPercent: 80,
+          mineralsDepletionPercent: 10,
+          stableGroundDepletionPercent: 5,
+          stableGroundRemainingPercent: 95,
+        }}
+        lines={[{ label: 'Net profit', value: '−€320', tone: 'negative' }]}
+        onContinue={() => undefined}
+      />,
+    );
+    expect(reportMarkup).toContain('tf-alien-avatar--solis');
+    expect(reportMarkup).toContain('tf-alien-mood--sad');
+    expect(reportMarkup).toContain('tf-report-aliens-strip');
+    expect(reportMarkup).toContain('1,420');
+  });
+
+  it('enforces single-field active bid lock in LandAuctionScreen when player leads another open parcel', () => {
+    const simParcels = generateCaldera7Parcels(42);
+    const auctions = createAuctionSet(simParcels, { playerCash: 1000, seed: 42 });
+    auctions[simParcels[0].id] = {
+      ...auctions[simParcels[0].id],
+      status: 'open',
+      highBidder: 'player',
+      currentBid: 100,
+    };
+    const uiParcels = simParcels.map((p, idx) => ({
+      id: p.id,
+      name: p.name ?? `Parcel ${idx + 1}`,
+      region: 'Zephyr-7',
+      terrain: 'Basalt',
+      clue: '100°C',
+      temperature: '100°C',
+      depth: '2 fissures',
+      potential: 'High',
+      marketDistance: '10 km',
+      currentBid: auctions[p.id].currentBid,
+      nextBid: auctions[p.id].nextMinimumBid,
+      bidder: auctions[p.id].highBidder ?? 'None',
+      timeLeft: '40s',
+      trend: 'steady' as const,
+    }));
+
+    const markup = renderToStaticMarkup(
+      <LandAuctionScreen
+        parcels={uiParcels}
+        auctions={auctions}
+        budget={900}
+        selectedParcelId={simParcels[1].id}
+        onSelectParcel={() => undefined}
+        onBid={() => undefined}
+        onWithdraw={() => undefined}
+      />,
+    );
+    expect(markup).toContain(
+      'Active bid on Parcel #1 — wait to be outbid or withdraw before bidding elsewhere',
+    );
+    expect(markup).toMatch(/class="tf-btn-place-bid"[^>]*disabled=""/);
+  });
+
+  it('renders Pipe Widening tool, widened spans, active ream drill head, and parallel falling-markets Depot hint', async () => {
+    const basePlant = createInitialPlantChainState({ depotLevel: 1 });
+    basePlant.markets.west.priceTrend = 'falling';
+    basePlant.markets.east.priceTrend = 'falling';
+
+    // 1. No completed wells -> Widen Pipe button is disabled
+    const noWellsMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        plant={basePlant}
+        wells={[]}
+        isPaused={true}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(noWellsMarkup).toContain('🔩 Widen Pipe');
+    expect(noWellsMarkup).toMatch(/tf-dock-pill--ream[^>]*disabled=""/);
+    expect(noWellsMarkup).toContain('📉 Both markets falling — park lava in Depot (Hold)');
+
+    // 2. Widened span + active reaming visuals
+    const wellsMarkup = renderToStaticMarkup(
+      <LiveOperationScreen
+        cash={1000}
+        plant={basePlant}
+        wells={[
+          {
+            id: 'well-wide',
+            name: 'W-01',
+            parcelId: 'p-1',
+            path: [
+              { x: 50, y: 18 },
+              { x: 50, y: 80 },
+            ],
+            totalLength: 62,
+            maxDepth: 400,
+            cost: 80,
+            crossedLayers: ['ashstone', 'obsidian'],
+            intersectedFaults: [],
+            intersectedAquifers: [],
+            tappedReservoirIds: [],
+            flowContribution: 10,
+            wellheadTempC: 250,
+            status: 'active',
+            drillProgress01: 1,
+            lavaFillProgress01: 1,
+            wideSpans: [{ start01: 0.1, end01: 0.45 }],
+            activeReam: {
+              start01: 0.5,
+              end01: 0.9,
+              progress01: 0.4,
+              durationSeconds: 3,
+              cost: 65,
+            },
+          },
+        ]}
+        isPaused={true}
+        speed={1}
+        onTogglePause={() => undefined}
+        onSetSpeed={() => undefined}
+        onFinishRound={() => undefined}
+      />,
+    );
+    expect(wellsMarkup).toContain('tf-well-wide-span');
+    expect(wellsMarkup).toContain('tf-live-ream-well');
+    expect(wellsMarkup).toContain('tf-ream-bit');
+
+    // 3. Interactive Widen Pipe Point A -> Point B -> onStartReam
+    const onStartReam = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <LiveOperationScreen
+          cash={1000}
+          plant={basePlant}
+          wells={[
+            {
+              id: 'well-completed',
+              name: 'W-01',
+              parcelId: 'p-1',
+              path: [
+                { x: 50, y: 18 },
+                { x: 50, y: 80 },
+              ],
+              totalLength: 62,
+              maxDepth: 400,
+              cost: 80,
+              crossedLayers: ['ashstone', 'obsidian'],
+              intersectedFaults: [],
+              intersectedAquifers: [],
+              tappedReservoirIds: [],
+              flowContribution: 8,
+              wellheadTempC: 250,
+              status: 'active',
+              drillProgress01: 1,
+              lavaFillProgress01: 1,
+            },
+          ]}
+          isPaused={true}
+          speed={1}
+          onStartReam={onStartReam}
+          onTogglePause={() => undefined}
+          onSetSpeed={() => undefined}
+          onFinishRound={() => undefined}
+        />,
+      );
+    });
+
+    const widenToggle = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Widen Pipe'),
+    ) as HTMLButtonElement;
+    expect(widenToggle).toBeTruthy();
+    expect(widenToggle.disabled).toBe(false);
+    await act(async () => widenToggle.click());
+
+    const svg = container.querySelector('.tf-live-world-svg') as SVGSVGElement;
+    svg.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        width: 180,
+        height: 94,
+        right: 180,
+        bottom: 94,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const ptAX = simXToWorldX(50, 180);
+    const ptAY = simYToWorldY(28);
+    const ptBX = simXToWorldX(50, 180);
+    const ptBY = simYToWorldY(68);
+    const evt = (type: string, x: number, y: number) =>
+      Object.assign(new MouseEvent(type, { clientX: x, clientY: y, bubbles: true }), {
+        pointerId: 1,
+      });
+
+    await act(async () => {
+      svg.dispatchEvent(evt('pointerdown', ptAX, ptAY));
+      svg.dispatchEvent(evt('pointerup', ptAX, ptAY));
+    });
+    await act(async () => {
+      svg.dispatchEvent(evt('pointerdown', ptBX, ptBY));
+      svg.dispatchEvent(evt('pointerup', ptBX, ptBY));
+    });
+
+    const confirmWidenBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Widen (€'),
+    ) as HTMLButtonElement;
+    expect(confirmWidenBtn).toBeTruthy();
+    expect(confirmWidenBtn.disabled).toBe(false);
+
+    await act(async () => confirmWidenBtn.click());
+    expect(onStartReam).toHaveBeenCalledTimes(1);
+    expect(onStartReam.mock.calls[0][0]).toBe('well-completed');
+    expect(onStartReam.mock.calls[0][1]).toBeLessThan(onStartReam.mock.calls[0][2]);
+
+    await act(async () => root.unmount());
+    container.remove();
   });
 });

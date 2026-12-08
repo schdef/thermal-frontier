@@ -6,29 +6,38 @@ import { PhaseRail } from './components/PhaseRail';
 import { PlanetSelectScreen } from './components/PlanetSelectScreen';
 import { ResourceBar } from './components/ResourceBar';
 import { RoundReportScreen } from './components/RoundReportScreen';
+import { StationHubScreen } from './components/StationHubScreen';
 import {
   addTestCredits,
   advanceAuctionTime,
   advanceToNextRound,
   buyTransportRover,
   completeSession,
+  computePlayerNetWorth,
   continueGame,
   createRoundSession,
   dispatchScanCar,
+  enterStationHub,
+  getUnlockedPlanetIds,
+  issueCreditLoan,
   launchPlanetSession,
   proceedToOperations,
   purchaseDrillSpeedUpgrade,
+  purchasePermanentTech,
   relocateDrillRig,
   resetGame,
   retryAuction,
+  selectCommander,
   selectParcel,
   setDispatchPolicy,
   setMarketVehicleAllocation,
   setSimulationSpeed,
   settleSession,
   startLiveWellDrilling,
+  startLiveWellReaming,
   startNewGame,
   submitBid,
+  switchHubPlanet,
   tickSession,
   toggleDrillSnapToLayer,
   toggleSimulationPause,
@@ -79,6 +88,14 @@ function AppInner({ initialPhase }: AppProps) {
   const { lang, money, t } = useI18n();
   const isDe = lang === 'de';
   const [hasSave, setHasSave] = useState<boolean>(() => hasSavedSession());
+  const [shiftRevealActive, setShiftRevealActive] = useState(false);
+  const [tutorialDone, setTutorialDone] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem('thermal-frontier-tutorial-done') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [session, setSession] = useState<RoundSession>(() => {
     const saved = loadSession();
     if (saved) {
@@ -141,7 +158,8 @@ function AppInner({ initialPhase }: AppProps) {
           stepped.plant.roundTimeRemainingSeconds <= 0 ||
           stepped.plant.operatingState === 'completed'
         ) {
-          return completeSession(stepped);
+          setShiftRevealActive(true);
+          return stepped;
         }
         return stepped;
       });
@@ -149,6 +167,16 @@ function AppInner({ initialPhase }: AppProps) {
 
     return () => window.clearInterval(timer);
   }, [session.isPaused, session.phase, session.speed, session.plant.operatingState]);
+
+  // Brief 3.5s End-of-Shift Subsurface Lidar Reveal before transitioning into settled Report
+  useEffect(() => {
+    if (!shiftRevealActive || !isLiveOpsPhase(session.phase)) return undefined;
+    const timer = window.setTimeout(() => {
+      setShiftRevealActive(false);
+      setSession((curr) => completeSession(curr));
+    }, 3_500);
+    return () => window.clearTimeout(timer);
+  }, [shiftRevealActive, session.phase]);
 
   // Persist session changes
   useEffect(() => {
@@ -270,8 +298,17 @@ function AppInner({ initialPhase }: AppProps) {
     if (!ownsParcel) {
       disabled.push('survey', 'drill', 'operate', 'settled');
     }
+    if (!session.settlement && session.phase !== 'hub') {
+      disabled.push('hub');
+    }
     return disabled;
-  }, [session.ownedParcelId, session.ownedParcelIds.length]);
+  }, [session.ownedParcelId, session.ownedParcelIds.length, session.settlement, session.phase]);
+
+  const playerNetWorth = useMemo(() => computePlayerNetWorth(session), [session]);
+  const unlockedPlanetIds = useMemo(
+    () => getUnlockedPlanetIds(playerNetWorth, session.unlockedPlanetIds),
+    [playerNetWorth, session.unlockedPlanetIds],
+  );
 
   // Handlers
   const handleStartRound = (planetId?: string) => {
@@ -315,6 +352,10 @@ function AppInner({ initialPhase }: AppProps) {
       );
       return;
     }
+    if (targetPhase === 'hub') {
+      setSession((curr) => (curr.phase === 'hub' ? curr : enterStationHub(curr)));
+      return;
+    }
     if (isLiveOpsPhase(targetPhase)) {
       setSession((curr) => proceedToOperations(curr));
       return;
@@ -338,6 +379,15 @@ function AppInner({ initialPhase }: AppProps) {
         value: money(activeSettlement.revenue),
         tone: 'positive' as const,
       },
+      ...((activeSettlement.timeBonus ?? 0) > 0
+        ? [
+            {
+              label: isDe ? 'Zeitbonus (Restzeit)' : 'Time bonus (time left)',
+              value: money(activeSettlement.timeBonus ?? 0),
+              tone: 'positive' as const,
+            },
+          ]
+        : []),
       {
         label: isDe ? 'Landrechte' : 'Land rights',
         value: `−${money(activeSettlement.costs.land)}`,
@@ -368,6 +418,15 @@ function AppInner({ initialPhase }: AppProps) {
         value: `−${money(activeSettlement.costs.operating)}`,
         tone: 'negative' as const,
       },
+      ...((activeSettlement.loanInterest ?? 0) > 0
+        ? [
+            {
+              label: isDe ? 'Orbital-Kreditzins' : 'Orbital Loan Interest',
+              value: `−${money(activeSettlement.loanInterest ?? 0)}`,
+              tone: 'negative' as const,
+            },
+          ]
+        : []),
       {
         label: isDe ? 'Nettoergebnis' : 'Net profit',
         value: money(activeSettlement.profit),
@@ -388,9 +447,41 @@ function AppInner({ initialPhase }: AppProps) {
         campaignRound={session.campaignRound}
         playerCash={session.cash}
         hasSavedGame={hasSave}
+        selectedCommanderId={session.selectedCommanderId}
+        unlockedPlanetIds={unlockedPlanetIds}
+        playerNetWorth={playerNetWorth}
+        onSelectCommander={(commanderId) =>
+          setSession((current) => selectCommander(current, commanderId))
+        }
         onStartRound={handleStartRound}
         onNewGame={handleNewGame}
         onContinue={handleContinueSaved}
+        onResetGame={handleResetGame}
+      />
+    );
+  } else if (session.phase === 'hub') {
+    workspace = (
+      <StationHubScreen
+        campaignRound={session.campaignRound}
+        cash={session.cash}
+        playerNetWorth={playerNetWorth}
+        totalCampaignProfit={session.totalCampaignProfit}
+        careerRevenue={session.careerRevenue}
+        selectedCommanderId={session.selectedCommanderId}
+        permanentUpgrades={session.permanentUpgrades}
+        rivalNetWorth={session.rivalNetWorth}
+        currentPlanetId={session.planetId}
+        unlockedPlanetIds={unlockedPlanetIds}
+        onPurchaseTech={(techId) =>
+          setSession((current) => purchasePermanentTech(current, techId))
+        }
+        onSwitchPlanet={(planetId) =>
+          setSession((current) => switchHubPlanet(current, planetId))
+        }
+        onLaunchNextAuction={() =>
+          setSession((current) => advanceToNextRound(current))
+        }
+        onNewGame={handleNewGame}
         onResetGame={handleResetGame}
       />
     );
@@ -401,6 +492,7 @@ function AppInner({ initialPhase }: AppProps) {
         rawParcels={session.parcels}
         auctions={session.auctions}
         rivals={(activeAuction.rivals as RivalCompany[] | undefined) ?? undefined}
+        selectedCommanderId={session.selectedCommanderId}
         budget={availableAuctionCash}
         committedCash={committedAuctionCash}
         selectedParcelId={selectedAuctionId}
@@ -465,6 +557,13 @@ function AppInner({ initialPhase }: AppProps) {
         snapEnabled={session.drillSnapToLayer}
         isPaused={session.isPaused}
         speed={session.speed === 0 ? 1 : session.speed}
+        permanentUpgrades={session.permanentUpgrades}
+        selectedCommanderId={session.selectedCommanderId}
+        debtPrincipal={session.debtPrincipal}
+        loanLimit={session.loanLimit}
+        loanInterestRate={session.debtInterestRate}
+        isShiftRevealActive={shiftRevealActive}
+        showTutorial={!tutorialDone && session.campaignRound === 1}
         initialPath={
           session.drillPath.length > 0
             ? session.drillPath
@@ -478,6 +577,9 @@ function AppInner({ initialPhase }: AppProps) {
         }
         onStartDrilling={(points) =>
           setSession((current) => startLiveWellDrilling(current, points))
+        }
+        onStartReam={(wellId, start01, end01) =>
+          setSession((current) => startLiveWellReaming(current, wellId, start01, end01))
         }
         onRelocateDrillRig={(targetX) =>
           setSession((current) => relocateDrillRig(current, targetX))
@@ -503,15 +605,31 @@ function AppInner({ initialPhase }: AppProps) {
         onAddTestCredits={() =>
           setSession((current) => addTestCredits(current, 1_000))
         }
+        onRequestLoan={(amount) =>
+          setSession((current) => issueCreditLoan(current, amount))
+        }
+        onDismissReveal={() => {
+          setShiftRevealActive(false);
+          setSession((current) => completeSession(current));
+        }}
+        onDismissTutorial={() => {
+          setTutorialDone(true);
+          try {
+            window.localStorage?.setItem('thermal-frontier-tutorial-done', '1');
+          } catch {
+            // Ignore restricted storage environments.
+          }
+        }}
         onTogglePause={() =>
           setSession((current) => toggleSimulationPause(current))
         }
         onSetSpeed={(nextSpeed) =>
           setSession((current) => setSimulationSpeed(current, nextSpeed))
         }
-        onFinishRound={() =>
-          setSession((current) => completeSession(current))
-        }
+        onFinishRound={() => {
+          setShiftRevealActive(false);
+          setSession((current) => completeSession(current));
+        }}
       />
     );
   } else {
@@ -531,6 +649,8 @@ function AppInner({ initialPhase }: AppProps) {
         lines={settlementLines}
         settlement={reportSettlement}
         telemetry={session.plantTelemetry}
+        telemetryHistory={session.telemetryHistory}
+        continueLabel={isDe ? 'Zur Orbitalstation ▶' : 'Continue ▶'}
         mineralsDiscovered={mineralsCount}
         groundStabilityScore={reportSettlement.depletion.stableGroundRemainingPercent}
         drilledLavaFields={activeParcel?.reservoirs.length}
@@ -542,8 +662,10 @@ function AppInner({ initialPhase }: AppProps) {
               )
             : undefined
         }
+        selectedCommanderId={session.selectedCommanderId}
+        rivalNetWorth={session.rivalNetWorth}
         onContinue={() =>
-          setSession((current) => advanceToNextRound(current))
+          setSession((current) => enterStationHub(current))
         }
         onNewGame={handleNewGame}
         onResetGame={handleResetGame}

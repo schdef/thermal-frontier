@@ -4,19 +4,27 @@ import {
   createAuctionSet,
   finalizeCompanyParcelAssignments,
   getAvailableCash,
+  getLeadingOpenParcelIdForBidder,
   placeBidInAuctionSet,
   settleAuction,
   tickAuctions,
   withdrawBidFromAuctionSet,
 } from '../simulation/auction';
 import {
+  COMMANDER_PROFILES,
+  DEFAULT_PERMANENT_UPGRADES,
   DEPOT_UPGRADE_TIERS,
   DRILL_UPGRADE_TIERS,
+  ORBITAL_LOAN_DEFAULTS,
+  PERMANENT_TECH_CATALOG,
+  PLANET_UNLOCK_THRESHOLDS,
   RIVAL_COMPANIES,
   ROVER_FLEET_COSTS,
   ROVER_UPGRADE_TIERS,
   SIMULATION_DEFAULTS,
   ZEPHYR_7_CONFIG,
+  getCommanderProfile,
+  getRivalsForCommander,
 } from '../simulation/constants';
 import {
   addWaypoint,
@@ -26,24 +34,40 @@ import {
   executeWellDrilling,
   getDrillSpeedTier,
   performUndergroundEchoScan,
+  propagateConnectedPipeNetwork,
+  startWellReamJob,
   summarizeParcelWells,
   undoWaypoint,
   validateDrillingPath,
 } from '../simulation/drilling';
 import { estimateParcelCreditPotential, generatePlanetParcels } from '../simulation/generation';
-import { calculateThermMarketValue, DEFAULT_MARKET_PRICE_PER_MWH } from '../simulation/market';
+import {
+  calculateThermMarketValue,
+  cloneDualMarketDefaults,
+  cloneSeededDualMarkets,
+  DEFAULT_MARKET_PRICE_PER_MWH,
+  evaluateDualMarkets,
+  resolveAutoMarketAllocations,
+} from '../simulation/market';
 import type { PipeType } from '../simulation/pipes';
 import { getPlanetConfig } from '../simulation/planets';
 import { computePlantTelemetry, deriveReservoirTemperature } from '../simulation/reservoir';
-import { settleGameState, type SettlementResult } from '../simulation/settlement';
+import {
+  TIME_BONUS_CREDITS_PER_MINUTE,
+  settleGameState,
+  type SettlementResult,
+} from '../simulation/settlement';
 import { performSurfaceScan, performSurvey } from '../simulation/survey';
 import type {
   AuctionState,
   BidderId,
+  CommanderId,
   DispatchPolicy,
   DrilledFieldHistoryEntry,
   MarketExchangeSide,
   Parcel,
+  PermanentTechId,
+  PermanentTechUpgrades,
   PipeTypeId,
   PlanetConfig,
   PlantChainState,
@@ -55,6 +79,7 @@ import type {
   ScanCarEntity,
   SurveyResult,
   SurveyScanRecord,
+  TransportRoverEntity,
   WellRecord,
 } from '../simulation/types';
 import {
@@ -154,34 +179,94 @@ function computeParcelStabilityBaseline(parcel?: Parcel): number {
   return Math.round(zones.reduce((sum, z) => sum + z.stabilityScore, 0) / zones.length);
 }
 
+export function computePlayerNetWorth(session: Pick<RoundSession, 'cash' | 'permanentUpgrades'>): number {
+  const perm = session.permanentUpgrades ?? DEFAULT_PERMANENT_UPGRADES;
+  const investedTechValue = PERMANENT_TECH_CATALOG.reduce(
+    (sum, def) => (perm[def.id] ? sum + def.cost : sum),
+    0,
+  );
+  return Math.max(0, Math.round(session.cash + investedTechValue));
+}
+
+export function getUnlockedPlanetIds(netWorth: number, existing?: string[]): string[] {
+  const unlocked = new Set<string>(['zephyr-7', ...(existing ?? [])]);
+  if (netWorth >= (PLANET_UNLOCK_THRESHOLDS['frost-3'] ?? 5_000)) {
+    unlocked.add('frost-3');
+  }
+  if (netWorth >= (PLANET_UNLOCK_THRESHOLDS['magma-9'] ?? 12_000)) {
+    unlocked.add('magma-9');
+  }
+  return Array.from(unlocked);
+}
+
+export function buildInitialRivalNetWorth(
+  commanderId: CommanderId = 'solis',
+): Record<string, number> {
+  const rivals = getRivalsForCommander(commanderId);
+  const netWorth: Record<string, number> = {};
+  for (const rival of rivals) {
+    netWorth[rival.name] = rival.startingBudget;
+  }
+  return netWorth;
+}
+
+function applyCommanderStarterFleet(
+  rovers: TransportRoverEntity[],
+  commanderId: CommanderId,
+  markets: PlantChainState['markets'],
+  wellheadX: number,
+  roverCapacityLevel: number,
+): TransportRoverEntity[] {
+  const base = rovers.filter((r) => r.id !== 'rover-bonus-ordo');
+  if (commanderId !== 'ordo') {
+    return base;
+  }
+  return [
+    ...base,
+    createTransportRover(
+      'rover-bonus-ordo',
+      `Hauler-${base.length + 1}`,
+      wellheadX,
+      roverCapacityLevel,
+      markets,
+      'depot',
+    ),
+  ];
+}
+
 export function createRoundSession(
   seed = 42,
   cash?: number,
   options?: SessionOptions,
 ): RoundSession {
   const planet = resolvePlanet(options);
-  const startingCash = cash ?? options?.startingBudget ?? planet.startingCash ?? DEFAULT_CASH;
+  const commanderId: CommanderId = options?.commanderId ?? 'solis';
+  const reserveBoost = commanderId === 'krell' && cash === undefined && options?.startingBudget === undefined ? 200 : 0;
+  const startingCash = (cash ?? options?.startingBudget ?? planet.startingCash ?? DEFAULT_CASH) + reserveBoost;
   const parcels = generatePlanetParcels(planet, seed, SIMULATION_DEFAULTS.parcelCount, {
     planetSeed: seed,
   });
   const initialPhase: RoundPhase =
     options?.initialPhase ?? (options?.startAtPlanet ? 'planet' : 'auction');
 
+  const rivals = getRivalsForCommander(commanderId);
   const auctions = createAuctionSet(parcels, {
     playerCash: startingCash,
-    rivals: planet.competition?.rivals ?? RIVAL_COMPANIES,
+    rivals,
     seed,
   });
 
   const selectedParcelId = parcels[0]?.id ?? null;
   const initialAuction = selectedParcelId ? auctions[selectedParcelId] : Object.values(auctions)[0];
   const roundDurationSeconds = planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
+  const campaignRound = options?.campaignRound ?? 1;
+  const marketSeed = seed + campaignRound * 7919;
   const hasExplicitStorage =
     typeof options?.storageCapacityTH === 'number' && options.storageCapacityTH > 0;
   const initialDepotLevel = hasExplicitStorage ? 1 : 0;
   const storageCapacity = hasExplicitStorage ? (options?.storageCapacityTH as number) : 0;
 
-  const plant = createInitialPlantChainState({
+  const basePlant = createInitialPlantChainState({
     pipeType: 'basic',
     networkLength: 0,
     depotLevel: initialDepotLevel,
@@ -191,7 +276,18 @@ export function createRoundSession(
     exchangerEfficiency: SIMULATION_DEFAULTS.exchangerBaseEfficiency,
     returnLoopActive: true,
     roundDurationSeconds,
+    marketSeed,
   });
+  const plant: PlantChainState = {
+    ...basePlant,
+    rovers: applyCommanderStarterFleet(
+      basePlant.rovers,
+      commanderId,
+      basePlant.markets,
+      basePlant.wellheadX,
+      basePlant.roverCapacityLevel,
+    ),
+  };
 
   return {
     schemaVersion: GAME_SESSION_SCHEMA_VERSION,
@@ -259,12 +355,20 @@ export function createRoundSession(
     costs: { land: 0, survey: 0, drilling: 0, pipes: 0, upgrades: 0, operating: 0 },
     powerGeneratedMWh: 0,
     settlement: undefined,
-    campaignRound: options?.campaignRound ?? 1,
+    campaignRound,
     totalCampaignProfit: options?.totalCampaignProfit ?? 0,
     careerRevenue: 0,
     roundHistory: [],
     campaignSeed: seed,
     drilledFieldHistory: {},
+    selectedCommanderId: commanderId,
+    permanentUpgrades: { ...DEFAULT_PERMANENT_UPGRADES },
+    rivalNetWorth: buildInitialRivalNetWorth(commanderId),
+    unlockedPlanetIds: getUnlockedPlanetIds(startingCash),
+    debtPrincipal: 0,
+    debtInterestRate: ORBITAL_LOAN_DEFAULTS.interestRate,
+    loanLimit: ORBITAL_LOAN_DEFAULTS.maxLimit,
+    telemetryHistory: [],
     notice:
       initialPhase === 'planet'
         ? `${planet.name} orbit established. Review planetary stats and launch round.`
@@ -453,6 +557,14 @@ export function submitBid(
     return resolveAuctions({ ...session, auctions: workingAuctions, auction: currentTarget });
   }
 
+  const activeLeadId = getLeadingOpenParcelIdForBidder(workingAuctions, 'player');
+  if (activeLeadId && activeLeadId !== targetId) {
+    return {
+      ...session,
+      notice: 'You already have an active bid on another parcel — wait to be outbid or withdraw first.',
+    };
+  }
+
   // Enforce total cash escrow across all active sector auctions
   const availableCash = getAvailableCash(workingAuctions, session.cash, 'player');
   const ownCommittedOnTarget = currentTarget.committedByBidder?.player ?? 0;
@@ -599,6 +711,15 @@ export function proceedToOperations(session: RoundSession): RoundSession {
   const { assignedParcelByCompany, companyParcels } = buildCompanyParcelMaps(closedAuctions);
   const parcel = working.parcels.find((p) => p.id === ownedId);
   const stability = computeParcelStabilityBaseline(parcel);
+  const hasSeededMarkets =
+    typeof working.plant.markets?.west?.marketSeed === 'number' &&
+    typeof working.plant.markets?.east?.marketSeed === 'number';
+  const nextMarkets = hasSeededMarkets
+    ? working.plant.markets
+    : evaluateDualMarkets(
+        working.elapsedSeconds,
+        cloneSeededDualMarkets(working.seed + working.campaignRound * 7919),
+      );
 
   return {
     ...working,
@@ -614,6 +735,7 @@ export function proceedToOperations(session: RoundSession): RoundSession {
         : working.assignedParcelByCompany,
     auctions: closedAuctions,
     auction: closedAuctions[ownedId] ?? working.auction,
+    markets: nextMarkets,
     drillPath:
       working.drillPath.length > 0
         ? working.drillPath
@@ -625,6 +747,7 @@ export function proceedToOperations(session: RoundSession): RoundSession {
     },
     plant: {
       ...working.plant,
+      markets: nextMarkets,
       operatingState: working.plant.operatingState === 'depleted' ? 'depleted' : 'running',
     },
     notice: `${parcel?.name ?? ownedId} live operations active. Scan, drill, and haul to West/East exchanges.`,
@@ -1220,11 +1343,17 @@ export function drillWell(
   const parcel = session.parcels.find((candidate) => candidate.id === activeParcelId);
   if (!parcel) return session;
 
+  const perm = session.permanentUpgrades;
+  const commanderId = session.selectedCommanderId ?? 'solis';
+  const diamondBonusMultiplier = commanderId === 'kel' ? 1.15 : 1;
+
   const validation = validateDrillingPath(path, parcel, {
     snapEnabled: session.drillSnapToLayer,
     availableCash: session.cash,
     drillUpgradeLevel: session.upgrades.drill,
     drillSpeedLevel: session.drillSpeedLevel ?? 1,
+    plasmaCutterHead: perm?.plasmaCutterHead,
+    stasisAquiferSeal: perm?.stasisAquiferSeal,
     existingWells: session.wells,
     parentWells: session.wells,
   });
@@ -1245,6 +1374,8 @@ export function drillWell(
     availableCash: session.cash,
     drillUpgradeLevel: session.upgrades.drill,
     drillSpeedLevel: session.drillSpeedLevel ?? 1,
+    plasmaCutterHead: perm?.plasmaCutterHead,
+    stasisAquiferSeal: perm?.stasisAquiferSeal,
     existingWells: session.wells,
     parentWells: session.wells,
   });
@@ -1277,6 +1408,12 @@ export function drillWell(
           branchFromPoint: execution.branchFromPoint,
         }
       : {}),
+    ...(execution.connectedWellId
+      ? {
+          connectedWellId: execution.connectedWellId,
+          connectToPoint: execution.connectToPoint,
+        }
+      : {}),
   };
 
   let cash = session.cash - execution.cost;
@@ -1306,7 +1443,8 @@ export function drillWell(
     );
   }
 
-  const nextWells = [...session.wells, wellRecord];
+  const nextWells = propagateConnectedPipeNetwork([...session.wells, wellRecord]);
+  const propagatedRecord = nextWells.find((w) => w.id === wellRecord.id) ?? wellRecord;
   const wellSummary = summarizeParcelWells(nextWells);
   const discoveredReservoirIds = Array.from(
     new Set([...session.discoveredReservoirIds, ...wellSummary.tappedReservoirIds]),
@@ -1323,7 +1461,11 @@ export function drillWell(
     };
   });
 
-  const diamondResult = collectDiamondBonusesForWells(baseUpdatedParcels, [wellRecord]);
+  const diamondResult = collectDiamondBonusesForWells(
+    baseUpdatedParcels,
+    [wellRecord],
+    diamondBonusMultiplier,
+  );
   const updatedParcels = diamondResult.parcels;
   const diamondBonus = diamondResult.totalBonus;
   if (diamondBonus > 0) {
@@ -1395,6 +1537,11 @@ export function drillWell(
       diamondBonus > 0
         ? `💎 ${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) (${tempDisplay}°C) & drilled a Diamond (+€${diamondBonus.toLocaleString()} bonus)!`
         : `${wellName} tapped ${execution.tappedReservoirIds.length} reservoir(s) at ${execution.maxDepth}m (${tempDisplay}°C)! Geothermal loop ready.`;
+  } else if (propagatedRecord.status === 'active') {
+    notice =
+      diamondBonus > 0
+        ? `💎 ${wellName} connected to active pipe network & hit a Diamond vein (+€${diamondBonus.toLocaleString()} bonus)!`
+        : `${wellName} connected to active pipe network! Hot lava loop ready.`;
   } else {
     notice =
       diamondBonus > 0
@@ -1478,11 +1625,14 @@ export function startLiveWellDrilling(
   const wellId = `well-${String(wellIndex).padStart(2, '0')}`;
   const wellName = options?.wellName ?? `W-${String(wellIndex).padStart(2, '0')}`;
 
+  const perm = session.permanentUpgrades;
   const order = createLiveWellOrder(wellId, wellName, points, parcel, {
     snapEnabled: session.drillSnapToLayer,
     availableCash: session.cash,
     drillUpgradeLevel: session.upgrades.drill,
     drillSpeedLevel,
+    plasmaCutterHead: perm?.plasmaCutterHead,
+    stasisAquiferSeal: perm?.stasisAquiferSeal,
     existingWells: session.wells,
     parentWells: session.wells,
   });
@@ -1533,6 +1683,12 @@ export function startLiveWellDrilling(
           branchFromPoint: order.branchFromPoint,
         }
       : {}),
+    ...(order.connectedWellId
+      ? {
+          connectedWellId: order.connectedWellId,
+          connectToPoint: order.connectToPoint,
+        }
+      : {}),
   };
 
   const lastSurfaceWellX = session.wells
@@ -1563,6 +1719,98 @@ export function startLiveWellDrilling(
     notice: order.parentWellId
       ? `${wellName} branching live from ${order.parentWellId} (${order.drillDurationSeconds?.toFixed(1)}s)...`
       : `${wellName} rig spudded (${order.drillDurationSeconds?.toFixed(1)}s to ${Math.round(order.maxDepth)}m)...`,
+  };
+}
+
+/**
+ * Start a live point-to-point wide-bore reaming order on a completed well,
+ * deducting `cash`, appending a `'drilling'` cost ledger entry, and transitioning
+ * to `'operate'` so simulation ticks advance `activeReam`.
+ */
+export function startLiveWellReaming(
+  session: RoundSession,
+  wellId: string,
+  start01: number,
+  end01: number,
+): RoundSession {
+  const activeParcelId = session.ownedParcelId ?? session.ownedParcelIds[0];
+  if (
+    (session.phase !== 'survey' &&
+      session.phase !== 'drill' &&
+      session.phase !== 'operate' &&
+      session.phase !== 'production') ||
+    !activeParcelId
+  ) {
+    return session;
+  }
+
+  const parcel = session.parcels.find((candidate) => candidate.id === activeParcelId);
+  if (!parcel) return session;
+
+  const well = session.wells.find((candidate) => candidate.id === wellId);
+  if (!well) {
+    return { ...session, notice: 'Target borehole not found.' };
+  }
+
+  if (
+    (well.status !== 'active' && well.status !== 'dry' && well.status !== 'depleted') ||
+    (well.drillProgress01 !== undefined && well.drillProgress01 < 1)
+  ) {
+    return { ...session, notice: 'Only completed boreholes can be reamed.' };
+  }
+
+  if (well.activeReam) {
+    return { ...session, notice: 'This borehole is already being reamed.' };
+  }
+
+  const reamParcel =
+    session.parcels.find((candidate) => candidate.id === well.parcelId) ?? parcel;
+
+  const result = startWellReamJob(well, reamParcel, start01, end01, {
+    drillSpeedLevel: session.drillSpeedLevel ?? 1,
+    drillUpgradeLevel: session.upgrades.drill,
+  });
+
+  if ('error' in result) {
+    return { ...session, notice: result.error };
+  }
+
+  if (result.cost > session.cash) {
+    return {
+      ...session,
+      notice: `Insufficient credits to ream wide bore (€${result.cost} required).`,
+    };
+  }
+
+  const nextCash = session.cash - result.cost;
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'drilling',
+    result.cost,
+    nextCash,
+    `Started reaming wide bore on ${well.name}`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    phase: 'operate',
+    cash: nextCash,
+    ledger,
+    wells: session.wells.map((candidate) =>
+      candidate.id === well.id ? result.well : candidate,
+    ),
+    plant: {
+      ...session.plant,
+      operatingState:
+        session.plant.operatingState === 'completed' ? 'completed' : 'running',
+    },
+    costs: {
+      ...session.costs,
+      drilling: session.costs.drilling + result.cost,
+    },
+    notice: `Started reaming wide bore on ${well.name} (${result.well.activeReam?.durationSeconds.toFixed(1)}s)...`,
   };
 }
 
@@ -1601,7 +1849,11 @@ export function relocateDrillRig(
     };
   }
 
-  const cost = SIMULATION_DEFAULTS.rigRelocateCost;
+  const baseRelocateCost = SIMULATION_DEFAULTS.rigRelocateCost;
+  const cost =
+    (session.selectedCommanderId ?? 'solis') === 'kel'
+      ? Math.round(baseRelocateCost * 0.8)
+      : baseRelocateCost;
   if (cost > session.cash) {
     return {
       ...session,
@@ -1749,7 +2001,11 @@ export function setDispatchPolicy(
   const exportActive = policy !== 'hold';
   const currentRovers = session.plant.rovers ?? session.rovers ?? [];
   const totalRovers = currentRovers.length;
-  let nextAllocations = session.plant.marketAllocations ?? session.marketAllocations ?? { west: 0, east: 0 };
+  const currentAllocations =
+    session.plant.marketAllocations ?? session.marketAllocations ?? { west: 0, east: 0 };
+  const markets = session.plant.markets ?? session.markets ?? cloneDualMarketDefaults();
+  let nextAllocations = currentAllocations;
+  let autoFollowBestMarket = false;
 
   if (policy === 'hold') {
     nextAllocations = { west: 0, east: 0 };
@@ -1757,11 +2013,16 @@ export function setDispatchPolicy(
     nextAllocations = { west: totalRovers, east: 0 };
   } else if (policy === 'east') {
     nextAllocations = { west: 0, east: totalRovers };
-  } else if (nextAllocations.west + nextAllocations.east === 0 && totalRovers > 0) {
-    const westPrice = session.plant.markets?.west.currentPricePerMWh ?? 0;
-    const eastPrice = session.plant.markets?.east.currentPricePerMWh ?? 0;
-    nextAllocations =
-      eastPrice >= westPrice ? { west: 0, east: totalRovers } : { west: totalRovers, east: 0 };
+  } else {
+    autoFollowBestMarket = true;
+    let assignedCount = Math.min(
+      totalRovers,
+      Math.max(0, currentAllocations.west + currentAllocations.east),
+    );
+    if (assignedCount <= 0 && totalRovers > 0) {
+      assignedCount = totalRovers;
+    }
+    nextAllocations = resolveAutoMarketAllocations(markets, assignedCount);
   }
 
   const nextRovers = reconcileRoverDuties(currentRovers, nextAllocations);
@@ -1772,6 +2033,7 @@ export function setDispatchPolicy(
     plant: {
       ...session.plant,
       dispatchPolicy: policy,
+      autoFollowBestMarket,
       exportActive,
       marketAllocations: nextAllocations,
       rovers: nextRovers,
@@ -1837,6 +2099,7 @@ export function setMarketVehicleAllocation(
       marketAllocations: nextAllocations,
       rovers: nextRovers,
       dispatchPolicy: nextDispatchPolicy,
+      autoFollowBestMarket: false,
       exportActive: nextAllocations.west + nextAllocations.east > 0,
     },
     notice: `Market vehicles: West ${nextAllocations.west} · East ${nextAllocations.east} · Depot ${depotFallbackCount}.`,
@@ -2269,7 +2532,10 @@ export function sellStoredTherm(
   };
 }
 
-export function settleSession(session: RoundSession): SettlementResult {
+export function settleSession(
+  session: RoundSession,
+  options?: { includeTimeBonus?: boolean },
+): SettlementResult {
   const syncedSession =
     session.salesRevenue > (session.plant?.totalExportRevenue ?? 0) ||
     session.powerGeneratedMWh > (session.plant?.totalExportedMWh ?? 0)
@@ -2282,7 +2548,7 @@ export function settleSession(session: RoundSession): SettlementResult {
           },
         }
       : session;
-  return settleGameState(syncedSession);
+  return settleGameState(syncedSession, options);
 }
 
 function reconcileLedgerForSettlement(
@@ -2328,15 +2594,265 @@ function reconcileLedgerForSettlement(
   return ledger;
 }
 
+function updateRivalNetWorthForRound(
+  session: RoundSession,
+  existingWorth: Record<string, number>,
+): Record<string, number> {
+  const rivals = getRivalsForCommander(session.selectedCommanderId);
+  const next: Record<string, number> = { ...existingWorth };
+  const assigned = session.assignedParcelByCompany ?? {};
+
+  rivals.forEach((rival, idx) => {
+    const parcelId = assigned[rival.id];
+    const parcel = parcelId ? session.parcels.find((p) => p.id === parcelId) : undefined;
+    const gain = parcel
+      ? Math.round(estimateParcelCreditPotential(parcel) * (0.42 + idx * 0.08))
+      : Math.round(180 + session.campaignRound * 65 + idx * 45);
+    const prev = next[rival.name] ?? rival.startingBudget;
+    next[rival.name] = Math.max(0, prev + gain);
+  });
+  return next;
+}
+
+export function selectCommander(
+  session: RoundSession,
+  commanderId: CommanderId,
+): RoundSession {
+  const prevId: CommanderId = session.selectedCommanderId ?? 'solis';
+  const profile = getCommanderProfile(commanderId);
+  if (prevId === commanderId && session.selectedCommanderId === commanderId) {
+    return session;
+  }
+
+  let nextCash = session.cash;
+  let nextStartingCash = session.startingCash;
+  if (session.phase === 'planet' && session.ledger.length === 0) {
+    if (prevId === 'krell' && commanderId !== 'krell') {
+      nextCash = Math.max(0, nextCash - 200);
+      nextStartingCash = Math.max(0, nextStartingCash - 200);
+    } else if (prevId !== 'krell' && commanderId === 'krell') {
+      nextCash += 200;
+      nextStartingCash += 200;
+    }
+  }
+
+  const nextRovers =
+    session.phase === 'planet'
+      ? applyCommanderStarterFleet(
+          session.plant.rovers,
+          commanderId,
+          session.plant.markets,
+          session.plant.wellheadX,
+          session.plant.roverCapacityLevel,
+        )
+      : session.plant.rovers;
+
+  const rivals = getRivalsForCommander(commanderId);
+  const nextAuctions =
+    session.phase === 'planet'
+      ? createAuctionSet(session.parcels, {
+          playerCash: nextCash,
+          rivals,
+          seed: session.seed,
+        })
+      : session.auctions;
+  const nextSelectedAuction = session.selectedParcelId
+    ? nextAuctions[session.selectedParcelId] ?? session.auction
+    : session.auction;
+
+  return {
+    ...session,
+    selectedCommanderId: commanderId,
+    cash: nextCash,
+    startingCash: nextStartingCash,
+    auctions: nextAuctions,
+    auction: nextSelectedAuction,
+    rovers: nextRovers,
+    plant: {
+      ...session.plant,
+      rovers: nextRovers,
+    },
+    rivalNetWorth: buildInitialRivalNetWorth(commanderId),
+    unlockedPlanetIds: getUnlockedPlanetIds(
+      computePlayerNetWorth({ cash: nextCash, permanentUpgrades: session.permanentUpgrades }),
+      session.unlockedPlanetIds,
+    ),
+    notice: `Commander active: ${profile.name} (${profile.corporation}).`,
+  };
+}
+
+export function issueCreditLoan(
+  session: RoundSession,
+  amount: number,
+): RoundSession {
+  const cleanAmount = Math.round(Number.isFinite(amount) ? amount : 0);
+  if (cleanAmount <= 0) return session;
+
+  const principal = Math.max(0, session.debtPrincipal ?? 0);
+  const limit = Math.max(0, session.loanLimit ?? ORBITAL_LOAN_DEFAULTS.maxLimit);
+  const rate = session.debtInterestRate ?? ORBITAL_LOAN_DEFAULTS.interestRate;
+
+  if (principal + cleanAmount > limit) {
+    const available = Math.max(0, limit - principal);
+    return {
+      ...session,
+      notice: `Orbital Credit Terminal limit reached (€${available} remaining credit line).`,
+    };
+  }
+
+  const nextCash = session.cash + cleanAmount;
+  const nextPrincipal = principal + cleanAmount;
+  const ledger = appendLedger(
+    session.ledger,
+    'revenue',
+    'loan',
+    cleanAmount,
+    nextCash,
+    `Orbital Credit Line +€${cleanAmount} (${Math.round(rate * 100)}% interest at settlement)`,
+    session.elapsedSeconds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    debtPrincipal: nextPrincipal,
+    ledger,
+    notice: `Orbital Credit Loan +€${cleanAmount} credited (Debt: €${nextPrincipal}, +${Math.round(rate * 100)}% at shift end).`,
+  };
+}
+
+export function purchasePermanentTech(
+  session: RoundSession,
+  techId: PermanentTechId,
+): RoundSession {
+  const def = PERMANENT_TECH_CATALOG.find((item) => item.id === techId);
+  if (!def) return session;
+
+  const currentPerm: PermanentTechUpgrades = {
+    ...DEFAULT_PERMANENT_UPGRADES,
+    ...(session.permanentUpgrades ?? {}),
+  };
+  if (currentPerm[techId]) {
+    return {
+      ...session,
+      notice: `${def.name} is already installed.`,
+    };
+  }
+
+  if (def.cost > session.cash) {
+    return {
+      ...session,
+      notice: `Need €${def.cost} for ${def.name} (€${Math.round(session.cash)} available).`,
+    };
+  }
+
+  const nextCash = session.cash - def.cost;
+  const nextPerm: PermanentTechUpgrades = {
+    ...currentPerm,
+    [techId]: true,
+  };
+  const ledger = appendLedger(
+    session.ledger,
+    'cost',
+    'upgrades',
+    def.cost,
+    nextCash,
+    `Installed Xenotech R&D: ${def.name}`,
+    session.elapsedSeconds,
+  );
+
+  const unlocked = getUnlockedPlanetIds(
+    computePlayerNetWorth({ cash: nextCash, permanentUpgrades: nextPerm }),
+    session.unlockedPlanetIds,
+  );
+
+  return {
+    ...session,
+    cash: nextCash,
+    ledger,
+    permanentUpgrades: nextPerm,
+    unlockedPlanetIds: unlocked,
+    notice: `Xenotech R&D installed: ${def.name} (-€${def.cost}).`,
+  };
+}
+
+export function unlockEligiblePlanets(session: RoundSession): RoundSession {
+  const netWorth = computePlayerNetWorth(session);
+  const nextUnlocked = getUnlockedPlanetIds(netWorth, session.unlockedPlanetIds);
+  const currentSet = new Set(session.unlockedPlanetIds ?? ['zephyr-7']);
+  const changed = nextUnlocked.some((id) => !currentSet.has(id));
+  if (!changed && Array.isArray(session.unlockedPlanetIds)) {
+    return session;
+  }
+  return {
+    ...session,
+    unlockedPlanetIds: nextUnlocked,
+  };
+}
+
 export function completeSession(session: RoundSession): RoundSession {
-  const settlement = settleSession(session);
-  const ledger = reconcileLedgerForSettlement(session, settlement);
+  if (session.phase === 'settled' && session.settlement) {
+    return session;
+  }
+
+  const settlement = settleSession(session, { includeTimeBonus: true });
+  let nextCash = session.cash;
+  let ledger = reconcileLedgerForSettlement(session, settlement);
+
+  const timeBonus = Math.max(0, Math.round(settlement.timeBonus ?? 0));
+  if (timeBonus > 0) {
+    nextCash += timeBonus;
+    const remainingSec = Math.max(
+      0,
+      Math.round(
+        settlement.remainingTimeSeconds ?? session.plant?.roundTimeRemainingSeconds ?? 0,
+      ),
+    );
+    const mins = Math.floor(remainingSec / 60);
+    const secs = remainingSec % 60;
+    const timeLabel = `${mins}:${String(secs).padStart(2, '0')}`;
+    ledger = appendLedger(
+      ledger,
+      'revenue',
+      'grant',
+      timeBonus,
+      nextCash,
+      `Early finish time bonus (${timeLabel} remaining @ €${TIME_BONUS_CREDITS_PER_MINUTE}/min)`,
+      session.elapsedSeconds,
+    );
+  }
+
+  const loanPrincipal = Math.max(0, Math.round(session.debtPrincipal ?? 0));
+  const loanInterest = Math.max(0, settlement.loanInterest ?? 0);
+  const totalRepayment = loanPrincipal + loanInterest;
+  if (totalRepayment > 0) {
+    nextCash -= totalRepayment;
+    ledger = appendLedger(
+      ledger,
+      'cost',
+      'operating',
+      totalRepayment,
+      nextCash,
+      `Orbital Credit repayment (€${loanPrincipal} principal + €${loanInterest} interest)`,
+      session.elapsedSeconds,
+    );
+  }
+
+  const netWorth = computePlayerNetWorth({
+    cash: nextCash,
+    permanentUpgrades: session.permanentUpgrades,
+  });
+  const unlockedPlanetIds = getUnlockedPlanetIds(netWorth, session.unlockedPlanetIds);
+
   const sign = settlement.profit >= 0 ? '+' : '−';
   const roiSign = settlement.profitPercentage >= 0 ? '+' : '';
 
   return {
     ...session,
     phase: 'settled',
+    cash: nextCash,
+    debtPrincipal: 0,
+    unlockedPlanetIds,
     ledger,
     settlement,
     resourceDepletion: settlement.depletion,
@@ -2350,16 +2866,22 @@ export function completeSession(session: RoundSession): RoundSession {
 
 export const completeRound = completeSession;
 
-export function advanceToNextRound(session: RoundSession): RoundSession {
+function buildRoundRecordUpdates(session: RoundSession) {
   const settled = session.settlement ?? settleSession(session);
-  const nextRoundNumber = session.campaignRound + 1;
+  const alreadyRecorded = session.roundHistory.some((r) => r.round === session.campaignRound);
   const roundProfit = settled.profit;
   const roundRevenue = settled.revenue;
-  const nextTotalProfit = session.totalCampaignProfit + roundProfit;
-  const nextCareerRevenue = session.careerRevenue + roundRevenue;
 
-  const primaryParcelId = session.ownedParcelId ?? session.ownedParcelIds[0] ?? session.parcels[0]?.id ?? '';
+  const primaryParcelId =
+    session.ownedParcelId ?? session.ownedParcelIds[0] ?? session.parcels[0]?.id ?? '';
   const currentParcel = session.parcels.find((p) => p.id === primaryParcelId);
+
+  const nextTotalProfit = alreadyRecorded
+    ? session.totalCampaignProfit
+    : session.totalCampaignProfit + roundProfit;
+  const nextCareerRevenue = alreadyRecorded
+    ? session.careerRevenue
+    : session.careerRevenue + roundRevenue;
 
   const roundSummary: RoundSummary = {
     round: session.campaignRound,
@@ -2377,58 +2899,153 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     powerGeneratedMWh: settled.powerGeneratedMWh,
   };
 
-  const nextHistory = [...session.roundHistory, roundSummary];
-  const nextSeed = session.seed + session.campaignRound * 100;
-  const campaignSeed = session.campaignSeed ?? session.seed;
+  const nextHistory = alreadyRecorded
+    ? session.roundHistory
+    : [...session.roundHistory, roundSummary];
 
-  // Record explored lava field counts & credit potential on all drilled sectors from this round
   let nextDrilledHistory: Record<number, DrilledFieldHistoryEntry> = {
     ...(session.drilledFieldHistory ?? {}),
   };
 
-  const recordParcelCell = (
-    targetParcel: Parcel | undefined,
-    drilledBy: 'player' | 'rival',
-    earnedCredits?: number,
-  ) => {
-    if (!targetParcel) return;
-    const idx =
-      targetParcel.mapPosition?.cellIndex ??
-      session.parcels.findIndex((candidate) => candidate.id === targetParcel.id);
-    if (idx < 0) return;
-    const cols = SIMULATION_DEFAULTS.parcelGridCols;
-    const col = targetParcel.mapPosition?.col ?? idx % cols;
-    const row = targetParcel.mapPosition?.row ?? Math.floor(idx / cols);
-    const basePotential = estimateParcelCreditPotential(targetParcel);
-    nextDrilledHistory[idx] = {
-      cellIndex: idx,
-      col,
-      row,
-      roundDrilled: session.campaignRound,
-      drilledBy,
-      lavaFieldCount: targetParcel.reservoirs.length,
-      potentialCredits:
-        earnedCredits !== undefined ? Math.max(basePotential, Math.round(earnedCredits)) : basePotential,
-      ...(earnedCredits !== undefined ? { earnedCredits: Math.round(earnedCredits) } : {}),
+  if (!alreadyRecorded) {
+    const recordParcelCell = (
+      targetParcel: Parcel | undefined,
+      drilledBy: 'player' | 'rival',
+      earnedCredits?: number,
+    ) => {
+      if (!targetParcel) return;
+      const idx =
+        targetParcel.mapPosition?.cellIndex ??
+        session.parcels.findIndex((candidate) => candidate.id === targetParcel.id);
+      if (idx < 0) return;
+      const cols = SIMULATION_DEFAULTS.parcelGridCols;
+      const col = targetParcel.mapPosition?.col ?? idx % cols;
+      const row = targetParcel.mapPosition?.row ?? Math.floor(idx / cols);
+      const basePotential = estimateParcelCreditPotential(targetParcel);
+      nextDrilledHistory[idx] = {
+        cellIndex: idx,
+        col,
+        row,
+        roundDrilled: session.campaignRound,
+        drilledBy,
+        lavaFieldCount: targetParcel.reservoirs.length,
+        potentialCredits:
+          earnedCredits !== undefined
+            ? Math.max(basePotential, Math.round(earnedCredits))
+            : basePotential,
+        ...(earnedCredits !== undefined ? { earnedCredits: Math.round(earnedCredits) } : {}),
+      };
     };
+
+    if (currentParcel) {
+      recordParcelCell(currentParcel, 'player', roundRevenue);
+    }
+    for (const [companyId, assignedParcelId] of Object.entries(
+      session.assignedParcelByCompany ?? {},
+    )) {
+      if (companyId === 'player' || !assignedParcelId) continue;
+      const rivalParcel = session.parcels.find((p) => p.id === assignedParcelId);
+      recordParcelCell(rivalParcel, 'rival');
+    }
+
+    // Keep enough open neighbors available (reset quadrant archive cleanly if >= 16 of 24 sectors drilled)
+    if (Object.keys(nextDrilledHistory).length >= 16) {
+      nextDrilledHistory = {};
+    }
+  }
+
+  const commanderId: CommanderId = session.selectedCommanderId ?? 'solis';
+  const baseRivalWorth = session.rivalNetWorth ?? buildInitialRivalNetWorth(commanderId);
+  const nextRivalWorth = alreadyRecorded
+    ? baseRivalWorth
+    : updateRivalNetWorthForRound(session, baseRivalWorth);
+
+  const unlockedPlanetIds = getUnlockedPlanetIds(
+    computePlayerNetWorth(session),
+    session.unlockedPlanetIds,
+  );
+
+  return {
+    nextTotalProfit,
+    nextCareerRevenue,
+    nextHistory,
+    nextDrilledHistory,
+    nextRivalWorth,
+    unlockedPlanetIds,
   };
+}
 
-  if (currentParcel) {
-    recordParcelCell(currentParcel, 'player', roundRevenue);
-  }
-  for (const [companyId, assignedParcelId] of Object.entries(session.assignedParcelByCompany ?? {})) {
-    if (companyId === 'player' || !assignedParcelId) continue;
-    const rivalParcel = session.parcels.find((p) => p.id === assignedParcelId);
-    recordParcelCell(rivalParcel, 'rival');
+export function enterStationHub(session: RoundSession): RoundSession {
+  const settledSession = session.settlement ? session : completeSession(session);
+  const {
+    nextTotalProfit,
+    nextCareerRevenue,
+    nextHistory,
+    nextDrilledHistory,
+    nextRivalWorth,
+    unlockedPlanetIds,
+  } = buildRoundRecordUpdates(settledSession);
+
+  return {
+    ...settledSession,
+    phase: 'hub',
+    totalCampaignProfit: nextTotalProfit,
+    careerRevenue: nextCareerRevenue,
+    roundHistory: nextHistory,
+    drilledFieldHistory: nextDrilledHistory,
+    rivalNetWorth: nextRivalWorth,
+    unlockedPlanetIds,
+    notice: 'Docked at Orbital Jump-Station Concourse. Review standings, R&D tech, or jump-ring worlds.',
+  };
+}
+
+export function switchHubPlanet(
+  session: RoundSession,
+  planetId: string,
+): RoundSession {
+  const unlocked = getUnlockedPlanetIds(
+    computePlayerNetWorth(session),
+    session.unlockedPlanetIds,
+  );
+  if (!unlocked.includes(planetId)) {
+    const req = PLANET_UNLOCK_THRESHOLDS[planetId] ?? 5_000;
+    return {
+      ...session,
+      unlockedPlanetIds: unlocked,
+      notice: `Sector locked — reach €${req.toLocaleString()} Net Worth to open the Jump-Ring to ${planetId}.`,
+    };
   }
 
-  // Keep enough open neighbors available (reset quadrant archive cleanly if >= 16 of 24 sectors drilled)
-  if (Object.keys(nextDrilledHistory).length >= 16) {
-    nextDrilledHistory = {};
-  }
+  const nextPlanet = getPlanetConfig(planetId, unlocked);
+  const changed = nextPlanet.id !== session.planetId;
 
+  return {
+    ...session,
+    planetId: nextPlanet.id,
+    planet: nextPlanet,
+    unlockedPlanetIds: unlocked,
+    drilledFieldHistory: changed ? {} : session.drilledFieldHistory,
+    notice: `Jump-Ring coordinates locked: ${nextPlanet.name}. Ready for next sector auction.`,
+  };
+}
+
+export function advanceToNextRound(session: RoundSession): RoundSession {
+  const {
+    nextTotalProfit,
+    nextCareerRevenue,
+    nextHistory,
+    nextDrilledHistory,
+    nextRivalWorth,
+    unlockedPlanetIds,
+  } = buildRoundRecordUpdates(session);
+
+  const nextRoundNumber = session.campaignRound + 1;
+  const nextSeed = session.seed + session.campaignRound * 100;
+  const campaignSeed = session.campaignSeed ?? session.seed;
+
+  const activePlanet = getPlanetConfig(session.planetId, unlockedPlanetIds);
   const nextParcels = generatePlanetParcels(
-    session.planet,
+    activePlanet,
     nextSeed,
     SIMULATION_DEFAULTS.parcelCount,
     {
@@ -2436,9 +3053,11 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
       drilledHistoryByCell: nextDrilledHistory,
     },
   );
-  const nextCash = Math.max(500, session.cash);
+  const commanderId: CommanderId = session.selectedCommanderId ?? 'solis';
+  const krellReserveBoost = commanderId === 'krell' ? 200 : 0;
+  const nextCash = Math.max(500, session.cash) + krellReserveBoost;
 
-  const baseRivals = session.planet.competition?.rivals ?? RIVAL_COMPANIES;
+  const baseRivals = getRivalsForCommander(commanderId);
   const scaledRivals = baseRivals.map((rival, index) => ({
     ...rival,
     startingBudget: rival.startingBudget + session.campaignRound * (45 + index * 15),
@@ -2453,9 +3072,9 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     nextParcels.find((p) => !p.alreadyDrilled)?.id ?? nextParcels[0]?.id ?? null;
 
   const nextRoundDuration =
-    session.planet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
+    activePlanet.roundDurationSeconds ?? SIMULATION_DEFAULTS.roundDurationSeconds;
 
-  const freshPlant = createInitialPlantChainState({
+  const baseFreshPlant = createInitialPlantChainState({
     pipeType: session.pipeType,
     networkLength: 0,
     depotLevel: 0,
@@ -2467,11 +3086,24 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     exchangerUpgradeLevel: session.upgrades.exchanger,
     returnLoopActive: true,
     roundDurationSeconds: nextRoundDuration,
+    marketSeed: nextSeed + nextRoundNumber * 7919,
   });
+  const freshPlant: PlantChainState = {
+    ...baseFreshPlant,
+    rovers: applyCommanderStarterFleet(
+      baseFreshPlant.rovers,
+      commanderId,
+      baseFreshPlant.markets,
+      baseFreshPlant.wellheadX,
+      baseFreshPlant.roverCapacityLevel,
+    ),
+  };
 
   return {
     ...session,
     seed: nextSeed,
+    planetId: activePlanet.id,
+    planet: activePlanet,
     phase: 'auction',
     cash: nextCash,
     startingCash: nextCash,
@@ -2531,7 +3163,12 @@ export function advanceToNextRound(session: RoundSession): RoundSession {
     totalCampaignProfit: nextTotalProfit,
     careerRevenue: nextCareerRevenue,
     roundHistory: nextHistory,
-    notice: `Round ${nextRoundNumber} initiated! 6 new ${session.planet.name} parcels open for bidding.`,
+    drilledFieldHistory: nextDrilledHistory,
+    rivalNetWorth: nextRivalWorth,
+    unlockedPlanetIds,
+    debtPrincipal: 0,
+    telemetryHistory: [],
+    notice: `Round ${nextRoundNumber} initiated! 24 ${activePlanet.name} sectors open for bidding.`,
   };
 }
 

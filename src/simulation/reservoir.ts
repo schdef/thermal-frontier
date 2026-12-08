@@ -7,6 +7,8 @@ export const MIN_RESERVOIR_TEMP_FRACTION = 0.55;
 export interface ProductionRequest {
   flowRate: number;
   seconds: number;
+  /** Optional flow multiplier (>= 1) from widened borehole sections. */
+  maxExtractionMultiplier?: number;
 }
 
 export interface ProductionResult {
@@ -55,10 +57,16 @@ export function produceFromReservoir(
   const baseTemp = Math.max(0, reservoir.initialTemperature ?? reservoir.temperature);
   const initialHeat = Math.max(0, reservoir.initialHeat);
   const startRemaining = Math.max(0, reservoir.remainingHeat);
-  const maxRate =
+  const baseMaxRate =
     reservoir.maxExtractionRate !== undefined
       ? Math.min(reservoir.flowPotential, reservoir.maxExtractionRate)
       : reservoir.flowPotential;
+  const maxRateMultiplier =
+    typeof request.maxExtractionMultiplier === 'number' &&
+    Number.isFinite(request.maxExtractionMultiplier)
+      ? Math.max(1, request.maxExtractionMultiplier)
+      : 1;
+  const maxRate = baseMaxRate * maxRateMultiplier;
   const flow = Math.max(0, Math.min(request.flowRate, maxRate));
   const seconds = Math.max(0, request.seconds);
 

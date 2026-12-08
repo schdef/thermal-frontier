@@ -955,3 +955,315 @@
     font-size: 13px;
   }
 }
+
+.tf-commander-strip {
+  display: grid;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--tf-radius-md);
+  background: rgba(8, 20, 38, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.tf-commander-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 800;
+  color: #7dd3fc;
+}
+
+.tf-commander-pills {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.tf-commander-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 5px;
+  border-radius: var(--tf-radius-pill);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 33, 58, 0.9);
+  color: var(--tf-text);
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.tf-commander-pill.is-selected {
+  border-color: #22d3ee;
+  background: rgba(8, 145, 178, 0.35);
+  color: #ffffff;
+}
+
+.tf-commander-perk {
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--tf-text-muted);
+}
+
+.tf-report-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tf-report-tab-btn {
+  padding: 5px 12px;
+  border-radius: var(--tf-radius-pill);
+  border: 1px solid var(--tf-border);
+  background: rgba(15, 33, 58, 0.85);
+  color: var(--tf-text-muted);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.tf-report-tab-btn.is-active {
+  border-color: #38bdf8;
+  background: rgba(14, 116, 144, 0.45);
+  color: #ffffff;
+}
+
+.tf-report-analytics-card {
+  padding: 12px 14px;
+  border-radius: var(--tf-radius-lg);
+  background: rgba(15, 33, 58, 0.88);
+  border: 1px solid var(--tf-border);
+  display: grid;
+  gap: 10px;
+  min-height: 0;
+}
+
+.tf-telemetry-svg {
+  width: 100%;
+  max-height: 220px;
+  background: rgba(8, 20, 38, 0.72);
+  border-radius: var(--tf-radius-md);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.tf-telemetry-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11px;
+}
+
+.tf-expense-breakdown-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 16px;
+}
+
+.tf-expense-bars {
+  display: grid;
+  gap: 6px;
+}
+
+.tf-expense-bar-row {
+  display: grid;
+  grid-template-columns: 110px 1fr 70px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.tf-expense-bar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(8, 20, 38, 0.85);
+  overflow: hidden;
+}
+
+.tf-expense-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+/* ==========================================================================
+   ANIMATED ALIEN AVATARS & COMMANDER / ROUND-END SHOWCASES
+   ========================================================================== */
+
+.tf-alien-avatar {
+  display: inline-block;
+  flex-shrink: 0;
+  overflow: visible;
+  filter: drop-shadow(0 2px 6px rgba(8, 20, 38, 0.75));
+}
+
+.tf-alien-avatar .tf-alien-body {
+  transform-origin: 32px 36px;
+  animation: tfAlienBob 2.8s ease-in-out infinite;
+}
+
+.tf-alien-avatar.tf-alien-mood--happy .tf-alien-body {
+  animation: tfAlienCheer 1.25s ease-in-out infinite;
+}
+
+.tf-alien-avatar.tf-alien-mood--competitive .tf-alien-body {
+  animation: tfAlienBob 1.7s ease-in-out infinite;
+}
+
+.tf-alien-avatar.tf-alien-mood--sad .tf-alien-body {
+  animation: tfAlienBob 4.2s ease-in-out infinite;
+  opacity: 0.9;
+}
+
+.tf-alien-avatar .tf-alien-antenna {
+  transform-origin: 32px 20px;
+  animation: tfAlienAntenna 2.2s ease-in-out infinite;
+}
+
+.tf-alien-avatar .tf-alien-eyes {
+  transform-origin: 32px 30px;
+  animation: tfAlienBlink 4.6s ease-in-out infinite;
+}
+
+.tf-alien-avatar .tf-alien-sparkles {
+  animation: tfAlienCheer 1s ease-in-out infinite alternate;
+}
+
+@keyframes tfAlienBob {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2.2px);
+  }
+}
+
+@keyframes tfAlienCheer {
+  0%, 100% {
+    transform: translateY(0px) scale(1);
+  }
+  45% {
+    transform: translateY(-3.4px) scale(1.04);
+  }
+}
+
+@keyframes tfAlienAntenna {
+  0%, 100% {
+    transform: rotate(-3deg);
+  }
+  50% {
+    transform: rotate(3.5deg);
+  }
+}
+
+@keyframes tfAlienBlink {
+  0%, 92%, 100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.14);
+  }
+}
+
+.tf-commander-showcase {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: var(--tf-radius-sm);
+  background: rgba(15, 33, 58, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.tf-commander-showcase-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tf-commander-showcase-copy strong {
+  font-size: 11px;
+  font-weight: 900;
+  color: var(--tf-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tf-commander-showcase-copy span {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tf-report-hero-player {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tf-report-aliens-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tf-report-alien-chip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--tf-radius-md);
+  background: rgba(8, 20, 38, 0.72);
+  border: 1px solid var(--tf-border);
+  min-width: 0;
+}
+
+.tf-report-alien-meta {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tf-report-alien-meta strong {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--tf-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tf-report-alien-meta span {
+  font-size: 9.5px;
+  color: var(--tf-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tf-report-alien-meta b {
+  font-size: 10px;
+  color: var(--tf-accent-cta-bright);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 768px) {
+  .tf-commander-showcase {
+    padding: 3px 6px;
+    gap: 6px;
+  }
+
+  .tf-report-aliens-strip {
+    gap: 4px;
+  }
+
+  .tf-report-alien-chip {
+    padding: 4px 5px;
+    gap: 4px;
+  }
+}

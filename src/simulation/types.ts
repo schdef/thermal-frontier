@@ -364,6 +364,8 @@ export interface MarketExchangeHub {
   amplitude: number;
   periodSeconds: number;
   phaseOffset: number;
+  /** Optional per-round RNG seed enabling a smooth seeded random walk instead of the legacy sine wave. */
+  marketSeed?: number;
   priceTrend: MarketPriceTrend;
   enabled: boolean;
 }
@@ -421,6 +423,19 @@ export interface DrillHeadState {
   progress01: number;
 }
 
+export interface WidePipeSpan {
+  start01: number;
+  end01: number;
+}
+
+export interface ActiveReamOrder {
+  start01: number;
+  end01: number;
+  progress01: number;
+  durationSeconds: number;
+  cost: number;
+}
+
 export interface WellRecord {
   id: string;
   name: string;
@@ -440,12 +455,22 @@ export interface WellRecord {
   parentWellId?: string;
   /** Branch takeoff coordinates along the parent well path. */
   branchFromPoint?: Point;
+  /** Existing well ID connected at the end of this drilled pipe. */
+  connectedWellId?: string;
+  /** Connection coordinates along the target well path. */
+  connectToPoint?: Point;
   /** Live drilling progress in [0, 1] (`1` when finished). */
   drillProgress01?: number;
   /** Total expected drilling duration in seconds at the active drill speed. */
   drillDurationSeconds?: number;
   /** Bottom-to-top lava pipe fill progress in [0, 1] (`1` = flowing out at surface exit hole). */
   lavaFillProgress01?: number;
+  /** Widened point-to-point borehole spans as normalized path fractions [0, 1]. */
+  wideSpans?: WidePipeSpan[];
+  /** Active point-to-point reaming job currently widening a borehole span. */
+  activeReam?: ActiveReamOrder;
+  /** Cached flow multiplier (>= 1.0) derived from `wideSpans`. */
+  wideFlowMultiplier?: number;
 }
 
 export interface PathValidationResult {
@@ -461,6 +486,8 @@ export interface PathValidationResult {
   crossedLayers: string[];
   intersectedFaults: FaultObstacle[];
   intersectedAquifers: Aquifer[];
+  connectedWellId?: string;
+  connectToPoint?: Point;
 }
 
 export interface PlantTelemetry {
@@ -522,6 +549,8 @@ export interface PlantChainState {
   depotLevel: number;
   roverCapacityLevel: number;
   dispatchPolicy: DispatchPolicy;
+  /** When true under `dispatchPolicy === 'auto'`, market-assigned rovers dynamically follow whichever exchange pays more. */
+  autoFollowBestMarket?: boolean;
   markets: {
     west: MarketExchangeHub;
     east: MarketExchangeHub;
@@ -587,6 +616,10 @@ export interface RoundSettlement {
   powerGeneratedMWh: number;
   wellsDrilled: number;
   reservoirsTapped: number;
+  loanPrincipal?: number;
+  loanInterest?: number;
+  timeBonus?: number;
+  remainingTimeSeconds?: number;
 }
 
 export interface PlanetPalette {
@@ -653,4 +686,47 @@ export interface PlanetConfig {
     rivalCount: number;
     rivals: RivalCompanyTemplate[];
   };
+}
+
+export type CommanderId = 'solis' | 'ordo' | 'kel' | 'krell';
+
+export type PermanentTechId =
+  | 'plasmaCutterHead'
+  | 'stasisAquiferSeal'
+  | 'tachyonEchoArray'
+  | 'subspaceMagmaConduit';
+
+export type PermanentTechUpgrades = Record<PermanentTechId, boolean>;
+
+export interface CommanderProfile {
+  id: CommanderId;
+  name: string;
+  corporation: string;
+  title: string;
+  titleDe: string;
+  emblem: string;
+  color: string;
+  perkSummary: string;
+  perkSummaryDe: string;
+  rivalTemplate: Omit<RivalCompanyTemplate, 'id'>;
+}
+
+export interface PermanentTechDefinition {
+  id: PermanentTechId;
+  name: string;
+  nameDe: string;
+  icon: string;
+  cost: number;
+  description: string;
+  descriptionDe: string;
+}
+
+export interface ShiftTelemetrySample {
+  tSec: number;
+  cash: number;
+  revenue: number;
+  westPrice: number;
+  eastPrice: number;
+  storedTH: number;
+  spillPenaltyTotal: number;
 }

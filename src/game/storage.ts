@@ -2,6 +2,7 @@ import { SIMULATION_DEFAULTS, ZEPHYR_7_CONFIG } from '../simulation/constants';
 import { getPlanetConfig } from '../simulation/planets';
 import {
   createInitialPlantChainState,
+  getRoverUpgradeTier,
   reconcileRoverDuties,
   resolveWellheadX,
   sanitizeScanCarEntities,
@@ -26,6 +27,7 @@ const VALID_PHASES: RoundPhase[] = [
   'production',
   'report',
   'settled',
+  'hub',
 ];
 
 function browserStorage(): StorageLike | undefined {
@@ -140,7 +142,16 @@ export function loadSession(
         : Array.isArray(raw.rovers) && raw.rovers.length > 0
           ? raw.rovers
           : initialPlant.rovers;
-    const normalizedRovers = reconcileRoverDuties(rawRovers, marketAllocations);
+    const tier = getRoverUpgradeTier(initialRoverLevel);
+    const normalizedRovers = reconcileRoverDuties(rawRovers, marketAllocations).map((r) => ({
+      ...r,
+      capacityTH: tier.capacityTH,
+      speedUnitsPerSec: tier.speedUnitsPerSec,
+      cargoTH:
+        typeof r.cargoTH === 'number' && Number.isFinite(r.cargoTH)
+          ? Math.max(0, Math.min(r.cargoTH, tier.capacityTH))
+          : 0,
+    }));
 
     const migratedPlantRemainingSeconds =
       raw.plant &&
@@ -170,6 +181,10 @@ export function loadSession(
               ? Math.floor(raw.plant.roverCapacityLevel)
               : initialPlant.roverCapacityLevel,
           dispatchPolicy: raw.plant.dispatchPolicy ?? initialPlant.dispatchPolicy,
+          autoFollowBestMarket:
+            typeof raw.plant.autoFollowBestMarket === 'boolean'
+              ? raw.plant.autoFollowBestMarket
+              : initialPlant.autoFollowBestMarket,
           markets:
             raw.plant.markets?.west && raw.plant.markets?.east
               ? raw.plant.markets
@@ -325,6 +340,34 @@ export function loadSession(
         raw.drilledFieldHistory && typeof raw.drilledFieldHistory === 'object'
           ? raw.drilledFieldHistory
           : {},
+      selectedCommanderId: raw.selectedCommanderId ?? defaults.selectedCommanderId,
+      permanentUpgrades:
+        raw.permanentUpgrades && typeof raw.permanentUpgrades === 'object'
+          ? {
+              ...defaults.permanentUpgrades,
+              ...raw.permanentUpgrades,
+            }
+          : defaults.permanentUpgrades,
+      rivalNetWorth:
+        raw.rivalNetWorth && typeof raw.rivalNetWorth === 'object'
+          ? raw.rivalNetWorth
+          : defaults.rivalNetWorth,
+      unlockedPlanetIds: Array.isArray(raw.unlockedPlanetIds)
+        ? Array.from(new Set(['zephyr-7', ...raw.unlockedPlanetIds]))
+        : defaults.unlockedPlanetIds,
+      debtPrincipal:
+        typeof raw.debtPrincipal === 'number' && Number.isFinite(raw.debtPrincipal)
+          ? Math.max(0, raw.debtPrincipal)
+          : 0,
+      debtInterestRate:
+        typeof raw.debtInterestRate === 'number' && Number.isFinite(raw.debtInterestRate)
+          ? Math.max(0, raw.debtInterestRate)
+          : defaults.debtInterestRate,
+      loanLimit:
+        typeof raw.loanLimit === 'number' && Number.isFinite(raw.loanLimit)
+          ? Math.max(0, raw.loanLimit)
+          : defaults.loanLimit,
+      telemetryHistory: Array.isArray(raw.telemetryHistory) ? raw.telemetryHistory : [],
       powerGeneratedMWh: raw.powerGeneratedMWh ?? 0,
     } as RoundSession;
   } catch {

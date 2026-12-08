@@ -253,7 +253,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
       { ...session, phase: 'survey', cash: 5_000 },
       parcel.minerals![0].surfacePosition ?? parcel.minerals![0].position,
     );
-    session = { ...session, phase: 'operate' };
+    session = { ...session, phase: 'operate', plant: { ...session.plant, roundTimeRemainingSeconds: 0 } };
 
     session = completeSession(session);
     expect(session.phase).toBe('settled');
@@ -283,6 +283,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
       startingHeat: 1_000,
       remainingHeat: 320,
       cash: 2_000,
+      plant: { ...session.plant, roundTimeRemainingSeconds: 0 },
     };
     session = completeSession(session);
     expect(session.settlement?.profit).toBe(1_000);
@@ -317,6 +318,7 @@ describe('6-Stage Game Flow & Multi-Round Campaign Engine', () => {
       startingHeat: 1_200,
       remainingHeat: 400,
       cash: 3_700,
+      plant: { ...session.plant, roundTimeRemainingSeconds: 0 },
     };
     session = completeSession(session);
 

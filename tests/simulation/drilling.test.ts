@@ -10,13 +10,20 @@ import {
   checkReservoirCollisions,
   clearWaypoints,
   collectDiamondBonusesForWells,
+  computeWellWideFlowMultiplier,
+  computeWidenedCoverage01,
   createLiveWellOrder,
   depthFromMeters,
   depthInMeters,
   detectCrossedLayers,
   drillPath,
   estimateDrillCost,
+  estimateReamSpan,
   executeWellDrilling,
+  findPipeConnectionTarget,
+  findReamTargetOnWells,
+  getConnectedWellComponents,
+  getConnectedWellIds,
   getDrillHeadStateAtProgress,
   getDrillSpeedTier,
   getFullWellPathWithParent,
@@ -27,15 +34,23 @@ import {
   getReservoirLavaTopY,
   getRevealedWellHeadState,
   isPipeWithinLavaBubble,
+  measurePathCumulativeDistances,
+  mergeWidePipeSpans,
+  MIN_REAM_SPAN_FRACTION,
   performUndergroundEchoScan,
+  projectPointOntoWellPath,
+  propagateConnectedPipeNetwork,
   segmentIntersectsCircle,
   segmentIntersectsEllipse,
   segmentIntersectsRect,
+  slicePolylineByFraction,
   snapDrillPoint,
   snapToLayer,
+  startWellReamJob,
   summarizeParcelWells,
   undoWaypoint,
   validateDrillingPath,
+  WIDE_PIPE_MAX_FLOW_MULTIPLIER,
 } from '../../src/simulation/drilling';
 import { LAVA_RISE_DURATION_SECONDS, SIMULATION_DEFAULTS } from '../../src/simulation/constants';
 import { generateCaldera7Parcels } from '../../src/simulation/generation';
@@ -955,7 +970,7 @@ describe('manual drilling & segment-aware geometry', () => {
     expect(secondDiamondPass.totalBonus).toBe(2_000);
   });
 
-  it('requires pipes to physically sit within live molten lava inside the reservoir bubble', () => {
+  it('allows any pipe inside a live lava bubble to drain 100% while blocking outside or empty bubbles', () => {
     const parcel = makeDeterministicTestParcel();
     const res = parcel.reservoirs[0]; // center (60, 75), radius 10 => ry = 7.2
     const ry = res.radius * 0.72;
@@ -970,45 +985,382 @@ describe('manual drilling & segment-aware geometry', () => {
     expect(isPipeWithinLavaBubble(outsidePath, res)).toBe(false);
     expect(checkReservoirCollisions(parcel, outsidePath)).toHaveLength(0);
 
-    // Pipe reaching middle of bubble can consume the top 50% (down to remainingHeat = 600)
-    const midPath = [
+    // Pipe reaching inside upper half of bubble can drain all 100% (minReachableHeat = 0)
+    const upperBubblePath = [
       { x: 60, y: 18 },
-      { x: 60, y: res.center.y },
+      { x: 60, y: res.center.y - ry * 0.5 },
     ];
-    expect(getMaxPipeDepthInReservoir(midPath, res)).toBeCloseTo(res.center.y, 4);
-    expect(getPipeMinReachableHeat(midPath, res)).toBeCloseTo(res.initialHeat * 0.5, 2);
-    expect(isPipeWithinLavaBubble(midPath, res)).toBe(true);
+    expect(getMaxPipeDepthInReservoir(upperBubblePath, res)).toBeCloseTo(res.center.y - ry * 0.5, 4);
+    expect(getPipeMinReachableHeat(upperBubblePath, res)).toBe(0);
+    expect(isPipeWithinLavaBubble(upperBubblePath, res)).toBe(true);
 
-    // Partially drained bubble (40% heat left => lavaTopY below midPath tip):
-    // shallow pipe entering empty upper cavity is dry and does NOT tap the reservoir
+    // Even when visual lava sits in the lower 40% (lavaTopY below pipe tip), a pipe inside the bubble still taps & drains
     const partialRes = {
       ...res,
       remainingHeat: res.initialHeat * 0.4,
     };
     const lavaTopY = getReservoirLavaTopY(partialRes);
-    const emptyUpperCavityPath = [
-      { x: 60, y: 18 },
-      { x: 60, y: lavaTopY - 0.8 },
-    ];
+    expect(lavaTopY).toBeGreaterThan(upperBubblePath[1].y);
     const partialParcel: Parcel = {
       ...parcel,
       reservoirs: [partialRes, parcel.reservoirs[1]],
     };
-    expect(isPipeWithinLavaBubble(emptyUpperCavityPath, partialRes)).toBe(false);
-    expect(checkReservoirCollisions(partialParcel, emptyUpperCavityPath)).toHaveLength(0);
+    expect(isPipeWithinLavaBubble(upperBubblePath, partialRes)).toBe(true);
+    expect(checkReservoirCollisions(partialParcel, upperBubblePath).map((r) => r.id)).toContain(res.id);
 
-    const upperWell = executeWellDrilling('w-upper', 'W-UP', emptyUpperCavityPath, partialParcel);
-    expect(upperWell.status).toBe('dry');
-    expect(upperWell.tappedReservoirIds).toEqual([]);
+    const activeUpperWell = executeWellDrilling('w-upper', 'W-UP', upperBubblePath, partialParcel);
+    expect(activeUpperWell.status).toBe('active');
+    expect(activeUpperWell.tappedReservoirIds).toEqual([res.id]);
 
-    // Deeper pipe reaching into remaining 40% molten zone taps & activates cleanly
-    const submergedPath = [
-      { x: 60, y: 18 },
-      { x: 60, y: lavaTopY + 1.5 },
+    // Completely depleted bubble (0 heat) is not active/consumable even inside ellipse
+    const emptyRes = { ...res, remainingHeat: 0 };
+    const emptyParcel: Parcel = {
+      ...parcel,
+      reservoirs: [emptyRes, parcel.reservoirs[1]],
+    };
+    expect(isPipeWithinLavaBubble(upperBubblePath, emptyRes)).toBe(false);
+    expect(executeWellDrilling('w-empty', 'W-EMPTY', upperBubblePath, emptyParcel).status).toBe('dry');
+  });
+
+  it('snaps connecting pipes at start and end, activates connected dry wells, and handles depletion & cycles safely', () => {
+    const parcel = makeDeterministicTestParcel();
+    const res = parcel.reservoirs[0]; // (60, 75)
+
+    // 1. Active surface well (x=60) and dry surface well (x=90)
+    const activeWell = executeWellDrilling(
+      'well-active',
+      'Active',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: res.center.y },
+      ],
+      parcel,
+    );
+    const dryWell = executeWellDrilling(
+      'well-dry',
+      'Dry',
+      [
+        { x: 90, y: 18 },
+        { x: 90, y: 70 },
+      ],
+      parcel,
+    );
+    expect(activeWell.status).toBe('active');
+    expect(dryWell.status).toBe('dry');
+
+    // findPipeConnectionTarget respects excludePoint/minDistanceFromExclude and preferDifferentFromWellId
+    const targetDiff = findPipeConnectionTarget({ x: 61, y: 50 }, [activeWell, dryWell], {
+      tolerance: 5,
+      preferDifferentFromWellId: 'well-active',
+    });
+    expect(targetDiff?.parentWellId).toBe('well-active');
+    const excluded = findPipeConnectionTarget({ x: 90, y: 50 }, [dryWell], {
+      tolerance: 5,
+      excludePoint: { x: 90, y: 50 },
+      minDistanceFromExclude: 12,
+    });
+    expect(excluded).toBeNull();
+
+    // 2. Drill connecting pipe starting near dryWell (91, 50) and ending near activeWell (61, 50)
+    const connectorValidation = validateDrillingPath(
+      [
+        { x: 91, y: 50 },
+        { x: 61, y: 50 },
+      ],
+      parcel,
+      { parentWells: [activeWell, dryWell] },
+    );
+    expect(connectorValidation.valid).toBe(true);
+    expect(connectorValidation.parentWellId).toBe('well-dry');
+    expect(connectorValidation.branchFromPoint).toEqual({ x: 90, y: 50 });
+    expect(connectorValidation.connectedWellId).toBe('well-active');
+    expect(connectorValidation.connectToPoint).toEqual({ x: 60, y: 50 });
+
+    const connector = executeWellDrilling(
+      'well-conn',
+      'Connector',
+      [
+        { x: 91, y: 50 },
+        { x: 61, y: 50 },
+      ],
+      parcel,
+      { parentWells: [activeWell, dryWell] },
+    );
+    expect(connector.parentWellId).toBe('well-dry');
+    expect(connector.connectedWellId).toBe('well-active');
+    expect(connector.status).toBe('dry');
+
+    // Live order + advanceWellDrilling also preserve connectedWellId & connectToPoint
+    const liveConn = createLiveWellOrder(
+      'well-conn-live',
+      'Live Conn',
+      [
+        { x: 91, y: 50 },
+        { x: 61, y: 50 },
+      ],
+      parcel,
+      { parentWells: [activeWell, dryWell] },
+    );
+    expect(liveConn.connectedWellId).toBe('well-active');
+    expect(liveConn.connectToPoint).toEqual({ x: 60, y: 50 });
+    const finishedLive = advanceWellDrilling(liveConn, parcel, 120, 1);
+    expect(finishedLive.connectedWellId).toBe('well-active');
+    expect(finishedLive.connectToPoint).toEqual({ x: 60, y: 50 });
+
+    // 3. Propagate connected pipe network activates both dryWell and connector without double counting flow
+    const propagated = propagateConnectedPipeNetwork([activeWell, dryWell, connector]);
+    expect(propagated.map((w) => w.status)).toEqual(['active', 'active', 'active']);
+    const pDry = propagated.find((w) => w.id === 'well-dry')!;
+    const pConn = propagated.find((w) => w.id === 'well-conn')!;
+    expect(pDry.flowContribution).toBe(0);
+    expect(pDry.wellheadTempC).toBe(activeWell.wellheadTempC);
+    expect(pDry.lavaFillProgress01).toBe(0);
+    expect(pConn.flowContribution).toBe(0);
+    expect(pConn.lavaFillProgress01).toBe(0);
+
+    // Already-active non-tapping well keeps existing lavaFillProgress01
+    const withPartialFill = propagated.map((w) =>
+      w.id === 'well-dry' ? { ...w, lavaFillProgress01: 0.6 } : w,
+    );
+    const rePropagated = propagateConnectedPipeNetwork(withPartialFill);
+    expect(rePropagated.find((w) => w.id === 'well-dry')?.lavaFillProgress01).toBe(0.6);
+
+    // getConnectedWellIds returns full component
+    const ids = getConnectedWellIds('well-dry', propagated);
+    expect(ids).toEqual(new Set(['well-active', 'well-dry', 'well-conn']));
+
+    // 4. Direct surface well drilled into existing active pipe connects without parentWellId
+    const directSurfaceWell = executeWellDrilling(
+      'well-direct',
+      'Direct Connect',
+      [
+        { x: 25, y: 18 },
+        { x: 61, y: 48 },
+      ],
+      parcel,
+      { parentWells: [activeWell] },
+    );
+    expect(directSurfaceWell.parentWellId).toBeUndefined();
+    expect(directSurfaceWell.connectedWellId).toBe('well-active');
+    expect(directSurfaceWell.connectToPoint).toEqual({ x: 60, y: 48 });
+
+    // 5. Depletion propagation & cycle safety
+    const depletedActive = { ...propagated[0], status: 'depleted' as const };
+    const cyclicDry = {
+      ...propagated[1],
+      connectedWellId: 'well-conn',
+      connectToPoint: { x: 75, y: 50 },
+    };
+    const cyclicGraph = [depletedActive, cyclicDry, propagated[2]];
+    const comps = getConnectedWellComponents(cyclicGraph);
+    expect(comps).toHaveLength(1);
+    const afterDepletion = propagateConnectedPipeNetwork(cyclicGraph);
+    expect(afterDepletion.every((w) => w.status === 'depleted')).toBe(true);
+  });
+
+  it('prioritizes pipe connection snapping over nearby rock layer snapping when snapEnabled is true', () => {
+    const parcel = makeDeterministicTestParcel();
+    // Layer boundary in makeDeterministicTestParcel is at y=55.
+    // Existing pipe ends at (60, 50), 5 units above the layer boundary.
+    const existingPipe = executeWellDrilling(
+      'well-pipe-near-layer',
+      'Pipe Near Layer',
+      [
+        { x: 60, y: 18 },
+        { x: 60, y: 50 },
+      ],
+      parcel,
+    );
+
+    // Raw endpoint (61, 52) is within 5 units of both the pipe tip (dist ~2.24)
+    // and the layer boundary y=55 (dist 3). Layer snapping to (61, 55) would pull
+    // it 5.10 units away from (60, 50) and miss the pipe connection if applied first.
+    const rawPath = [
+      { x: 56, y: 18 },
+      { x: 61, y: 52 },
     ];
-    expect(isPipeWithinLavaBubble(submergedPath, partialRes)).toBe(true);
-    const deepWell = executeWellDrilling('w-deep', 'W-DEEP', submergedPath, partialParcel);
-    expect(deepWell.status).toBe('active');
-    expect(deepWell.tappedReservoirIds).toEqual([res.id]);
+    const validation = validateDrillingPath(rawPath, parcel, {
+      parentWells: [existingPipe],
+      snapEnabled: true,
+    });
+    expect(validation.valid).toBe(true);
+    expect(validation.connectedWellId).toBe('well-pipe-near-layer');
+    expect(validation.connectToPoint).toEqual({ x: 60, y: 50 });
+
+    const connectedWell = executeWellDrilling(
+      'well-connect-priority',
+      'Connect Priority',
+      rawPath,
+      parcel,
+      {
+        parentWells: [existingPipe],
+        snapEnabled: true,
+      },
+    );
+    expect(connectedWell.connectedWellId).toBe('well-pipe-near-layer');
+    expect(connectedWell.connectToPoint).toEqual({ x: 60, y: 50 });
+    expect(connectedWell.path[connectedWell.path.length - 1]).toEqual({ x: 60, y: 50 });
+  });
+
+  it('measures, projects, slices polylines, and merges/computes wide pipe spans accurately', () => {
+    const path = [
+      { x: 50, y: 18 },
+      { x: 50, y: 48 }, // length 30
+      { x: 80, y: 48 }, // length 30 -> total 60
+    ];
+
+    const measured = measurePathCumulativeDistances(path);
+    expect(measured.totalLength).toBeCloseTo(60, 6);
+    expect(measured.cumulative).toEqual([0, 30, 60]);
+
+    const proj = projectPointOntoWellPath({ x: 52, y: 33 }, path);
+    expect(proj).not.toBeNull();
+    expect(proj!.point.x).toBeCloseTo(50, 6);
+    expect(proj!.point.y).toBeCloseTo(33, 6);
+    expect(proj!.fraction01).toBeCloseTo(0.25, 6);
+    expect(proj!.distance).toBeCloseTo(2, 6);
+
+    // Swaps start/end, clamps to [0, 1], and interpolates mid-segment endpoints around the bend
+    const sliced = slicePolylineByFraction(path, 0.75, 0.25);
+    expect(sliced).toEqual([
+      { x: 50, y: 33 },
+      { x: 50, y: 48 },
+      { x: 65, y: 48 },
+    ]);
+    expect(slicePolylineByFraction(path, -0.5, 1.5)).toEqual(path);
+
+    // Span sorting, clamping, and merging (gap <= 0.005)
+    let spans = mergeWidePipeSpans(undefined, { start01: 0.7, end01: 0.4 });
+    spans = mergeWidePipeSpans(spans, { start01: 0.704, end01: 1.2 });
+    expect(spans).toEqual([{ start01: 0.4, end01: 1 }]);
+    expect(computeWidenedCoverage01(spans)).toBeCloseTo(0.6, 6);
+
+    const farSpans = mergeWidePipeSpans([{ start01: 0.1, end01: 0.3 }], {
+      start01: 0.32,
+      end01: 0.52,
+    });
+    expect(farSpans).toEqual([
+      { start01: 0.1, end01: 0.3 },
+      { start01: 0.32, end01: 0.52 },
+    ]);
+    expect(computeWidenedCoverage01(farSpans)).toBeCloseTo(0.4, 6);
+    expect(computeWellWideFlowMultiplier({ wideSpans: undefined })).toBe(1);
+    expect(computeWellWideFlowMultiplier({ wideSpans: [{ start01: 0, end01: 1 }] })).toBe(
+      WIDE_PIPE_MAX_FLOW_MULTIPLIER,
+    );
+    expect(computeWellWideFlowMultiplier({ wideSpans: farSpans })).toBe(1.26);
+  });
+
+  it('targets completed wells for reaming, estimates spans, validates jobs, and advances partial/full reams', () => {
+    const parcel = makeDeterministicTestParcel();
+    const res = parcel.reservoirs[0];
+    const activeWell = executeWellDrilling(
+      'well-ream-1',
+      'Ream Target',
+      [
+        { x: res.center.x, y: 18 },
+        { x: res.center.x, y: res.center.y + 4 },
+      ],
+      parcel,
+    );
+    const drillingWell = {
+      ...activeWell,
+      id: 'well-drilling',
+      status: 'drilling' as const,
+      drillProgress01: 0.4,
+    };
+    const reamingWell = {
+      ...activeWell,
+      id: 'well-reaming',
+      activeReam: { start01: 0.1, end01: 0.5, progress01: 0.2, durationSeconds: 2, cost: 40 },
+    };
+
+    // Only completed wells without activeReam are targeted; options.wellId restricts strictly
+    expect(
+      findReamTargetOnWells(
+        { x: res.center.x + 1, y: 40 },
+        [drillingWell, reamingWell, activeWell],
+      )?.well.id,
+    ).toBe('well-ream-1');
+    expect(
+      findReamTargetOnWells(
+        { x: res.center.x + 1, y: 40 },
+        [activeWell],
+        { wellId: 'other-well' },
+      ),
+    ).toBeNull();
+
+    // Estimate & start partial span [0.2, 0.7] (coverage 0.5)
+    const partialEst = estimateReamSpan(parcel, activeWell, 0.2, 0.7);
+    expect(partialEst.newSpanCoverage01).toBeCloseTo(0.5, 6);
+    expect(partialEst.cost).toBeGreaterThanOrEqual(25);
+    expect(partialEst.durationSeconds).toBeGreaterThanOrEqual(1.2);
+    expect(partialEst.projectedMultiplier).toBe(1.325);
+
+    // Reject too-short span or non-completed bore
+    expect(startWellReamJob(activeWell, parcel, 0.2, 0.2 + MIN_REAM_SPAN_FRACTION * 0.5)).toEqual({
+      error: expect.any(String),
+    });
+    expect(startWellReamJob(drillingWell, parcel, 0.1, 0.6)).toEqual({
+      error: expect.any(String),
+    });
+
+    const startedPartial = startWellReamJob(activeWell, parcel, 0.2, 0.7);
+    expect('well' in startedPartial).toBe(true);
+    if (!('well' in startedPartial)) return;
+
+    expect(startedPartial.well.activeReam?.progress01).toBe(0);
+    expect(startedPartial.well.cost).toBe(activeWell.cost + startedPartial.cost);
+
+    // Reject double-ream
+    expect(startWellReamJob(startedPartial.well, parcel, 0.0, 0.2)).toEqual({
+      error: expect.any(String),
+    });
+
+    // Advance halfway
+    const halfDuration = startedPartial.well.activeReam!.durationSeconds * 0.5;
+    const midReam = advanceWellDrilling(startedPartial.well, parcel, halfDuration);
+    expect(midReam.activeReam?.progress01).toBeCloseTo(0.5, 5);
+    expect(midReam.wideSpans).toBeUndefined();
+
+    // Finish partial ream
+    const donePartial = advanceWellDrilling(midReam, parcel, halfDuration + 0.5);
+    expect(donePartial.activeReam).toBeUndefined();
+    expect(donePartial.wideSpans).toEqual([{ start01: 0.2, end01: 0.7 }]);
+    expect(donePartial.wideFlowMultiplier).toBe(1.325);
+    expect(donePartial.flowContribution).toBe(
+      Math.round(activeWell.flowContribution * 1.325 * 100) / 100,
+    );
+
+    // Estimate completely redundant sub-span -> newSpanCoverage01 < 0.01 & multiplier stays same
+    const redundantEst = estimateReamSpan(parcel, donePartial, 0.25, 0.65);
+    expect(redundantEst.newSpanCoverage01).toBe(0);
+    expect(redundantEst.projectedMultiplier).toBe(1.325);
+    expect(startWellReamJob(donePartial, parcel, 0.25, 0.65)).toEqual({
+      error: expect.any(String),
+    });
+
+    // Ream remaining spans to cover [0, 1] -> full 1.65x boost without compounding
+    const startedRemainingA = startWellReamJob(donePartial, parcel, 0, 0.2);
+    expect('well' in startedRemainingA).toBe(true);
+    if (!('well' in startedRemainingA)) return;
+    const afterA = advanceWellDrilling(
+      startedRemainingA.well,
+      parcel,
+      startedRemainingA.well.activeReam!.durationSeconds + 0.5,
+    );
+    const startedRemainingB = startWellReamJob(afterA, parcel, 0.7, 1);
+    expect('well' in startedRemainingB).toBe(true);
+    if (!('well' in startedRemainingB)) return;
+    const afterFull = advanceWellDrilling(
+      startedRemainingB.well,
+      parcel,
+      startedRemainingB.well.activeReam!.durationSeconds + 0.5,
+    );
+    expect(afterFull.wideSpans).toEqual([{ start01: 0, end01: 1 }]);
+    expect(afterFull.wideFlowMultiplier).toBe(WIDE_PIPE_MAX_FLOW_MULTIPLIER);
+    expect(afterFull.flowContribution).toBe(
+      Math.round(activeWell.flowContribution * WIDE_PIPE_MAX_FLOW_MULTIPLIER * 100) / 100,
+    );
   });
 });

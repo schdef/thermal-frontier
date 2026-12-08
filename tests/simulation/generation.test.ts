@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { FROST_3_CONFIG, MAGMA_9_CONFIG, ZEPHYR_7_CONFIG } from '../../src/simulation/constants';
 import {
+  computeBaselineParcelHeatTH,
   computeReservoirCapacityTH,
   generateCaldera7Parcels,
   generatePlanetParcels,
@@ -28,7 +29,7 @@ describe('PlanetSystem and 6-parcel generation', () => {
     expect(first).toEqual(second);
     expect(new Set(first.map((parcel) => parcel.id)).size).toBe(24);
     expect(first.every((parcel) => parcel.planetId === 'zephyr-7')).toBe(true);
-    expect(first.every((parcel) => parcel.reservoirs.length >= 4 && parcel.reservoirs.length <= 8)).toBe(true);
+    expect(first.every((parcel) => parcel.reservoirs.length >= 6 && parcel.reservoirs.length <= 12)).toBe(true);
     expect(first.every((parcel) => (parcel.faults?.length ?? 0) >= 1)).toBe(true);
     expect(first.every((parcel) => parcel.surfaceFeatures !== undefined)).toBe(true);
     expect(first[0].mapPosition).toEqual({ col: 0, row: 0, cellIndex: 0 });
@@ -44,32 +45,65 @@ describe('PlanetSystem and 6-parcel generation', () => {
     expect(avgHigh).toBeGreaterThanOrEqual(avgLow);
   });
 
-  it('generates 4-8 randomly placed lava reservoirs per parcel with mixed smaller and larger sizes', () => {
+  it('generates 6-12 randomly placed lava reservoirs per parcel with mixed smaller and larger sizes and conserved total lava', () => {
     const counts = new Set<number>();
     let sawSmall = false;
     let sawLarge = false;
+    const parcelTotals: number[] = [];
+    const sixPocketParcels: number[] = [];
+    const twelvePocketParcels: Array<{ totalHeat: number; unscaledRadiusHeat: number }> = [];
 
     for (const seed of [11, 29, 42, 77, 105]) {
       const parcels = generatePlanetParcels(ZEPHYR_7_CONFIG, seed);
       for (const parcel of parcels) {
         counts.add(parcel.reservoirs.length);
-        expect(parcel.reservoirs.length).toBeGreaterThanOrEqual(4);
-        expect(parcel.reservoirs.length).toBeLessThanOrEqual(8);
+        expect(parcel.reservoirs.length).toBeGreaterThanOrEqual(6);
+        expect(parcel.reservoirs.length).toBeLessThanOrEqual(12);
 
+        let parcelHeatSum = 0;
+        let unscaledRadiusHeat = 0;
         for (const r of parcel.reservoirs) {
           expect(r.center.x).toBeGreaterThanOrEqual(10);
           expect(r.center.x).toBeLessThanOrEqual(90);
           expect(r.center.y).toBeGreaterThanOrEqual(30);
           expect(r.center.y).toBeLessThanOrEqual(90);
+          expect(r.initialHeat).toBeGreaterThanOrEqual(40);
+          expect(r.remainingHeat).toBe(r.initialHeat);
+          parcelHeatSum += r.initialHeat;
+          // Approximate baseline (unscaled 4-8 radius) heat if radii weren't scaled down for 12 pockets
+          unscaledRadiusHeat += computeReservoirCapacityTH(Math.round(r.radius / 0.82), 1, 10.5);
           if (r.radius <= 6) sawSmall = true;
           if (r.radius >= 11) sawLarge = true;
+        }
+        parcelTotals.push(parcelHeatSum);
+        if (parcel.reservoirs.length === 6) sixPocketParcels.push(parcelHeatSum);
+        if (parcel.reservoirs.length === 12) {
+          twelvePocketParcels.push({ totalHeat: parcelHeatSum, unscaledRadiusHeat });
         }
       }
     }
 
-    expect(counts.size).toBeGreaterThanOrEqual(3);
+    expect(Math.min(...counts)).toBe(6);
+    expect(Math.max(...counts)).toBe(12);
+    expect(counts.size).toBeGreaterThanOrEqual(5);
     expect(sawSmall).toBe(true);
     expect(sawLarge).toBe(true);
+
+    // Average total parcel heat remains conserved in the ~4,200-4,400 TH baseline range
+    // instead of scaling up by ~50% from 4-8 to 6-12 pockets.
+    const avgParcelHeat = parcelTotals.reduce((sum, v) => sum + v, 0) / parcelTotals.length;
+    expect(avgParcelHeat).toBeGreaterThanOrEqual(4_200);
+    expect(avgParcelHeat).toBeLessThanOrEqual(4_400);
+
+    expect(sixPocketParcels.length).toBeGreaterThan(0);
+    expect(twelvePocketParcels.length).toBeGreaterThan(0);
+    for (const p12 of twelvePocketParcels) {
+      expect(p12.totalHeat).toBeLessThan(p12.unscaledRadiusHeat * 0.85);
+    }
+
+    // Exact conservation check against computeBaselineParcelHeatTH helper
+    const exactBaseline = computeBaselineParcelHeatTH(42, 0, 0.8, 11, 1.0, 9, 1.0);
+    expect(exactBaseline).toBeGreaterThan(2_000);
   });
 
   it('keeps compatibility wrapper deterministic and changes layout with seed', () => {

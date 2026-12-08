@@ -7,6 +7,7 @@ import {
   finalizeCompanyParcelAssignments,
   getAvailableCash,
   getCommittedAmount,
+  getLeadingOpenParcelIdForBidder,
   placeBid,
   placeBidInAuctionSet,
   tickAllAuctions,
@@ -115,25 +116,31 @@ describe('live ascending multi-parcel auctions', () => {
     expect(state.rivalBudgets[0]).toBe(RIVAL_COMPANIES[0].startingBudget - 90);
   });
 
-  it('tracks committed escrow across all 6 parcels so outbid players regain uncommitted funds and only winners pay on close', () => {
+  it('enforces single-field active bid limit and refunds committed escrow when outbid so player can rebid elsewhere', () => {
     const parcels = generateCaldera7Parcels(11);
     let auctions = createAuctionSet(parcels, { playerCash: 300, seed: 11 });
     const p1 = parcels[0].id;
     const p2 = parcels[1].id;
-
-    // Player bids 150 on p1 and 150 on p2 -> total committed 300, available 0
-    auctions = placeBidInAuctionSet(auctions, p1, 'player', 150);
-    auctions = placeBidInAuctionSet(auctions, p2, 'player', 150);
-    expect(getCommittedAmount(auctions, 'player')).toBe(300);
-    expect(getAvailableCash(auctions, 300, 'player')).toBe(0);
-
-    // Cannot bid on p3 while 300 is committed across p1+p2
     const p3 = parcels[2].id;
-    const rejected = placeBidInAuctionSet(auctions, p3, 'player', 60);
-    expect(rejected).toBe(auctions);
 
-    // Rival-2 outbids player on p1 -> player regains 150 uncommitted cash
+    // Player bids 150 on p1 -> committed 150, available 150, actively leading p1
+    auctions = placeBidInAuctionSet(auctions, p1, 'player', 150);
+    expect(getLeadingOpenParcelIdForBidder(auctions, 'player')).toBe(p1);
+    expect(getCommittedAmount(auctions, 'player')).toBe(150);
+    expect(getAvailableCash(auctions, 300, 'player')).toBe(150);
+
+    // Cannot place a second open bid on p2 or p3 while still leading p1
+    expect(placeBidInAuctionSet(auctions, p2, 'player', 150)).toBe(auctions);
+    expect(placeBidInAuctionSet(auctions, p3, 'player', 60)).toBe(auctions);
+
+    // Rival-2 outbids player on p1 -> player regains all 300 cash and can now bid on p2
     auctions = placeBidInAuctionSet(auctions, p1, 'rival-2', 160);
+    expect(getLeadingOpenParcelIdForBidder(auctions, 'player')).toBeNull();
+    expect(getCommittedAmount(auctions, 'player')).toBe(0);
+    expect(getAvailableCash(auctions, 300, 'player')).toBe(300);
+
+    auctions = placeBidInAuctionSet(auctions, p2, 'player', 150);
+    expect(getLeadingOpenParcelIdForBidder(auctions, 'player')).toBe(p2);
     expect(getCommittedAmount(auctions, 'player')).toBe(150);
     expect(getAvailableCash(auctions, 300, 'player')).toBe(150);
     expect(auctions[p2].playerBudget).toBe(150);
@@ -322,17 +329,17 @@ describe('live ascending multi-parcel auctions', () => {
     expect(state.bidHistory!.length).toBeGreaterThan(countAfterPlayerBid);
   });
 
-  it('enforces 1-parcel-per-company in placeBidInAuctionSet, tickAuctions, and withdrawBidFromAuctionSet', () => {
+  it('enforces single-field active bid limit and 1-parcel-per-company in placeBidInAuctionSet, tickAuctions, and withdrawBidFromAuctionSet', () => {
     const parcels = generateCaldera7Parcels(21);
     let auctions = createAuctionSet(parcels, { playerCash: 1_000, seed: 21 });
     const [p1, p2, p3] = parcels.map((p) => p.id);
 
-    // Player leads on p1 and p2
+    // Player leads on p1; attempting a simultaneous bid on p2 is rejected
     auctions = placeBidInAuctionSet(auctions, p1, 'player', 100);
-    auctions = placeBidInAuctionSet(auctions, p2, 'player', 100);
     expect(auctions[p1].highBidder).toBe('player');
-    expect(auctions[p2].highBidder).toBe('player');
-    expect(getCommittedAmount(auctions, 'player')).toBe(200);
+    expect(placeBidInAuctionSet(auctions, p2, 'player', 100)).toBe(auctions);
+    expect(auctions[p2].highBidder).toBeNull();
+    expect(getCommittedAmount(auctions, 'player')).toBe(100);
 
     // Withdraw all 3 rivals from p1 so player immediately wins p1 via withdrawBidFromAuctionSet
     auctions = withdrawBidFromAuctionSet(auctions, p1, 'rival-1');
@@ -343,11 +350,10 @@ describe('live ascending multi-parcel auctions', () => {
     expect(auctions[p1].winnerId).toBe('player');
     expect(auctions[p1].finalPrice).toBe(100);
 
-    // Player is automatically withdrawn from p2 & p3, and p2's leading bid is refunded
+    // Player is automatically withdrawn from p2 & p3
     expect(auctions[p2].withdrawnBidders).toContain('player');
     expect(auctions[p2].activeBidders).not.toContain('player');
     expect(auctions[p2].highBidder).toBeNull();
-    expect(auctions[p2].committedByBidder?.player).toBe(0);
     expect(auctions[p3].withdrawnBidders).toContain('player');
     expect(getCommittedAmount(auctions, 'player')).toBe(100);
     expect(getAvailableCash(auctions, 1_000, 'player')).toBe(900);
@@ -357,8 +363,16 @@ describe('live ascending multi-parcel auctions', () => {
     expect(rejected).toBe(auctions);
 
     // Running tickAuctions until all parcels settle never gives any company > 1 parcel
+    // AND never allows any bidder to lead > 1 open parcel simultaneously
     for (let step = 0; step < 80; step += 1) {
       auctions = tickAuctions(auctions, 1, 21);
+      const openLeadsByBidder: Record<string, number> = {};
+      for (const auc of Object.values(auctions)) {
+        if (auc.status === 'open' && auc.highBidder) {
+          openLeadsByBidder[auc.highBidder] = (openLeadsByBidder[auc.highBidder] ?? 0) + 1;
+          expect(openLeadsByBidder[auc.highBidder]).toBe(1);
+        }
+      }
       if (Object.values(auctions).every((a) => a.status === 'ended')) break;
     }
 
@@ -454,5 +468,45 @@ describe('live ascending multi-parcel auctions', () => {
     const finalized = finalizeCompanyParcelAssignments(auctions, parcelsWithDrilled, 88);
     expect(finalized[parcelsWithDrilled[0].id].winnerId).toBeNull();
     expect(finalized[parcelsWithDrilled[5].id].winnerId).toBeNull();
+  });
+
+  it('prevents rivals from simultaneously leading 2 open parcels during tickAuctions and restores eligibility once outbid', () => {
+    const parcels = generateCaldera7Parcels(33).slice(0, 4);
+    let auctions = createAuctionSet(parcels, { playerCash: 1_000, seed: 33 });
+    const [p1, p2] = parcels.map((p) => p.id);
+
+    // Rival-1 is leading on p1; cannot simultaneously bid on p2 via placeBidInAuctionSet or tickAuctions
+    auctions = placeBidInAuctionSet(auctions, p1, 'rival-1', 50);
+    expect(getLeadingOpenParcelIdForBidder(auctions, 'rival-1')).toBe(p1);
+    expect(placeBidInAuctionSet(auctions, p2, 'rival-1', 50)).toBe(auctions);
+
+    // Tick only p1 and p2 (close p3/p4 so test focuses on p1/p2 competition)
+    auctions = {
+      ...auctions,
+      [parcels[2].id]: { ...auctions[parcels[2].id], status: 'ended', winnerId: null, finalPrice: null },
+      [parcels[3].id]: { ...auctions[parcels[3].id], status: 'ended', winnerId: null, finalPrice: null },
+    };
+
+    for (let step = 0; step < 15; step += 1) {
+      auctions = tickAuctions(auctions, 1, 33);
+      const openLeaders = new Set<string>();
+      for (const auc of Object.values(auctions)) {
+        if (auc.status === 'open' && auc.highBidder) {
+          expect(openLeaders.has(auc.highBidder)).toBe(false);
+          openLeaders.add(auc.highBidder);
+        }
+      }
+    }
+
+    // Outbid rival-1 on p1 as player -> rival-1 regains eligibility to lead another open parcel (e.g. p2)
+    if (auctions[p1].status === 'open' && auctions[p1].highBidder === 'rival-1') {
+      auctions = placeBidInAuctionSet(auctions, p1, 'player', auctions[p1].nextMinimumBid);
+    }
+    expect(getLeadingOpenParcelIdForBidder(auctions, 'rival-1')).not.toBe(p1);
+    if (auctions[p2].status === 'open' && auctions[p2].highBidder !== 'rival-1') {
+      const rebid = placeBidInAuctionSet(auctions, p2, 'rival-1', auctions[p2].nextMinimumBid);
+      expect(rebid).not.toBe(auctions);
+      expect(getLeadingOpenParcelIdForBidder(rebid, 'rival-1')).toBe(p2);
+    }
   });
 });

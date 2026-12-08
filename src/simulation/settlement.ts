@@ -1,6 +1,20 @@
 import type { GameState } from '../game/types';
 import type { FaultObstacle, Parcel, ResourceDepletion, RoundSettlement } from './types';
 
+/** Bonus credits awarded per remaining minute when finishing a round early. */
+export const TIME_BONUS_CREDITS_PER_MINUTE = 100;
+
+/**
+ * Compute pro-rated early-finish bonus credits from remaining round seconds
+ * (100 credits per minute remaining).
+ */
+export function computeTimeBonusCredits(remainingSeconds: number): number {
+  if (!Number.isFinite(remainingSeconds) || remainingSeconds <= 0) {
+    return 0;
+  }
+  return Math.round((remainingSeconds / 60) * TIME_BONUS_CREDITS_PER_MINUTE);
+}
+
 export interface RoundCosts {
   land: number;
   survey: number;
@@ -31,6 +45,10 @@ export interface SettlementInput {
   thermalExtractedTH?: number;
   overflowTH?: number;
   roverTripsCompleted?: number;
+  loanPrincipal?: number;
+  loanInterest?: number;
+  timeBonus?: number;
+  remainingTimeSeconds?: number;
 }
 
 export interface SettlementResult extends RoundSettlement {
@@ -65,6 +83,8 @@ export function settleRound(input: SettlementInput): SettlementResult {
     operating: Math.max(0, input.costs.operating),
   };
 
+  const loanPrincipal = Math.max(0, Math.round(input.loanPrincipal ?? 0));
+  const loanInterest = Math.max(0, Math.round(input.loanInterest ?? 0));
   const constructionCost = safeCosts.pipes + safeCosts.upgrades;
   const totalCosts =
     safeCosts.land +
@@ -72,21 +92,23 @@ export function settleRound(input: SettlementInput): SettlementResult {
     safeCosts.drilling +
     safeCosts.pipes +
     safeCosts.upgrades +
-    safeCosts.operating;
+    safeCosts.operating +
+    loanInterest;
   const revenue = Math.max(0, input.revenue);
-  const profit = revenue - totalCosts;
+  const timeBonus = Math.max(0, Math.round(input.timeBonus ?? 0));
+  const profit = revenue + timeBonus - totalCosts;
 
   const profitPercentage =
     totalCosts > 0
       ? Math.round((profit / totalCosts) * 100)
-      : revenue > 0
+      : revenue + timeBonus > 0
         ? 100
         : 0;
 
   const roiPercent =
     totalCosts > 0
       ? roundToOneDecimal((profit / totalCosts) * 100)
-      : revenue > 0
+      : revenue + timeBonus > 0
         ? 100
         : 0;
 
@@ -167,6 +189,13 @@ export function settleRound(input: SettlementInput): SettlementResult {
     powerGeneratedMWh: roundToOneDecimal(powerGeneratedMWh),
     wellsDrilled: Math.max(0, input.wellsDrilled ?? 0),
     reservoirsTapped: Math.max(0, input.reservoirsTapped ?? 0),
+    ...(loanPrincipal > 0 ? { loanPrincipal, loanInterest } : {}),
+    ...(timeBonus > 0 ? { timeBonus } : {}),
+    ...(typeof input.remainingTimeSeconds === 'number' &&
+    Number.isFinite(input.remainingTimeSeconds) &&
+    input.remainingTimeSeconds > 0
+      ? { remainingTimeSeconds: Math.round(input.remainingTimeSeconds) }
+      : {}),
   };
 }
 
@@ -282,7 +311,10 @@ function sumLedgerCost(state: GameState, categories: string[]): number {
 /**
  * Compute an auditable RoundSettlement directly from real GameState metrics.
  */
-export function settleGameState(state: GameState): SettlementResult {
+export function settleGameState(
+  state: GameState,
+  options?: { includeTimeBonus?: boolean },
+): SettlementResult {
   const ownedParcels = getOwnedParcels(state);
 
   const tappedReservoirIds = new Set<string>();
@@ -396,6 +428,16 @@ export function settleGameState(state: GameState): SettlementResult {
     bestEnabledMarketPrice,
   );
 
+  const loanPrincipal = Math.max(0, Math.round(state.debtPrincipal ?? 0));
+  const loanInterest =
+    loanPrincipal > 0 ? Math.round(loanPrincipal * (state.debtInterestRate ?? 0.15)) : 0;
+
+  const includeTimeBonus = options?.includeTimeBonus === true;
+  const remainingSec = includeTimeBonus
+    ? Math.max(0, state.plant?.roundTimeRemainingSeconds ?? 0)
+    : 0;
+  const timeBonus = includeTimeBonus ? computeTimeBonusCredits(remainingSec) : 0;
+
   return settleRound({
     revenue,
     costs: effectiveCosts,
@@ -416,5 +458,10 @@ export function settleGameState(state: GameState): SettlementResult {
     reservoirsTapped: tappedReservoirIds.size,
     overflowTH,
     roverTripsCompleted,
+    loanPrincipal,
+    loanInterest,
+    ...(includeTimeBonus
+      ? { timeBonus, remainingTimeSeconds: remainingSec }
+      : {}),
   });
 }

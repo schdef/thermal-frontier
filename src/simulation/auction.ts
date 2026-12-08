@@ -534,6 +534,7 @@ export function advanceAuction(
   state: AuctionState,
   elapsedSeconds: number,
   seed = 42,
+  blockedBidders?: ReadonlySet<BidderId>,
 ): AuctionState {
   if (state.status !== 'open') return state;
 
@@ -581,6 +582,9 @@ export function advanceAuction(
       next.assignedParcelByCompany[bidder] !== next.parcelId
     ) {
       next = withdrawBid(next, bidder);
+      continue;
+    }
+    if (blockedBidders?.has(bidder)) {
       continue;
     }
 
@@ -822,6 +826,32 @@ function withdrawWinnersFromOtherOpenAuctions(
     : working;
 }
 
+/** Return the parcel ID of the open auction currently led by `bidder`, or `null` if none. */
+export function getLeadingOpenParcelIdForBidder(
+  auctions: Record<string, AuctionState>,
+  bidder: BidderId,
+): string | null {
+  for (const [parcelId, state] of Object.entries(auctions)) {
+    if (state.status === 'open' && state.highBidder === bidder) {
+      return state.parcelId || parcelId;
+    }
+  }
+  return null;
+}
+
+function collectOpenLeadersByParcel(
+  auctions: Record<string, AuctionState>,
+  target = new Map<string, BidderId>(),
+): Map<string, BidderId> {
+  target.clear();
+  for (const [parcelId, state] of Object.entries(auctions)) {
+    if (state.status === 'open' && state.highBidder) {
+      target.set(parcelId, state.highBidder);
+    }
+  }
+  return target;
+}
+
 export function placeBidInAuctionSet(
   auctions: Record<string, AuctionState>,
   parcelId: string,
@@ -833,6 +863,11 @@ export function placeBidInAuctionSet(
 
   const wonCounts = getWonParcelCountByBidder(auctions);
   if ((wonCounts[bidder] ?? 0) >= SIMULATION_DEFAULTS.maxParcelsPerCompany) {
+    return auctions;
+  }
+
+  const activeLeadId = getLeadingOpenParcelIdForBidder(auctions, bidder);
+  if (activeLeadId && activeLeadId !== parcelId) {
     return auctions;
   }
 
@@ -880,12 +915,20 @@ export function tickAuctions(
 ): Record<string, AuctionState> {
   let working: Record<string, AuctionState> = { ...auctions };
   let changed = false;
+  const openLeaders = collectOpenLeadersByParcel(working);
 
   for (const parcelId of Object.keys(working)) {
     const current = working[parcelId];
     if (!current || current.status !== 'open') continue;
 
-    const updated = advanceAuction(current, elapsedSeconds, seed);
+    const blockedBidders = new Set<BidderId>();
+    for (const [leadParcelId, leader] of openLeaders.entries()) {
+      if (leadParcelId !== parcelId) {
+        blockedBidders.add(leader);
+      }
+    }
+
+    const updated = advanceAuction(current, elapsedSeconds, seed, blockedBidders);
     if (updated === current) continue;
 
     changed = true;
@@ -898,10 +941,16 @@ export function tickAuctions(
     }
 
     if (updated.status === 'ended') {
+      openLeaders.delete(parcelId);
       const winner = updated.winnerId ?? updated.highBidder ?? null;
       if (winner) {
         working = withdrawWinnersFromOtherOpenAuctions(working, winner, parcelId);
+        collectOpenLeadersByParcel(working, openLeaders);
       }
+    } else if (updated.highBidder) {
+      openLeaders.set(parcelId, updated.highBidder);
+    } else {
+      openLeaders.delete(parcelId);
     }
   }
 

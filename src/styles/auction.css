@@ -465,7 +465,7 @@
 .tf-rival-chip-top {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   font-size: 10px;
   font-weight: 800;
   color: var(--tf-text);

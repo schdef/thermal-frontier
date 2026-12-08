@@ -49,4 +49,41 @@ describe('pipe transport & closed-loop circulation', () => {
     expect(disconnected.hotPipe.flow).toBeLessThan(connected.hotPipe.flow * 0.25);
     expect(disconnected.heatExchanger.efficiency).toBeLessThan(connected.heatExchanger.efficiency);
   });
+
+  it('scales hot pipe and return loop throughput capacity proportionally with capacityMultiplier', () => {
+    const standard = evaluatePipe(
+      { length: 40, requestedFlow: 13.2, inletTemperature: 280 },
+      { type: 'basic' },
+    );
+    const widened = evaluatePipe(
+      { length: 40, requestedFlow: 13.2, inletTemperature: 280 },
+      { type: 'basic', capacityMultiplier: 1.65 },
+    );
+
+    expect(standard.capacity).toBe(8);
+    expect(standard.flow).toBe(8);
+    expect(widened.capacity).toBeCloseTo(13.2, 6);
+    expect(widened.flow).toBeCloseTo(13.2, 6);
+
+    const netBase = evaluateCirculationNetwork({
+      wellFlow: 13.2,
+      wellheadTempC: 300,
+      hotPipeType: 'basic',
+      hotPipeLength: 30,
+      returnLoopActive: true,
+    });
+    const netWide = evaluateCirculationNetwork({
+      wellFlow: 13.2,
+      wellheadTempC: 300,
+      hotPipeType: 'basic',
+      hotPipeLength: 30,
+      hotPipeCapacityMultiplier: 1.65,
+      returnLoopActive: true,
+    });
+
+    expect(netBase.hotPipe.flow).toBe(8);
+    expect(netWide.hotPipe.flow).toBeCloseTo(13.2, 6);
+    expect(netWide.returnFluidLoop.flow).toBeCloseTo(13.2, 6);
+    expect(netWide.returnFluidLoop.reinjectionEfficiency).toBeCloseTo(1, 4);
+  });
 });

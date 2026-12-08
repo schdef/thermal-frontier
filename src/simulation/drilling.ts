@@ -23,6 +23,7 @@ import type {
   StableGroundZone,
   WellRecord,
   WellStatus,
+  WidePipeSpan,
 } from './types';
 
 export const DEFAULT_SURFACE_MAX_Y = 22;
@@ -34,6 +35,11 @@ export const DEFAULT_MINERAL_HIT_RADIUS = 6;
 export const TURN_BEND_THRESHOLD_DEG = 5;
 export const TURN_BEND_COST = 15;
 export const DEPTH_SURCHARGE_AT_MAX_DEPTH = 30;
+export const WIDE_PIPE_MAX_FLOW_MULTIPLIER = 1.65;
+export const MIN_REAM_SPAN_FRACTION = 0.03;
+
+const WIDE_SPAN_MERGE_GAP = 0.005;
+const MIN_NEW_REAM_COVERAGE = 0.01;
 
 export interface RectZone {
   x: number;
@@ -60,6 +66,8 @@ export interface DrillingOptions {
   drillUpgradeLevel?: number;
   drillSpeedLevel?: number;
   allowSevereFault?: boolean;
+  plasmaCutterHead?: boolean;
+  stasisAquiferSeal?: boolean;
   existingWells?: WellRecord[];
   parentWells?: WellRecord[];
 }
@@ -184,19 +192,35 @@ export function segmentDistance(first: Point, second: Point): number {
   return Math.hypot(first.x - second.x, first.y - second.y);
 }
 
-export function distanceToSegment(point: Point, start: Point, end: Point): number {
+/** Project `point` orthogonally onto segment `[start, end]` and return the clamped point, parameter `t` in [0, 1], and distance. */
+function projectPointOnSegment(
+  point: Point,
+  start: Point,
+  end: Point,
+): { point: Point; t: number; distance: number } {
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const lengthSquared = dx * dx + dy * dy;
-  if (lengthSquared === 0) return segmentDistance(point, start);
-  const projection = Math.max(
-    0,
-    Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared),
-  );
-  return segmentDistance(point, {
-    x: start.x + projection * dx,
-    y: start.y + projection * dy,
-  });
+  const t =
+    lengthSquared === 0
+      ? 0
+      : Math.max(
+          0,
+          Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared),
+        );
+  const projected = {
+    x: start.x + t * dx,
+    y: start.y + t * dy,
+  };
+  return {
+    point: projected,
+    t,
+    distance: segmentDistance(point, projected),
+  };
+}
+
+export function distanceToSegment(point: Point, start: Point, end: Point): number {
+  return projectPointOnSegment(point, start, end).distance;
 }
 
 export function segmentIntersectsCircle(
@@ -466,8 +490,9 @@ export function getMaxPipeDepthInReservoir(
 }
 
 /**
- * Lowest `remainingHeat` reachable by `path` before the draining lava surface
- * drops below the deepest pipe point inside the reservoir bubble.
+ * Lowest `remainingHeat` reachable by `path`: `0` whenever any segment of `path`
+ * lies within the reservoir's lava bubble ellipse (even if visual lava sits at the bottom),
+ * or `initialHeat` when the pipe misses the bubble completely.
  */
 export function getPipeMinReachableHeat(
   path: Point[],
@@ -476,28 +501,20 @@ export function getPipeMinReachableHeat(
   const initialHeat = Math.max(0, reservoir.initialHeat);
   if (initialHeat <= 0) return 0;
 
-  const maxY = getMaxPipeDepthInReservoir(path, reservoir);
-  if (maxY === null) return initialHeat;
-
-  const ry = reservoir.radius * RESERVOIR_VERTICAL_ASPECT;
-  if (ry <= 0) return initialHeat;
-
-  const chamberBottomY = reservoir.center.y + ry;
-  const rawMinFill = Math.max(0, Math.min(1, (chamberBottomY - maxY) / (2 * ry)));
-  const minFill = rawMinFill <= RESERVOIR_BOTTOM_DRAIN_TOLERANCE ? 0 : rawMinFill;
-  return initialHeat * minFill;
+  return getMaxPipeDepthInReservoir(path, reservoir) !== null ? 0 : initialHeat;
 }
 
 /**
- * True only while `path` is physically submerged within the remaining molten lava
- * inside `reservoir`'s ellipse bubble (below `lavaTopY` and with remaining heat > 0).
+ * True whenever `path` enters the reservoir's lava bubble ellipse and the
+ * reservoir still holds heat (`remainingHeat > 0`), regardless of how low
+ * the bottom lava pool has drained.
  */
 export function isPipeWithinLavaBubble(
   path: Point[],
   reservoir: Pick<Reservoir, 'center' | 'radius' | 'initialHeat' | 'remainingHeat'>,
 ): boolean {
   if (reservoir.initialHeat <= 0 || reservoir.remainingHeat <= 0) return false;
-  return reservoir.remainingHeat > getPipeMinReachableHeat(path, reservoir) + 1e-6;
+  return getMaxPipeDepthInReservoir(path, reservoir) !== null;
 }
 
 export function checkReservoirCollisions(parcel: Parcel, path: Point[]): Reservoir[] {
@@ -549,19 +566,16 @@ export function getMineralDiamondBonus(mineral: MineralDeposit): number {
 export function collectDiamondBonusesForWells(
   parcels: Parcel[],
   wells: WellRecord[],
+  bonusMultiplier = 1,
 ): { parcels: Parcel[]; claims: DiamondBonusClaim[]; totalBonus: number } {
-  const completedWells = wells.filter(
-    (w) =>
-      (w.status === 'active' || w.status === 'dry' || w.status === 'depleted') &&
-      (w.drillProgress01 === undefined || w.drillProgress01 >= 1) &&
-      w.path.length >= 2,
-  );
+  const completedWells = wells.filter((w) => isCompletedPipeWell(w) && w.path.length >= 2);
   if (completedWells.length === 0 || parcels.length === 0) {
     return { parcels, claims: [], totalBonus: 0 };
   }
 
   const claims: DiamondBonusClaim[] = [];
   let parcelsChanged = false;
+  const safeMult = Number.isFinite(bonusMultiplier) && bonusMultiplier > 0 ? bonusMultiplier : 1;
 
   const nextParcels = parcels.map((parcel) => {
     const parcelWells = completedWells.filter((w) => w.parcelId === parcel.id);
@@ -574,7 +588,8 @@ export function collectDiamondBonusesForWells(
       if (mineral.claimedByWellId || (mineral.depletedAmount ?? 0) >= 100) {
         return mineral;
       }
-      const bonusCash = getMineralDiamondBonus(mineral);
+      const baseBonus = getMineralDiamondBonus(mineral);
+      const bonusCash = baseBonus > 0 ? Math.round(baseBonus * safeMult) : 0;
       if (bonusCash <= 0) {
         return mineral;
       }
@@ -656,6 +671,80 @@ export interface BranchSnapResult {
   distance: number;
 }
 
+function isCompletedPipeWell(well: WellRecord): boolean {
+  return (
+    (well.status === 'active' || well.status === 'dry' || well.status === 'depleted') &&
+    (well.drillProgress01 === undefined || well.drillProgress01 >= 1)
+  );
+}
+
+/**
+ * Find the closest point along any completed pipe well path within `tolerance` units,
+ * optionally excluding projections too close to `excludePoint` and preferring a well
+ * different from `preferDifferentFromWellId`.
+ */
+export function findPipeConnectionTarget(
+  point: Point,
+  wells: WellRecord[] | undefined,
+  options?: {
+    tolerance?: number;
+    excludePoint?: Point;
+    minDistanceFromExclude?: number;
+    preferDifferentFromWellId?: string;
+  },
+): BranchSnapResult | null {
+  if (!wells || wells.length === 0 || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    return null;
+  }
+
+  const tolerance = options?.tolerance ?? DEFAULT_BRANCH_SNAP_TOLERANCE;
+  const excludePoint = options?.excludePoint;
+  const minDistanceFromExclude = options?.minDistanceFromExclude;
+  const preferDifferentFromWellId = options?.preferDifferentFromWellId;
+
+  let bestAny: BranchSnapResult | null = null;
+  let bestDifferent: BranchSnapResult | null = null;
+
+  for (const well of wells) {
+    if (!isCompletedPipeWell(well) || well.path.length < 2) continue;
+
+    for (let i = 1; i < well.path.length; i++) {
+      const { point: rawProj } = projectPointOnSegment(point, well.path[i - 1], well.path[i]);
+      const proj = {
+        x: Math.round(rawProj.x * 100) / 100,
+        y: Math.round(rawProj.y * 100) / 100,
+      };
+      if (
+        excludePoint &&
+        typeof minDistanceFromExclude === 'number' &&
+        segmentDistance(proj, excludePoint) < minDistanceFromExclude
+      ) {
+        continue;
+      }
+      const dist = segmentDistance(point, proj);
+      if (dist <= tolerance) {
+        const candidate: BranchSnapResult = {
+          parentWellId: well.id,
+          branchFromPoint: proj,
+          distance: dist,
+        };
+        if (!bestAny || dist < bestAny.distance) {
+          bestAny = candidate;
+        }
+        if (
+          preferDifferentFromWellId &&
+          well.id !== preferDifferentFromWellId &&
+          (!bestDifferent || dist < bestDifferent.distance)
+        ) {
+          bestDifferent = candidate;
+        }
+      }
+    }
+  }
+
+  return (preferDifferentFromWellId ? bestDifferent : null) ?? bestAny;
+}
+
 /**
  * Find the closest point along any completed/active parent well path within `tolerance` units.
  */
@@ -664,43 +753,337 @@ export function findBranchSnapTarget(
   parentWells: WellRecord[] | undefined,
   tolerance = DEFAULT_BRANCH_SNAP_TOLERANCE,
 ): BranchSnapResult | null {
-  if (!parentWells || parentWells.length === 0) return null;
+  return findPipeConnectionTarget(startPoint, parentWells, { tolerance });
+}
 
-  let best: BranchSnapResult | null = null;
-  for (const well of parentWells) {
-    const isCompleted =
-      (well.status === 'active' || well.status === 'dry' || well.status === 'depleted') &&
-      (well.drillProgress01 === undefined || well.drillProgress01 >= 1);
-    if (!isCompleted || well.path.length < 2) continue;
+function normalizeFractionRange(
+  start01: number,
+  end01: number,
+): { start01: number; end01: number } {
+  const clamp01 = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
+  const a = clamp01(start01);
+  const b = clamp01(end01);
+  return a <= b ? { start01: a, end01: b } : { start01: b, end01: a };
+}
 
-    for (let i = 1; i < well.path.length; i++) {
-      const a = well.path[i - 1];
-      const b = well.path[i];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const lenSq = dx * dx + dy * dy;
-      const t =
-        lenSq === 0
-          ? 0
-          : Math.max(0, Math.min(1, ((startPoint.x - a.x) * dx + (startPoint.y - a.y) * dy) / lenSq));
-      const proj = {
-        x: Math.round((a.x + t * dx) * 100) / 100,
-        y: Math.round((a.y + t * dy) * 100) / 100,
+function normalizeAndMergeSpans(spans: WidePipeSpan[]): WidePipeSpan[] {
+  const normalized = spans
+    .map((s) => normalizeFractionRange(s.start01, s.end01))
+    .filter((s) => s.end01 - s.start01 > 1e-9)
+    .sort((a, b) => a.start01 - b.start01 || a.end01 - b.end01);
+
+  if (normalized.length === 0) return [];
+
+  const merged: WidePipeSpan[] = [{ ...normalized[0] }];
+  for (let i = 1; i < normalized.length; i++) {
+    const current = normalized[i];
+    const last = merged[merged.length - 1];
+    if (current.start01 <= last.end01 + WIDE_SPAN_MERGE_GAP + 1e-9) {
+      last.end01 = Math.max(last.end01, current.end01);
+    } else {
+      merged.push({ ...current });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Measure cumulative arc-length distances along `path` using `segmentDistance`.
+ */
+export function measurePathCumulativeDistances(path: Point[]): {
+  totalLength: number;
+  cumulative: number[];
+} {
+  if (!Array.isArray(path) || path.length === 0) {
+    return { totalLength: 0, cumulative: [] };
+  }
+  const cumulative: number[] = [0];
+  let totalLength = 0;
+  for (let i = 1; i < path.length; i++) {
+    totalLength += segmentDistance(path[i - 1], path[i]);
+    cumulative.push(totalLength);
+  }
+  return { totalLength, cumulative };
+}
+
+/**
+ * Project `point` orthogonally onto `path` and return the closest point, normalized
+ * arc-length fraction in [0, 1], and Euclidean distance.
+ */
+export function projectPointOntoWellPath(
+  point: Point,
+  path: Point[],
+): { point: Point; fraction01: number; distance: number } | null {
+  if (
+    !Array.isArray(path) ||
+    path.length < 2 ||
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y)
+  ) {
+    return null;
+  }
+
+  const { totalLength, cumulative } = measurePathCumulativeDistances(path);
+  let best: { point: Point; fraction01: number; distance: number } | null = null;
+
+  for (let i = 1; i < path.length; i++) {
+    const segProj = projectPointOnSegment(point, path[i - 1], path[i]);
+    const segLen = cumulative[i] - cumulative[i - 1];
+    const arcDist = cumulative[i - 1] + segProj.t * segLen;
+    const fraction01 =
+      totalLength > 1e-9 ? Math.max(0, Math.min(1, arcDist / totalLength)) : 0;
+
+    if (!best || segProj.distance < best.distance) {
+      best = {
+        point: segProj.point,
+        fraction01,
+        distance: segProj.distance,
       };
-      const dist = segmentDistance(startPoint, proj);
-      if (dist <= tolerance && (!best || dist < best.distance)) {
-        best = {
-          parentWellId: well.id,
-          branchFromPoint: proj,
-          distance: dist,
-        };
-      }
     }
   }
 
   return best;
 }
 
+function interpolatePointAtArcDistance(
+  path: Point[],
+  cumulative: number[],
+  targetDistance: number,
+): Point {
+  if (targetDistance <= 0) {
+    return { x: path[0].x, y: path[0].y };
+  }
+  const totalLength = cumulative[cumulative.length - 1] ?? 0;
+  if (targetDistance >= totalLength) {
+    const last = path[path.length - 1];
+    return { x: last.x, y: last.y };
+  }
+  for (let i = 1; i < path.length; i++) {
+    if (cumulative[i] >= targetDistance - 1e-9) {
+      const segStart = cumulative[i - 1];
+      const segLen = cumulative[i] - segStart;
+      const t =
+        segLen > 1e-9 ? Math.max(0, Math.min(1, (targetDistance - segStart) / segLen)) : 0;
+      const a = path[i - 1];
+      const b = path[i];
+      return {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+      };
+    }
+  }
+  const last = path[path.length - 1];
+  return { x: last.x, y: last.y };
+}
+
+/**
+ * Slice a polyline between normalized arc-length fractions `start01` and `end01`,
+ * interpolating exact start/end points along segments and swapping if `start01 > end01`.
+ */
+export function slicePolylineByFraction(
+  path: Point[],
+  start01: number,
+  end01: number,
+): Point[] {
+  if (!Array.isArray(path) || path.length === 0) return [];
+  if (path.length === 1) return [{ x: path[0].x, y: path[0].y }];
+
+  const { start01: minF, end01: maxF } = normalizeFractionRange(start01, end01);
+  const { totalLength, cumulative } = measurePathCumulativeDistances(path);
+
+  if (totalLength <= 1e-9) {
+    return path.map((pt) => ({ x: pt.x, y: pt.y }));
+  }
+
+  const startDist = minF * totalLength;
+  const endDist = maxF * totalLength;
+  const startPt = interpolatePointAtArcDistance(path, cumulative, startDist);
+  const endPt = interpolatePointAtArcDistance(path, cumulative, endDist);
+
+  const sliced: Point[] = [startPt];
+  for (let i = 1; i < path.length - 1; i++) {
+    if (cumulative[i] > startDist + 1e-9 && cumulative[i] < endDist - 1e-9) {
+      const pt = { x: path[i].x, y: path[i].y };
+      if (segmentDistance(sliced[sliced.length - 1], pt) > 1e-6) {
+        sliced.push(pt);
+      }
+    }
+  }
+  if (segmentDistance(sliced[sliced.length - 1], endPt) > 1e-6) {
+    sliced.push(endPt);
+  }
+  return sliced;
+}
+
+/**
+ * Sort, clamp to `[0, 1]`, and merge overlapping or nearly touching (`gap <= 0.005`) wide spans.
+ */
+export function mergeWidePipeSpans(
+  existing: WidePipeSpan[] | undefined,
+  next: WidePipeSpan,
+): WidePipeSpan[] {
+  return normalizeAndMergeSpans([...(existing ?? []), next]);
+}
+
+/**
+ * Compute total normalized borehole coverage `[0, 1]` across widened pipe spans.
+ */
+export function computeWidenedCoverage01(wideSpans: WidePipeSpan[] | undefined): number {
+  if (!wideSpans || wideSpans.length === 0) return 0;
+  const merged = normalizeAndMergeSpans(wideSpans);
+  const total = merged.reduce((sum, span) => sum + (span.end01 - span.start01), 0);
+  return Math.max(0, Math.min(1, total));
+}
+
+/**
+ * Compute the effective wide-bore flow multiplier `>= 1.0` for a well from its `wideSpans`.
+ */
+export function computeWellWideFlowMultiplier(well: Pick<WellRecord, 'wideSpans'>): number {
+  const coverage01 = computeWidenedCoverage01(well.wideSpans);
+  return (
+    Math.round((1 + (WIDE_PIPE_MAX_FLOW_MULTIPLIER - 1) * coverage01) * 1000) / 1000
+  );
+}
+
+/**
+ * Find the closest completed borehole target point within `tolerance` for point-to-point reaming.
+ * Excludes wells with an active ream job; optionally restricts to `options.wellId`.
+ */
+export function findReamTargetOnWells(
+  point: Point,
+  wells: WellRecord[] | undefined,
+  options?: { wellId?: string; tolerance?: number },
+): { well: WellRecord; point: Point; fraction01: number; distance: number } | null {
+  if (!wells || wells.length === 0 || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    return null;
+  }
+
+  const tolerance = options?.tolerance ?? DEFAULT_BRANCH_SNAP_TOLERANCE;
+  let best: { well: WellRecord; point: Point; fraction01: number; distance: number } | null = null;
+
+  for (const well of wells) {
+    if (options?.wellId !== undefined && well.id !== options.wellId) continue;
+    if (!isCompletedPipeWell(well) || well.path.length < 2 || well.activeReam) continue;
+
+    const proj = projectPointOntoWellPath(point, well.path);
+    if (!proj || proj.distance > tolerance) continue;
+
+    if (!best || proj.distance < best.distance) {
+      best = {
+        well,
+        point: proj.point,
+        fraction01: proj.fraction01,
+        distance: proj.distance,
+      };
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Estimate geometry, cost, duration, newly widened coverage, and projected flow multiplier
+ * for reaming a point-to-point span `[start01, end01]` along `well.path`.
+ */
+export function estimateReamSpan(
+  parcel: Parcel,
+  well: WellRecord,
+  start01: number,
+  end01: number,
+  options?: { drillSpeedLevel?: number; drillUpgradeLevel?: number },
+): {
+  start01: number;
+  end01: number;
+  newSpanCoverage01: number;
+  sectionPath: Point[];
+  cost: number;
+  durationSeconds: number;
+  projectedMultiplier: number;
+} {
+  const { start01: minF, end01: maxF } = normalizeFractionRange(start01, end01);
+  const sectionPath = slicePolylineByFraction(well.path, minF, maxF);
+  const raw = estimateDrillCost(parcel, sectionPath, {
+    drillUpgradeLevel: options?.drillUpgradeLevel,
+    snapEnabled: false,
+    snapToLayer: false,
+  });
+  const cost = Math.max(25, Math.round(raw.cost * 0.65));
+  const durationSeconds = Math.max(
+    1.2,
+    Math.round(
+      calculateDrillDurationSeconds(sectionPath, parcel, options?.drillSpeedLevel ?? 1) * 0.75 * 10,
+    ) / 10,
+  );
+
+  const existingCoverage = computeWidenedCoverage01(well.wideSpans);
+  const mergedSpans = mergeWidePipeSpans(well.wideSpans, { start01: minF, end01: maxF });
+  const mergedCoverage = computeWidenedCoverage01(mergedSpans);
+  const newSpanCoverage01 = Math.max(0, mergedCoverage - existingCoverage);
+
+  const currentMultiplier = computeWellWideFlowMultiplier(well);
+  const projectedMultiplier =
+    newSpanCoverage01 < MIN_NEW_REAM_COVERAGE
+      ? currentMultiplier
+      : computeWellWideFlowMultiplier({ wideSpans: mergedSpans });
+
+  return {
+    start01: minF,
+    end01: maxF,
+    newSpanCoverage01,
+    sectionPath,
+    cost,
+    durationSeconds,
+    projectedMultiplier,
+  };
+}
+
+/**
+ * Validate and attach an `activeReam` order to a completed borehole.
+ */
+export function startWellReamJob(
+  well: WellRecord,
+  parcel: Parcel,
+  start01: number,
+  end01: number,
+  options?: { drillSpeedLevel?: number; drillUpgradeLevel?: number },
+): { well: WellRecord; cost: number } | { error: string } {
+  if (!isCompletedPipeWell(well) || well.path.length < 2) {
+    return { error: 'Only completed boreholes can be reamed.' };
+  }
+  if (well.activeReam) {
+    return { error: 'This borehole is already being reamed.' };
+  }
+
+  const { start01: minF, end01: maxF } = normalizeFractionRange(start01, end01);
+  if (maxF - minF < MIN_REAM_SPAN_FRACTION) {
+    return { error: 'Select a longer pipe section to widen.' };
+  }
+
+  const estimate = estimateReamSpan(parcel, well, minF, maxF, options);
+  if (estimate.newSpanCoverage01 < MIN_NEW_REAM_COVERAGE) {
+    return { error: 'Selected pipe section is already widened.' };
+  }
+
+  return {
+    well: {
+      ...well,
+      activeReam: {
+        start01: estimate.start01,
+        end01: estimate.end01,
+        progress01: 0,
+        durationSeconds: estimate.durationSeconds,
+        cost: estimate.cost,
+      },
+      cost: well.cost + estimate.cost,
+    },
+    cost: estimate.cost,
+  };
+}
+
+/**
+ * Resolve a raw drilling polyline by snapping intermediate points to rock/grid when enabled
+ * while prioritizing underground pipe connection targets at the start and end points.
+ */
 function resolveDrillingPathWithBranch(
   parcel: Parcel,
   path: Point[],
@@ -709,35 +1092,77 @@ function resolveDrillingPathWithBranch(
   processedPath: Point[];
   parentWellId?: string;
   branchFromPoint?: Point;
+  connectedWellId?: string;
+  connectToPoint?: Point;
 } {
+  if (path.length === 0) {
+    return { processedPath: [] };
+  }
+
   const snap = Boolean(options?.snapEnabled ?? options?.snapToLayer);
   const surfaceMaxY = options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y;
   const branchTolerance = options?.branchTolerance ?? DEFAULT_BRANCH_SNAP_TOLERANCE;
-
-  const basePath = path.map((pt, index) =>
-    index === 0 || !snap
-      ? { x: pt.x, y: pt.y }
-      : snapDrillPoint(parcel, pt, {
+  const minTotalLength = options?.minTotalLength ?? DEFAULT_MIN_TOTAL_LENGTH;
+  const snapPoint = (pt: Point): Point =>
+    snap
+      ? snapDrillPoint(parcel, pt, {
           snapEnabled: true,
           threshold: options?.snapThreshold,
           gridStepX: options?.gridStepX,
           gridStepY: options?.gridStepY,
-        }),
-  );
+        })
+      : { x: pt.x, y: pt.y };
 
-  if (basePath.length > 0 && basePath[0].y > surfaceMaxY && options?.parentWells?.length) {
-    const branchTarget = findBranchSnapTarget(basePath[0], options.parentWells, branchTolerance);
+  const basePath: Point[] = path.map((pt, index) => {
+    // Start point never layer-snaps; end point checks raw pipe connection before layer snapping.
+    if (index === 0 || index === path.length - 1) {
+      return { x: pt.x, y: pt.y };
+    }
+    return snapPoint(pt);
+  });
+
+  let parentWellId: string | undefined;
+  let branchFromPoint: Point | undefined;
+  let connectedWellId: string | undefined;
+  let connectToPoint: Point | undefined;
+
+  if (path[0].y > surfaceMaxY && options?.parentWells?.length) {
+    const branchTarget = findPipeConnectionTarget(path[0], options.parentWells, {
+      tolerance: branchTolerance,
+    });
     if (branchTarget) {
       basePath[0] = { ...branchTarget.branchFromPoint };
-      return {
-        processedPath: basePath,
-        parentWellId: branchTarget.parentWellId,
-        branchFromPoint: { ...branchTarget.branchFromPoint },
-      };
+      parentWellId = branchTarget.parentWellId;
+      branchFromPoint = { ...branchTarget.branchFromPoint };
     }
   }
 
-  return { processedPath: basePath };
+  if (path.length >= 2) {
+    const rawEndPoint = path[path.length - 1];
+    const connectTarget =
+      rawEndPoint.y > surfaceMaxY && options?.parentWells?.length
+        ? findPipeConnectionTarget(rawEndPoint, options.parentWells, {
+            tolerance: branchTolerance,
+            excludePoint: basePath[0],
+            minDistanceFromExclude: minTotalLength,
+            preferDifferentFromWellId: parentWellId,
+          })
+        : null;
+
+    if (connectTarget) {
+      basePath[basePath.length - 1] = { ...connectTarget.branchFromPoint };
+      connectedWellId = connectTarget.parentWellId;
+      connectToPoint = { ...connectTarget.branchFromPoint };
+    } else {
+      basePath[basePath.length - 1] = snapPoint(rawEndPoint);
+    }
+  }
+
+  return {
+    processedPath: basePath,
+    ...(parentWellId ? { parentWellId, branchFromPoint } : {}),
+    ...(connectedWellId ? { connectedWellId, connectToPoint } : {}),
+  };
 }
 
 export function resolveDrillingPath(
@@ -819,7 +1244,10 @@ export function estimateDrillCost(
       turnAnalysis.turnCount * TURN_BEND_COST) *
     (1 - drillDiscount);
 
-  const aquiferPenalty = aquiferCollisions.length * SIMULATION_DEFAULTS.aquiferPenaltyCost;
+  const aquiferPenaltyBase = aquiferCollisions.length * SIMULATION_DEFAULTS.aquiferPenaltyCost;
+  const aquiferPenalty = options?.stasisAquiferSeal
+    ? Math.round(aquiferPenaltyBase * 0.5)
+    : aquiferPenaltyBase;
   const faultPenalty = faultCollisions.reduce(
     (sum, fault) => sum + (fault.costPenalty ?? SIMULATION_DEFAULTS.faultPenaltyCost),
     0,
@@ -854,6 +1282,8 @@ export function validateDrillingPath(
   warnings: string[];
   parentWellId?: string;
   branchFromPoint?: Point;
+  connectedWellId?: string;
+  connectToPoint?: Point;
 } {
   const surfaceMaxY = options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y;
   const branchTolerance = options?.branchTolerance ?? DEFAULT_BRANCH_SNAP_TOLERANCE;
@@ -905,11 +1335,13 @@ export function validateDrillingPath(
     };
   }
 
-  const { processedPath, parentWellId, branchFromPoint } = resolveDrillingPathWithBranch(
-    parcel,
-    points,
-    options,
-  );
+  const {
+    processedPath,
+    parentWellId,
+    branchFromPoint,
+    connectedWellId,
+    connectToPoint,
+  } = resolveDrillingPathWithBranch(parcel, points, options);
   const estimate = estimateDrillCost(parcel, processedPath, {
     ...options,
     snapEnabled: false,
@@ -971,10 +1403,15 @@ export function validateDrillingPath(
   }
 
   const blockingFaults = estimate.faultCollisions.filter((fault) => isBlockingFault(fault));
-  const hitsBlockingFault = !options?.allowSevereFault && blockingFaults.length > 0;
+  const bypassesBlockingFaults = Boolean(options?.allowSevereFault || options?.plasmaCutterHead);
+  const hitsBlockingFault = !bypassesBlockingFaults && blockingFaults.length > 0;
   if (hitsBlockingFault) {
     reasons.push(
       `Path intersects blocking fault: ${blockingFaults.map((f) => `${f.label} (${f.severity})`).join(', ')}.`,
+    );
+  } else if (options?.plasmaCutterHead && blockingFaults.length > 0) {
+    warnings.push(
+      `Plasma Cutter Head piercing ${blockingFaults.length} critical fault seam(s) safely.`,
     );
   }
 
@@ -985,9 +1422,12 @@ export function validateDrillingPath(
       );
     }
   }
+  const perAquiferPenalty = options?.stasisAquiferSeal
+    ? Math.round(SIMULATION_DEFAULTS.aquiferPenaltyCost * 0.5)
+    : SIMULATION_DEFAULTS.aquiferPenaltyCost;
   for (const aquifer of estimate.aquiferCollisions) {
     warnings.push(
-      `Pressurized aquifer breached (${aquifer.hazardLevel} hazard, +€${SIMULATION_DEFAULTS.aquiferPenaltyCost} sealing cost).`,
+      `Pressurized aquifer breached (${aquifer.hazardLevel} hazard, +€${perAquiferPenalty} sealing cost).`,
     );
   }
 
@@ -1014,6 +1454,7 @@ export function validateDrillingPath(
     intersectedFaults: estimate.faultCollisions,
     intersectedAquifers: estimate.aquiferCollisions,
     ...(parentWellId ? { parentWellId, branchFromPoint } : {}),
+    ...(connectedWellId ? { connectedWellId, connectToPoint } : {}),
   };
 }
 
@@ -1055,13 +1496,38 @@ export function drillPath(
   };
 }
 
+interface PipeConnectionMetadata {
+  parentWellId?: string;
+  branchFromPoint?: Point;
+  connectedWellId?: string;
+  connectToPoint?: Point;
+}
+
+function buildPipeConnectionFields(meta?: PipeConnectionMetadata): PipeConnectionMetadata {
+  if (!meta) return {};
+  return {
+    ...(meta.parentWellId
+      ? {
+          parentWellId: meta.parentWellId,
+          branchFromPoint: meta.branchFromPoint,
+        }
+      : {}),
+    ...(meta.connectedWellId
+      ? {
+          connectedWellId: meta.connectedWellId,
+          connectToPoint: meta.connectToPoint,
+        }
+      : {}),
+  };
+}
+
 function evaluateCompletedWellExecution(
   wellId: string,
   name: string,
   processedPath: Point[],
   parcel: Parcel,
   options?: DrillingOptions,
-  branchMeta?: { parentWellId?: string; branchFromPoint?: Point },
+  connectionMeta?: PipeConnectionMetadata,
 ): WellExecutionResult {
   const drillSpeedLevel = options?.drillSpeedLevel ?? options?.drillUpgradeLevel ?? 1;
   const drillDurationSeconds = calculateDrillDurationSeconds(
@@ -1069,15 +1535,17 @@ function evaluateCompletedWellExecution(
     parcel,
     drillSpeedLevel,
   );
-  const validation = validateDrillingPath(processedPath, parcel, {
+  const branchFields = buildPipeConnectionFields(connectionMeta);
+  const rawValidation = validateDrillingPath(processedPath, parcel, {
     ...options,
     snapEnabled: false,
     snapToLayer: false,
-    surfaceMaxY: branchMeta?.parentWellId
+    surfaceMaxY: connectionMeta?.parentWellId
       ? Math.max(options?.surfaceMaxY ?? DEFAULT_SURFACE_MAX_Y, processedPath[0]?.y ?? 0)
       : options?.surfaceMaxY,
     parentWells: undefined,
   });
+  const validation = { ...rawValidation, ...branchFields };
   const estimate = estimateDrillCost(parcel, processedPath, {
     ...options,
     snapEnabled: false,
@@ -1088,12 +1556,6 @@ function evaluateCompletedWellExecution(
   const intersectedFaultIds = estimate.faultCollisions.map((f) => f.id);
   const intersectedAquiferIds = estimate.aquiferCollisions.map((a) => a.id);
   const aquiferBreached = intersectedAquiferIds.length > 0;
-  const branchFields = branchMeta?.parentWellId
-    ? {
-        parentWellId: branchMeta.parentWellId,
-        branchFromPoint: branchMeta.branchFromPoint,
-      }
-    : {};
 
   if (!validation.valid) {
     const cost = validation.hitsBlockingFault ? estimate.cost : 0;
@@ -1164,7 +1626,7 @@ function evaluateCompletedWellExecution(
         totalFlow
       : tappedReservoirs.reduce((sum, r) => sum + r.temperature, 0) / tappedReservoirs.length;
 
-  const aquiferCoolingFactor = aquiferBreached ? 0.95 : 1;
+  const aquiferCoolingFactor = aquiferBreached && !options?.stasisAquiferSeal ? 0.95 : 1;
   const wellheadTempC = Math.round(weightedTemp * aquiferCoolingFactor * 10) / 10;
   const status: WellStatus = 'active';
 
@@ -1202,18 +1664,27 @@ export function executeWellDrilling(
   parcel: Parcel,
   options?: DrillingOptions,
 ): WellExecutionResult {
-  const { processedPath, parentWellId, branchFromPoint } = resolveDrillingPathWithBranch(
+  const {
+    processedPath,
+    parentWellId,
+    branchFromPoint,
+    connectedWellId,
+    connectToPoint,
+  } = resolveDrillingPathWithBranch(parcel, points, options);
+  const connectionMeta = buildPipeConnectionFields({
+    parentWellId,
+    branchFromPoint,
+    connectedWellId,
+    connectToPoint,
+  });
+  return evaluateCompletedWellExecution(
+    wellId,
+    name,
+    processedPath,
     parcel,
-    points,
     options,
+    Object.keys(connectionMeta).length > 0 ? connectionMeta : undefined,
   );
-  const branchMeta = parentWellId
-    ? { parentWellId, branchFromPoint }
-    : undefined;
-  if (branchMeta) {
-    return evaluateCompletedWellExecution(wellId, name, processedPath, parcel, options, branchMeta);
-  }
-  return evaluateCompletedWellExecution(wellId, name, processedPath, parcel, options);
 }
 
 /**
@@ -1227,13 +1698,21 @@ export function createLiveWellOrder(
   parcel: Parcel,
   options?: DrillingOptions,
 ): WellExecutionResult {
-  const { processedPath, parentWellId, branchFromPoint } = resolveDrillingPathWithBranch(
-    parcel,
-    points,
-    options,
-  );
+  const {
+    processedPath,
+    parentWellId,
+    branchFromPoint,
+    connectedWellId,
+    connectToPoint,
+  } = resolveDrillingPathWithBranch(parcel, points, options);
   const drillSpeedLevel = options?.drillSpeedLevel ?? options?.drillUpgradeLevel ?? 1;
-  const validation = validateDrillingPath(processedPath, parcel, {
+  const branchFields = buildPipeConnectionFields({
+    parentWellId,
+    branchFromPoint,
+    connectedWellId,
+    connectToPoint,
+  });
+  const rawValidation = validateDrillingPath(processedPath, parcel, {
     ...options,
     snapEnabled: false,
     snapToLayer: false,
@@ -1242,6 +1721,7 @@ export function createLiveWellOrder(
       : options?.surfaceMaxY,
     parentWells: undefined,
   });
+  const validation = { ...rawValidation, ...branchFields };
   const estimate = estimateDrillCost(parcel, processedPath, {
     ...options,
     snapEnabled: false,
@@ -1257,7 +1737,6 @@ export function createLiveWellOrder(
   const intersectedFaultIds = estimate.faultCollisions.map((f) => f.id);
   const intersectedAquiferIds = estimate.aquiferCollisions.map((a) => a.id);
   const aquiferBreached = intersectedAquiferIds.length > 0;
-  const branchFields = parentWellId ? { parentWellId, branchFromPoint } : {};
 
   if (!validation.valid && !validation.hitsBlockingFault) {
     return {
@@ -1324,8 +1803,51 @@ export function advanceWellDrilling(
   parcel: Parcel,
   dt: number,
   drillSpeedLevel = 1,
+  drillOptions?: Pick<DrillingOptions, 'plasmaCutterHead' | 'stasisAquiferSeal'>,
 ): WellRecord {
   if (well.status !== 'drilling') {
+    if (well.activeReam) {
+      const ream = well.activeReam;
+      const duration = Math.max(0.1, ream.durationSeconds);
+      const deltaProgress = dt > 0 && Number.isFinite(dt) ? dt / duration : 0;
+      const nextProgress = Math.min(1, Math.max(0, ream.progress01 + deltaProgress));
+
+      if (nextProgress < 1) {
+        return {
+          ...well,
+          activeReam: {
+            ...ream,
+            progress01: nextProgress,
+          },
+        };
+      }
+
+      const wideSpans = mergeWidePipeSpans(well.wideSpans, {
+        start01: ream.start01,
+        end01: ream.end01,
+      });
+      const prevMult = computeWellWideFlowMultiplier(well);
+      const nextMult = computeWellWideFlowMultiplier({ wideSpans });
+      let nextFlowContribution = well.flowContribution;
+
+      if ((well.tappedReservoirIds?.length ?? 0) > 0 && well.status === 'active') {
+        const baseFlow =
+          well.flowContribution > 0
+            ? well.flowContribution / Math.max(1, prevMult)
+            : parcel.reservoirs
+                .filter((r) => well.tappedReservoirIds.includes(r.id))
+                .reduce((sum, r) => sum + Math.max(0, r.flowPotential), 0);
+        nextFlowContribution = Math.round(baseFlow * nextMult * 100) / 100;
+      }
+
+      return {
+        ...well,
+        wideSpans,
+        activeReam: undefined,
+        wideFlowMultiplier: nextMult,
+        flowContribution: nextFlowContribution,
+      };
+    }
     return well;
   }
 
@@ -1345,15 +1867,22 @@ export function advanceWellDrilling(
     };
   }
 
+  const connectionMeta = buildPipeConnectionFields({
+    parentWellId: well.parentWellId,
+    branchFromPoint: well.branchFromPoint,
+    connectedWellId: well.connectedWellId,
+    connectToPoint: well.connectToPoint,
+  });
   const finalized = evaluateCompletedWellExecution(
     well.id,
     well.name,
     well.path,
     parcel,
-    { drillSpeedLevel },
-    well.parentWellId
-      ? { parentWellId: well.parentWellId, branchFromPoint: well.branchFromPoint }
-      : undefined,
+    {
+      drillSpeedLevel,
+      ...(drillOptions ?? {}),
+    },
+    Object.keys(connectionMeta).length > 0 ? connectionMeta : undefined,
   );
 
   return {
@@ -1600,6 +2129,153 @@ export function summarizeParcelWells(wells: WellRecord[]): MultiWellSummary {
     intersectedFaultIds: Array.from(faultSet),
     intersectedAquiferIds: Array.from(aquiferSet),
   };
+}
+
+/**
+ * Compute connected components across completed, non-blocked, non-drilling wells
+ * using undirected edges formed by `parentWellId` and `connectedWellId`. Cycle-safe.
+ */
+export function getConnectedWellComponents(wells: WellRecord[]): WellRecord[][] {
+  const eligible = wells.filter(isCompletedPipeWell);
+  if (eligible.length === 0) return [];
+
+  const wellById = new Map<string, WellRecord>();
+  const adj = new Map<string, Set<string>>();
+  for (const w of eligible) {
+    wellById.set(w.id, w);
+    adj.set(w.id, new Set<string>());
+  }
+
+  const linkUndirected = (a: string, b?: string) => {
+    if (!b || a === b || !wellById.has(b)) return;
+    adj.get(a)?.add(b);
+    adj.get(b)?.add(a);
+  };
+
+  for (const w of eligible) {
+    linkUndirected(w.id, w.parentWellId);
+    linkUndirected(w.id, w.connectedWellId);
+  }
+
+  const visited = new Set<string>();
+  const components: WellRecord[][] = [];
+
+  for (const seed of eligible) {
+    if (visited.has(seed.id)) continue;
+    visited.add(seed.id);
+    const queue: string[] = [seed.id];
+    const component: WellRecord[] = [];
+
+    for (let head = 0; head < queue.length; head++) {
+      const currentId = queue[head];
+      const current = wellById.get(currentId);
+      if (current) component.push(current);
+      const neighbors = adj.get(currentId);
+      if (!neighbors) continue;
+      for (const nextId of neighbors) {
+        if (!visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push(nextId);
+        }
+      }
+    }
+
+    if (component.length > 0) {
+      components.push(component);
+    }
+  }
+
+  return components;
+}
+
+/**
+ * Return the set of well IDs belonging to the same connected pipe component as `wellId`.
+ */
+export function getConnectedWellIds(wellId: string, wells: WellRecord[]): Set<string> {
+  const components = getConnectedWellComponents(wells);
+  const match = components.find((comp) => comp.some((w) => w.id === wellId));
+  return match ? new Set(match.map((w) => w.id)) : new Set<string>();
+}
+
+/**
+ * Propagate thermal activation and depletion across connected pipe components:
+ * - Any `'dry'` pipe connected to at least one `'active'` reservoir-tapping well becomes `'active'`
+ *   with `flowContribution: 0` (no double reservoir extraction) and `lavaFillProgress01: 0`.
+ * - If all reservoir-tapping wells in a component are `'depleted'`, connected non-tapping active pipes
+ *   transition to `'depleted'`.
+ */
+export function propagateConnectedPipeNetwork(wells: WellRecord[]): WellRecord[] {
+  const components = getConnectedWellComponents(wells);
+  if (components.length === 0) return wells;
+
+  const updatesById = new Map<string, WellRecord>();
+
+  for (const component of components) {
+    const tappingWells = component.filter((w) => (w.tappedReservoirIds?.length ?? 0) > 0);
+    if (tappingWells.length === 0) continue;
+
+    const activeTappingWells = tappingWells.filter((w) => w.status === 'active');
+
+    if (activeTappingWells.length > 0) {
+      const totalFlow = activeTappingWells.reduce(
+        (sum, w) => sum + Math.max(0, w.flowContribution || 0),
+        0,
+      );
+      const componentTempC =
+        totalFlow > 0
+          ? Math.round(
+              (activeTappingWells.reduce(
+                (sum, w) => sum + w.wellheadTempC * Math.max(0, w.flowContribution || 0),
+                0,
+              ) /
+                totalFlow) *
+                10,
+            ) / 10
+          : Math.round(
+              (activeTappingWells.reduce((sum, w) => sum + w.wellheadTempC, 0) /
+                activeTappingWells.length) *
+                10,
+            ) / 10;
+
+      for (const w of component) {
+        if (w.status === 'dry') {
+          updatesById.set(w.id, {
+            ...w,
+            status: 'active',
+            wellheadTempC: componentTempC,
+            flowContribution: 0,
+            lavaFillProgress01: 0,
+          });
+        } else if (w.status === 'active' && (w.tappedReservoirIds?.length ?? 0) === 0) {
+          const nextFill = w.lavaFillProgress01 ?? 0;
+          if (
+            w.wellheadTempC !== componentTempC ||
+            w.flowContribution !== 0 ||
+            w.lavaFillProgress01 === undefined
+          ) {
+            updatesById.set(w.id, {
+              ...w,
+              wellheadTempC: componentTempC,
+              flowContribution: 0,
+              lavaFillProgress01: nextFill,
+            });
+          }
+        }
+      }
+    } else if (tappingWells.every((w) => w.status === 'depleted')) {
+      for (const w of component) {
+        if (w.status === 'active' && (w.tappedReservoirIds?.length ?? 0) === 0) {
+          updatesById.set(w.id, {
+            ...w,
+            status: 'depleted',
+          });
+        }
+      }
+    }
+  }
+
+  if (updatesById.size === 0) return wells;
+  return wells.map((w) => updatesById.get(w.id) ?? w);
 }
 
 export function addWaypoint(

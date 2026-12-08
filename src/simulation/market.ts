@@ -1,4 +1,5 @@
 import { DUAL_MARKET_DEFAULTS, SIMULATION_DEFAULTS } from './constants';
+import { seededRandom } from './random';
 import type {
   DispatchPolicy,
   MarketExchangeHub,
@@ -7,6 +8,9 @@ import type {
 } from './types';
 
 export const DEFAULT_MARKET_PRICE_PER_MWH = 120;
+const MARKET_WALK_SEGMENT_SECONDS = 16;
+const MARKET_TREND_DERIVATIVE_HALF_STEP_SECONDS = 0.5;
+const MARKET_TREND_SLOPE_THRESHOLD = 0.2;
 
 export interface MarketPriceConfig {
   mode?: 'stable' | 'dynamic';
@@ -44,18 +48,90 @@ export function getMarketPricePerMWh(
   );
 }
 
-/** Return a fresh mutable clone of the default West/East exchange hubs. */
-export function cloneDualMarketDefaults(): {
+function deriveHubMarketSeed(baseSeed: number, side: MarketExchangeSide): number {
+  const normalized = Math.floor(Number.isFinite(baseSeed) ? baseSeed : 42) | 0;
+  const sideSalt = side === 'west' ? 0x517cc1b7 : 0x9e3779b9;
+  return (Math.imul(normalized, 2654435761) ^ sideSalt) >>> 0;
+}
+
+function sampleWalkSegmentValue(marketSeed: number, segmentIndex: number): number {
+  const mixed =
+    (Math.imul((marketSeed ^ Math.imul(segmentIndex + 1, 0x9e3779b1)) >>> 0, 0x85ebca6b) +
+      0xc2b2ae35) >>>
+    0;
+  const rng = seededRandom(mixed);
+  rng();
+  return rng() * 2 - 1;
+}
+
+function clampMarketPrice(rawPrice: number): number {
+  return Math.min(
+    SIMULATION_DEFAULTS.marketMaximumPrice,
+    Math.max(SIMULATION_DEFAULTS.marketMinimumPrice, rawPrice),
+  );
+}
+
+/**
+ * Evaluates a C^1-smooth seeded piecewise cosine-interpolated random walk price
+ * scaled around `hub.basePrice ± hub.amplitude` at `elapsedSeconds`.
+ */
+function evaluateSeededHubPrice(hub: MarketExchangeHub, elapsedSeconds: number): number {
+  const t = Math.max(0, Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0);
+  const seed = Math.floor(hub.marketSeed ?? 0) >>> 0;
+  const segIndex = Math.floor(t / MARKET_WALK_SEGMENT_SECONDS);
+  const u = (t - segIndex * MARKET_WALK_SEGMENT_SECONDS) / MARKET_WALK_SEGMENT_SECONDS;
+  const v0 = sampleWalkSegmentValue(seed, segIndex);
+  const v1 = sampleWalkSegmentValue(seed, segIndex + 1);
+  const ease = 0.5 * (1 - Math.cos(Math.PI * u));
+  const normalized = v0 + (v1 - v0) * ease;
+  return clampMarketPrice(hub.basePrice + normalized * hub.amplitude);
+}
+
+function classifyMarketTrend(slope: number): MarketPriceTrend {
+  return slope > MARKET_TREND_SLOPE_THRESHOLD
+    ? 'rising'
+    : slope < -MARKET_TREND_SLOPE_THRESHOLD
+      ? 'falling'
+      : 'steady';
+}
+
+/**
+ * Return fresh West/East exchange hubs initialized with independent per-side
+ * random-walk seeds evaluated at `t = 0`.
+ */
+export function cloneSeededDualMarkets(seed: number): {
   west: MarketExchangeHub;
   east: MarketExchangeHub;
 } {
+  const westHub: MarketExchangeHub = {
+    ...DUAL_MARKET_DEFAULTS.west,
+    marketSeed: deriveHubMarketSeed(seed, 'west'),
+  };
+  const eastHub: MarketExchangeHub = {
+    ...DUAL_MARKET_DEFAULTS.east,
+    marketSeed: deriveHubMarketSeed(seed, 'east'),
+  };
+  return {
+    west: evaluateHubMarket(westHub, 0),
+    east: evaluateHubMarket(eastHub, 0),
+  };
+}
+
+/** Return a fresh mutable clone of the default (or seeded when `marketSeed` is provided) West/East exchange hubs. */
+export function cloneDualMarketDefaults(marketSeed?: number): {
+  west: MarketExchangeHub;
+  east: MarketExchangeHub;
+} {
+  if (typeof marketSeed === 'number' && Number.isFinite(marketSeed)) {
+    return cloneSeededDualMarkets(marketSeed);
+  }
   return {
     west: { ...DUAL_MARKET_DEFAULTS.west },
     east: { ...DUAL_MARKET_DEFAULTS.east },
   };
 }
 
-/** Evaluate a single market exchange hub's smooth oscillating price and trend at `elapsedSeconds`. */
+/** Evaluate a single market exchange hub's smooth price and trend at `elapsedSeconds`. */
 export function evaluateHubMarket(
   hub: MarketExchangeHub,
   elapsedSeconds: number,
@@ -68,25 +144,34 @@ export function evaluateHubMarket(
   }
 
   const t = Math.max(0, Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0);
+
+  if (typeof hub.marketSeed === 'number' && Number.isFinite(hub.marketSeed)) {
+    const clampedPrice = evaluateSeededHubPrice(hub, t);
+    const currentPricePerMWh = Math.round(clampedPrice * 10) / 10;
+    const tLow = Math.max(0, t - MARKET_TREND_DERIVATIVE_HALF_STEP_SECONDS);
+    const tHigh = t + MARKET_TREND_DERIVATIVE_HALF_STEP_SECONDS;
+    const slope =
+      (evaluateSeededHubPrice(hub, tHigh) - evaluateSeededHubPrice(hub, tLow)) / (tHigh - tLow);
+    return {
+      ...hub,
+      currentPricePerMWh,
+      priceTrend: classifyMarketTrend(slope),
+    };
+  }
+
   const period = Math.max(1, hub.periodSeconds);
   const angularFrequency = (Math.PI * 2) / period;
   const phase = t * angularFrequency + hub.phaseOffset;
 
-  const rawPrice = hub.basePrice + Math.sin(phase) * hub.amplitude;
-  const clampedPrice = Math.min(
-    SIMULATION_DEFAULTS.marketMaximumPrice,
-    Math.max(SIMULATION_DEFAULTS.marketMinimumPrice, rawPrice),
-  );
+  const clampedPrice = clampMarketPrice(hub.basePrice + Math.sin(phase) * hub.amplitude);
   const currentPricePerMWh = Math.round(clampedPrice * 10) / 10;
 
   const slope = hub.amplitude * angularFrequency * Math.cos(phase);
-  const priceTrend: MarketPriceTrend =
-    slope > 0.2 ? 'rising' : slope < -0.2 ? 'falling' : 'steady';
 
   return {
     ...hub,
     currentPricePerMWh,
-    priceTrend,
+    priceTrend: classifyMarketTrend(slope),
   };
 }
 
@@ -125,6 +210,22 @@ export function selectTargetMarketSide(
     return 'east';
   }
   return markets.west.currentPricePerMWh > markets.east.currentPricePerMWh ? 'west' : 'east';
+}
+
+/**
+ * Resolves single-side market vehicle allocations targeting the highest-paying enabled
+ * exchange for `assignedCount` market-assigned rovers.
+ */
+export function resolveAutoMarketAllocations(
+  markets: { west: MarketExchangeHub; east: MarketExchangeHub },
+  assignedCount: number,
+): { west: number; east: number } {
+  const count = Math.max(0, Math.floor(Number.isFinite(assignedCount) ? assignedCount : 0));
+  if (count <= 0) {
+    return { west: 0, east: 0 };
+  }
+  const bestSide = selectTargetMarketSide(markets, 'auto');
+  return bestSide === 'west' ? { west: count, east: 0 } : { west: 0, east: count };
 }
 
 export function calculateThermMarketValue(therm: number, currentPrice: number): number {

@@ -471,16 +471,28 @@ describe('finite reservoirs & deterministic temperature curve', () => {
       notice: '',
     };
 
-    // Single large step and fine ticks must both halt at 50% (100 TH) — never below pipe tip!
-    const singleBig = updateSimulation(120, shallowState);
-    let stepped = shallowState;
+    // Pipe inside the upper half of the bubble still consumes all 100% down to 0 (both 1 big tick & 0.5s ticks)
+    const upperOnlyState: GameState = {
+      ...shallowState,
+      wells: [
+        {
+          ...shallowState.wells[0],
+          path: [
+            { x: targetRes.center.x, y: 18 },
+            { x: targetRes.center.x, y: targetRes.center.y - targetRes.radius * 0.35 },
+          ],
+        },
+      ],
+    };
+
+    const singleBig = updateSimulation(120, upperOnlyState);
+    let stepped = upperOnlyState;
     for (let i = 0; i < 240; i++) {
       stepped = updateSimulation(0.5, stepped);
     }
-    expect(singleBig.remainingHeat).toBeCloseTo(100, 4);
-    expect(stepped.remainingHeat).toBeCloseTo(100, 4);
-    expect(stepped.plant.operatingState).toBe('running');
-    expect(stepped.notice).toContain('Pipe above lava level');
+    expect(singleBig.remainingHeat).toBe(0);
+    expect(stepped.remainingHeat).toBe(0);
+    expect(stepped.plant.operatingState).toBe('depleted');
 
     // Out-of-bubble pipe with stale tappedReservoirIds consumes 0 lava
     const outOfBubbleState: GameState = {
@@ -494,38 +506,5 @@ describe('finite reservoirs & deterministic temperature curve', () => {
     };
     const outTick = updateSimulation(30, outOfBubbleState);
     expect(outTick.remainingHeat).toBe(200);
-
-    // Extending via deeper branch into bottom half resumes consumption all the way to 0
-    const deepBranchState: GameState = {
-      ...stepped,
-      wells: [
-        ...stepped.wells,
-        {
-          id: 'well-deep-branch',
-          name: 'W-02',
-          parcelId: parcel.id,
-          parentWellId: 'well-mid',
-          branchFromPoint: { x: targetRes.center.x, y: targetRes.center.y - 4 },
-          path: [
-            { x: targetRes.center.x, y: targetRes.center.y - 4 },
-            { x: targetRes.center.x, y: Math.min(99, targetRes.center.y + targetRes.radius * 0.72) },
-          ],
-          totalLength: 14,
-          maxDepth: 420,
-          cost: 40,
-          crossedLayers: ['obsidian'],
-          intersectedFaults: [],
-          intersectedAquifers: [],
-          tappedReservoirIds: [targetRes.id],
-          flowContribution: targetRes.flowPotential,
-          wellheadTempC: targetRes.temperature,
-          status: 'active',
-          lavaFillProgress01: 1,
-        },
-      ],
-    };
-    const finished = updateSimulation(120, deepBranchState);
-    expect(finished.remainingHeat).toBe(0);
-    expect(finished.plant.operatingState).toBe('depleted');
   });
 });

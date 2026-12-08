@@ -4,6 +4,7 @@ import {
   buyTransportRover,
   confirmDrillPath,
   createRoundSession,
+  drillWell,
   proceedToOperations,
   purchaseUpgrade,
   setDispatchPolicy,
@@ -138,7 +139,7 @@ describe('networked operation & simulation loop', () => {
     expect(session.plant.storageCapacityTH).toBe(900);
     expect(session.costs.upgrades).toBe(230);
 
-    // Buy 2nd transport rover (€75) & upgrade fleet chassis (Lv 1 -> Lv 2: 130 TH, 21 u/s, €95)
+    // Buy 2nd transport rover (€75) & upgrade fleet chassis (Lv 1 -> Lv 2: 39 TH, 21 u/s, €95)
     session = buyTransportRover(session);
     expect(session.plant.rovers).toHaveLength(2);
     expect(session.plant.rovers[1].duty).toBe('depot');
@@ -147,7 +148,7 @@ describe('networked operation & simulation loop', () => {
     session = upgradeRoverCapacity(session);
     expect(session.roverCapacityLevel).toBe(2);
     expect(session.plant.roverCapacityLevel).toBe(2);
-    expect(session.plant.rovers.every((r) => r.capacityTH === 130 && r.speedUnitsPerSec === 21)).toBe(true);
+    expect(session.plant.rovers.every((r) => r.capacityTH === 39 && r.speedUnitsPerSec === 21)).toBe(true);
     expect(session.costs.upgrades).toBe(400);
 
     // Hold policy stops dispatch, then East policy routes rovers to East Basin Exchange
@@ -266,5 +267,220 @@ describe('networked operation & simulation loop', () => {
     expect(session.wells[0].lavaFillProgress01).toBe(1);
     expect(session.plant.wellheadX).toBe(26);
     expect(session.salesRevenue).toBeGreaterThan(0);
+  });
+
+  it('connects dry wells and new surface wells into active pipes, splitting lava across surface exits without double-extracting heat', () => {
+    // Compare single active well heat extraction vs connected active + dry surface well
+    let baseSingle = createRoundSession(42, 10_000);
+    const parcel = baseSingle.parcels[0];
+    const reservoir = parcel.reservoirs[0];
+    const activeX = reservoir.center.x;
+    const dryX = activeX <= 65 ? activeX + 25 : activeX - 25;
+
+    baseSingle = {
+      ...baseSingle,
+      phase: 'drill',
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+    };
+    baseSingle = drillWell(baseSingle, [
+      { x: activeX, y: 18 },
+      { x: activeX, y: reservoir.center.y },
+    ]);
+    const singleAfterOps = advanceOperation(baseSingle, 12);
+    const singleHeatRemaining =
+      singleAfterOps.parcels
+        .find((p) => p.id === parcel.id)!
+        .reservoirs.find((r) => r.id === reservoir.id)!.remainingHeat;
+
+    // 1. Dry well + Active well + Connecting pipe via drillWell -> activates both & splits lava across 2 surface exits
+    let connected = createRoundSession(42, 10_000);
+    connected = {
+      ...connected,
+      phase: 'drill',
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+    };
+    connected = drillWell(
+      connected,
+      [
+        { x: dryX, y: 18 },
+        { x: dryX, y: 55 },
+      ],
+      { proceedToOperate: false },
+    );
+    expect(connected.wells[0].status).toBe('dry');
+
+    connected = drillWell(
+      connected,
+      [
+        { x: activeX, y: 18 },
+        { x: activeX, y: reservoir.center.y },
+      ],
+      { proceedToOperate: false },
+    );
+    expect(connected.wells[1].status).toBe('active');
+
+    connected = drillWell(connected, [
+      { x: dryX, y: 45 },
+      { x: activeX, y: 45 },
+    ]);
+    expect(connected.phase).toBe('operate');
+    expect(connected.wells.every((w) => w.status === 'active')).toBe(true);
+    expect(connected.wells[2].parentWellId).toBe(connected.wells[0].id);
+    expect(connected.wells[2].connectedWellId).toBe(connected.wells[1].id);
+
+    const connectedAfterOps = advanceOperation(connected, 12);
+    const connectedHeatRemaining =
+      connectedAfterOps.parcels
+        .find((p) => p.id === parcel.id)!
+        .reservoirs.find((r) => r.id === reservoir.id)!.remainingHeat;
+
+    // Must not double-extract reservoir heat
+    expect(connectedHeatRemaining).toBeCloseTo(singleHeatRemaining, 3);
+    // Lava must exit out of BOTH surface wellheads (activeX and dryX)
+    const exitXs = (connectedAfterOps.plant.wellheads ?? []).map((wh) => wh.x).sort((a, b) => a - b);
+    expect(exitXs).toEqual([Math.min(activeX, dryX), Math.max(activeX, dryX)].map((x) => Math.round(x * 10) / 10));
+    expect((connectedAfterOps.plant.wellheads ?? []).every((wh) => wh.bufferTH > 0)).toBe(true);
+
+    // 2. Live surface well drilled directly into existing active pipe delivers lava to its own surface exit
+    let liveDirect = createRoundSession(42, 10_000);
+    liveDirect = {
+      ...liveDirect,
+      phase: 'drill',
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+    };
+    liveDirect = drillWell(liveDirect, [
+      { x: activeX, y: 18 },
+      { x: activeX, y: reservoir.center.y },
+    ]);
+    const directSurfaceX = activeX >= 35 ? activeX - 20 : activeX + 20;
+    liveDirect = startLiveWellDrilling(liveDirect, [
+      { x: directSurfaceX, y: 18 },
+      { x: activeX, y: 42 },
+    ]);
+    expect(liveDirect.wells[1].connectedWellId).toBe(liveDirect.wells[0].id);
+
+    for (let i = 0; i < 60; i++) {
+      liveDirect = tickSession(liveDirect, 0.25);
+    }
+    expect(liveDirect.wells[1].status).toBe('active');
+    expect(liveDirect.wells[1].lavaFillProgress01).toBe(1);
+    const directExits = (liveDirect.plant.wellheads ?? []).map((wh) => wh.x);
+    expect(directExits).toContain(Math.round(directSurfaceX * 10) / 10);
+    expect(directExits).toContain(Math.round(activeX * 10) / 10);
+
+    // 3. Reservoir depletion propagates cleanly to connected non-tapping wells
+    const nearlyDepletedParcels = liveDirect.parcels.map((p) =>
+      p.id !== parcel.id
+        ? p
+        : {
+            ...p,
+            reservoirs: p.reservoirs.map((r) =>
+              r.id === reservoir.id ? { ...r, remainingHeat: 0.01 } : r,
+            ),
+          },
+    );
+    let depleting: typeof liveDirect = {
+      ...liveDirect,
+      parcels: nearlyDepletedParcels,
+      activeReservoir: { ...reservoir, remainingHeat: 0.01 },
+    };
+    for (let i = 0; i < 20; i++) {
+      depleting = tickSession(depleting, 0.5);
+    }
+    expect(depleting.wells.every((w) => w.status === 'depleted')).toBe(true);
+  });
+
+  it('rebalances immediately on setDispatchPolicy(auto) from west/hold and tracks price flips while keeping unassigned rovers on Depot', () => {
+    let session = createRoundSession(42, 10_000);
+    const parcel = session.parcels[0];
+    const reservoir = parcel.reservoirs[0];
+    session = {
+      ...session,
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+      phase: 'survey',
+    };
+    session = proceedToOperations(session);
+    session = upgradeDepotCapacity(session);
+    // Buy 2 more rovers -> 3 rovers total
+    session = buyTransportRover(session);
+    session = buyTransportRover(session);
+    expect(session.plant.rovers).toHaveLength(3);
+
+    // Drill active well
+    session = drillWell(
+      { ...session, phase: 'drill' },
+      [
+        { x: reservoir.center.x, y: 18 },
+        { x: reservoir.center.x, y: reservoir.center.y },
+      ],
+    );
+
+    // Start with manual allocation of 2 rovers to West (leaving 1 rover on Depot) while East pays more
+    session = {
+      ...session,
+      plant: {
+        ...session.plant,
+        markets: {
+          ...session.plant.markets,
+          west: { ...session.plant.markets.west, currentPricePerMWh: 80 },
+          east: { ...session.plant.markets.east, currentPricePerMWh: 150 },
+        },
+      },
+    };
+    session = setMarketVehicleAllocation(session, 'west', 2);
+    expect(session.plant.autoFollowBestMarket).toBe(false);
+    expect(session.plant.marketAllocations).toEqual({ west: 2, east: 0 });
+    expect(session.rovers?.map((r) => r.duty)).toEqual(['west', 'west', 'depot']);
+
+    // Switching to 'auto' immediately rebalances the 2 assigned rovers to East while keeping 3rd rover on Depot
+    session = setDispatchPolicy(session, 'auto');
+    expect(session.plant.dispatchPolicy).toBe('auto');
+    expect(session.plant.autoFollowBestMarket).toBe(true);
+    expect(session.plant.marketAllocations).toEqual({ west: 0, east: 2 });
+    expect(session.rovers?.map((r) => r.duty)).toEqual(['east', 'east', 'depot']);
+
+    // Switching to 'west' or 'hold' clears autoFollowBestMarket
+    session = setDispatchPolicy(session, 'west');
+    expect(session.plant.autoFollowBestMarket).toBe(false);
+    expect(session.plant.marketAllocations).toEqual({ west: 3, east: 0 });
+
+    session = setDispatchPolicy(session, 'hold');
+    expect(session.plant.autoFollowBestMarket).toBe(false);
+    expect(session.plant.marketAllocations).toEqual({ west: 0, east: 0 });
+
+    // Switching from 'hold' to 'auto' assigns all rovers to the currently higher-paying exchange
+    session = setDispatchPolicy(session, 'auto');
+    expect(session.plant.autoFollowBestMarket).toBe(true);
+    const expectedFromHold =
+      session.plant.markets.west.currentPricePerMWh >
+      session.plant.markets.east.currentPricePerMWh
+        ? { west: 3, east: 0 }
+        : { west: 0, east: 3 };
+    expect(session.plant.marketAllocations).toEqual(expectedFromHold);
+
+    // Tick with 2 assigned + 1 depot rover and verify live tick-by-tick best-exchange tracking
+    session = setDispatchPolicy(session, 'hold');
+    session = setMarketVehicleAllocation(session, 'west', 2);
+    session = setDispatchPolicy(session, 'auto');
+    let flipped = false;
+    let prevLeader = session.plant.marketAllocations.west > 0 ? 'west' : 'east';
+    for (let i = 0; i < 160; i += 1) {
+      session = tickSession(session, 1);
+      const { west, east } = session.plant.markets;
+      const expectedBest = west.currentPricePerMWh > east.currentPricePerMWh ? 'west' : 'east';
+      expect(session.plant.marketAllocations).toEqual(
+        expectedBest === 'west' ? { west: 2, east: 0 } : { west: 0, east: 2 },
+      );
+      expect(session.plant.rovers[2].duty).toBe('depot');
+      if (expectedBest !== prevLeader) {
+        flipped = true;
+        prevLeader = expectedBest;
+      }
+    }
+    expect(flipped).toBe(true);
   });
 });

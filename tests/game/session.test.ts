@@ -23,6 +23,7 @@ import {
   setMarketVehicleAllocation,
   settleSession,
   startLiveWellDrilling,
+  startLiveWellReaming,
   startNewGame,
   startOperation,
   submitBid,
@@ -45,6 +46,17 @@ describe('playable round session', () => {
     let session = createRoundSession(42, 1_000);
     session = submitBid(session, session.auction.nextMinimumBid);
     expect(session.auction.committedByBidder?.player).toBe(35);
+
+    // Single-field active bid limit: bidding on another open parcel while leading is blocked with notice
+    const blockedSecondBid = submitBid(
+      session,
+      session.auctions[session.parcels[1].id].nextMinimumBid,
+      session.parcels[1].id,
+    );
+    expect(blockedSecondBid.notice).toBe(
+      'You already have an active bid on another parcel — wait to be outbid or withdraw first.',
+    );
+    expect(blockedSecondBid.auctions[session.parcels[1].id].highBidder).toBeNull();
 
     // Force player win on selected parcel
     session = {
@@ -400,5 +412,124 @@ describe('playable round session', () => {
       ),
     ).toBe(true);
     expect(cashRightAfterSpud).toBeGreaterThan(0);
+  });
+
+  it('credits remaining-time finish bonus (100/min) in completeSession, records ledger entry, and guards against double-crediting', () => {
+    const base = createRoundSession(42, 1_000, { initialPhase: 'operate' });
+    const parcel = base.parcels[0];
+    const ready = {
+      ...base,
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+      salesRevenue: 400,
+      costs: { land: 200, survey: 0, drilling: 0, pipes: 0, upgrades: 0, operating: 0 },
+      cash: 1_200,
+      plant: {
+        ...base.plant,
+        totalExportRevenue: 400,
+        roundTimeRemainingSeconds: 180, // 3:00 remaining -> +300 credits
+      },
+    };
+
+    const settled = completeSession(ready);
+    expect(settled.phase).toBe('settled');
+    expect(settled.settlement?.revenue).toBe(400);
+    expect(settled.settlement?.timeBonus).toBe(300);
+    expect(settled.settlement?.remainingTimeSeconds).toBe(180);
+    expect(settled.settlement?.profit).toBe(500); // 400 + 300 - 200
+    expect(settled.cash).toBe(1_500); // 1200 + 300
+
+    const bonusEntries = settled.ledger.filter(
+      (entry) =>
+        entry.kind === 'revenue' &&
+        entry.category === 'grant' &&
+        entry.detail.includes('Early finish time bonus'),
+    );
+    expect(bonusEntries).toHaveLength(1);
+    expect(bonusEntries[0].amount).toBe(300);
+    expect(bonusEntries[0].balanceAfter).toBe(1_500);
+
+    // Calling completeSession again is idempotent (no double-crediting)
+    const doubleSettled = completeSession(settled);
+    expect(doubleSettled).toBe(settled);
+    expect(doubleSettled.cash).toBe(1_500);
+
+    // Zero remaining seconds yields zero time bonus and no bonus ledger entry
+    const zeroTime = completeSession({
+      ...ready,
+      plant: {
+        ...ready.plant,
+        roundTimeRemainingSeconds: 0,
+      },
+    });
+    expect(zeroTime.settlement?.timeBonus).toBeUndefined();
+    expect(zeroTime.settlement?.profit).toBe(200);
+    expect(zeroTime.cash).toBe(1_200);
+    expect(
+      zeroTime.ledger.some((entry) => entry.detail.includes('Early finish time bonus')),
+    ).toBe(false);
+  });
+
+  it('starts live wide-bore reaming with budget/double-ream guards and completes via advanceOperation', () => {
+    let session = createRoundSession(42, 5_000, { initialPhase: 'drill' });
+    const parcel = session.parcels[0];
+    const reservoir = parcel.reservoirs[0];
+    session = {
+      ...session,
+      ownedParcelId: parcel.id,
+      ownedParcelIds: [parcel.id],
+    };
+
+    // Drill a live well to completion first
+    session = startLiveWellDrilling(session, [
+      { x: reservoir.center.x, y: 18 },
+      { x: reservoir.center.x, y: reservoir.center.y + 4 },
+    ]);
+    for (let i = 0; i < 80 && session.wells[0]?.status === 'drilling'; i += 1) {
+      session = tickSession(session, 0.25);
+    }
+    const baseWell = session.wells[0];
+    expect(baseWell.status).toBe('active');
+    const baseFlow = baseWell.flowContribution;
+
+    // Insufficient cash guard
+    const broke = startLiveWellReaming({ ...session, cash: 5 }, baseWell.id, 0.1, 0.9);
+    expect(broke.wells[0].activeReam).toBeUndefined();
+    expect(broke.notice).toContain('Insufficient');
+
+    // Start valid wide-bore reaming job
+    const cashBefore = session.cash;
+    const drillCostBefore = session.costs.drilling;
+    const reaming = startLiveWellReaming(session, baseWell.id, 0.1, 0.9);
+    expect(reaming.phase).toBe('operate');
+    expect(reaming.wells[0].activeReam).toBeDefined();
+    expect(reaming.wells[0].activeReam?.progress01).toBe(0);
+    const reamCost = reaming.wells[0].activeReam!.cost;
+    expect(reamCost).toBeGreaterThanOrEqual(25);
+    expect(reaming.cash).toBe(cashBefore - reamCost);
+    expect(reaming.costs.drilling).toBe(drillCostBefore + reamCost);
+    expect(
+      reaming.ledger.some(
+        (entry) =>
+          entry.kind === 'cost' &&
+          entry.category === 'drilling' &&
+          entry.amount === reamCost &&
+          entry.detail === `Started reaming wide bore on ${baseWell.name}`,
+      ),
+    ).toBe(true);
+
+    // Double-ream prevention while activeReam is in progress
+    const doubleReam = startLiveWellReaming(reaming, baseWell.id, 0.0, 0.2);
+    expect(doubleReam.cash).toBe(reaming.cash);
+    expect(doubleReam.notice).toContain('already being reamed');
+
+    // Complete via advanceOperation
+    const duration = reaming.wells[0].activeReam!.durationSeconds;
+    const completed = advanceOperation(reaming, duration + 1, 1);
+    const widenedWell = completed.wells[0];
+    expect(widenedWell.activeReam).toBeUndefined();
+    expect(widenedWell.wideSpans).toEqual([{ start01: 0.1, end01: 0.9 }]);
+    expect(widenedWell.wideFlowMultiplier).toBe(1.52);
+    expect(widenedWell.flowContribution).toBe(Math.round(baseFlow * 1.52 * 100) / 100);
   });
 });

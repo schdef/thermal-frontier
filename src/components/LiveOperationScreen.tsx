@@ -6,6 +6,7 @@ import {
   DRILL_UPGRADE_TIERS,
   LAVA_RISE_DURATION_SECONDS,
   MAX_DRILL_DEPTH_METERS,
+  ORBITAL_LOAN_DEFAULTS,
   ROVER_FLEET_COSTS,
   ROVER_UPGRADE_TIERS,
   SIMULATION_DEFAULTS,
@@ -14,23 +15,34 @@ import {
 } from '../simulation/constants';
 import {
   DEFAULT_BRANCH_SNAP_TOLERANCE,
+  DEFAULT_MIN_TOTAL_LENGTH,
+  MIN_REAM_SPAN_FRACTION,
+  WIDE_PIPE_MAX_FLOW_MULTIPLIER,
   addWaypoint,
   advanceWellDrilling,
   advanceWellLavaFill,
   clearWaypoints,
+  computeWellWideFlowMultiplier,
   createLiveWellOrder,
   depthFromMeters,
   estimateDrillCost,
+  estimateReamSpan,
   findBranchSnapTarget,
+  findPipeConnectionTarget,
+  findReamTargetOnWells,
+  getConnectedWellComponents,
   getDrillHeadStateAtProgress,
   getDrillSpeedTier,
   getFullWellPathWithParent,
   getLavaFillPolylinePoints,
   getMineralDiamondBonus,
   isPipeWithinLavaBubble,
+  propagateConnectedPipeNetwork,
   resolveDrillingPath,
   segmentDistance,
+  slicePolylineByFraction,
   snapDrillPoint,
+  startWellReamJob,
   undoWaypoint,
   validateDrillingPath,
   type BranchSnapResult,
@@ -39,6 +51,7 @@ import {
 import { generateCaldera7Parcels } from '../simulation/generation';
 import { selectTargetMarketSide } from '../simulation/market';
 import type {
+  CommanderId,
   DispatchPolicy,
   EchoPing,
   EchoScanRecord,
@@ -46,6 +59,7 @@ import type {
   MarketExchangeHub,
   MarketExchangeSide,
   Parcel,
+  PermanentTechUpgrades,
   PlanetConfig,
   PlantChainState,
   PlantTelemetry,
@@ -82,10 +96,18 @@ export interface LiveOperationScreenProps {
   isPaused: boolean;
   speed: 1 | 2 | 3;
   initialPath?: Point[];
+  permanentUpgrades?: PermanentTechUpgrades;
+  selectedCommanderId?: CommanderId;
+  debtPrincipal?: number;
+  loanLimit?: number;
+  loanInterestRate?: number;
+  isShiftRevealActive?: boolean;
+  showTutorial?: boolean;
 
   onDispatchScanCar?: (targetX: number) => void;
   onToggleSnap?: () => void;
   onStartDrilling?: (path: Point[]) => void;
+  onStartReam?: (wellId: string, start01: number, end01: number) => void;
   onRelocateDrillRig?: (targetX: number) => void;
   onUpgradeDrillSpeed?: () => void;
   onSetDispatchPolicy?: (policy: DispatchPolicy) => void;
@@ -94,6 +116,9 @@ export interface LiveOperationScreenProps {
   onUpgradeRover?: () => void;
   onUpgradeDepot?: () => void;
   onAddTestCredits?: () => void;
+  onRequestLoan?: (amount: number) => void;
+  onDismissReveal?: () => void;
+  onDismissTutorial?: () => void;
   onTogglePause: () => void;
   onSetSpeed: (speed: 1 | 2 | 3) => void;
   onFinishRound: () => void;
@@ -199,6 +224,14 @@ interface DragState {
   startClientY: number;
   isDragging: boolean;
   startedAsBranch: boolean;
+}
+
+interface ReamDraftState {
+  wellId: string;
+  startPoint: Point;
+  start01: number;
+  endPoint: Point | null;
+  end01: number | null;
 }
 
 interface CashPopup {
@@ -321,9 +354,17 @@ export function LiveOperationScreen({
   isPaused,
   speed,
   initialPath,
+  permanentUpgrades,
+  selectedCommanderId = 'solis',
+  debtPrincipal = 0,
+  loanLimit = ORBITAL_LOAN_DEFAULTS.maxLimit,
+  loanInterestRate = ORBITAL_LOAN_DEFAULTS.interestRate,
+  isShiftRevealActive = false,
+  showTutorial = false,
   onDispatchScanCar,
   onToggleSnap,
   onStartDrilling,
+  onStartReam,
   onRelocateDrillRig,
   onUpgradeDrillSpeed,
   onSetDispatchPolicy,
@@ -332,6 +373,9 @@ export function LiveOperationScreen({
   onUpgradeRover,
   onUpgradeDepot,
   onAddTestCredits,
+  onRequestLoan,
+  onDismissReveal,
+  onDismissTutorial,
   onTogglePause,
   onSetSpeed,
   onFinishRound,
@@ -374,7 +418,13 @@ export function LiveOperationScreen({
   const eastExchangeWorldX = vbWidth - WEST_EXCHANGE_WORLD_X;
 
   const [localBonusCredits, setLocalBonusCredits] = useState(0);
-  const effectiveCash = onAddTestCredits ? cash : cash + localBonusCredits;
+  const [localLoanAmount, setLocalLoanAmount] = useState(0);
+  const [localSpentCredits, setLocalSpentCredits] = useState(0);
+  const effectiveCash = Math.max(
+    0,
+    (onAddTestCredits ? cash : cash + localBonusCredits + localLoanAmount) -
+      (onStartReam ? 0 : localSpentCredits),
+  );
   const fallbackParcel = useMemo(() => generateCaldera7Parcels(42)[0], []);
   const activeParcel = parcel ?? fallbackParcel;
 
@@ -482,8 +532,13 @@ export function LiveOperationScreen({
 
   const [pathPoints, setPathPoints] = useState<Point[]>(defaultStart);
   const [hoverPoint, setHoverPoint] = useState<Point | null>(null);
+  const [rawHoverPoint, setRawHoverPoint] = useState<Point | null>(null);
   const [scanTargetMode, setScanTargetMode] = useState(false);
   const [moveRigMode, setMoveRigMode] = useState(false);
+  const [reamMode, setReamMode] = useState(false);
+  const [reamDraft, setReamDraft] = useState<ReamDraftState | null>(null);
+  const [loanModalOpen, setLoanModalOpen] = useState(false);
+  const [localTutorialDismissed, setLocalTutorialDismissed] = useState(false);
   const [stageToast, setStageToast] = useState<StageToast | null>(null);
 
   useEffect(() => {
@@ -511,14 +566,21 @@ export function LiveOperationScreen({
     ),
   );
 
-  // Smooth 60fps visual progress interpolation for drilling wells & rising lava between simulation ticks
+  // Smooth 60fps visual progress interpolation for drilling wells, reaming spans & rising lava between simulation ticks
   const smoothDrillRef = useRef<Record<string, { progress: number; updatedAt: number }>>({});
   const [visualProgressMap, setVisualProgressMap] = useState<Record<string, number>>({});
+  const smoothReamRef = useRef<Record<string, { progress: number; updatedAt: number }>>({});
+  const [visualReamMap, setVisualReamMap] = useState<Record<string, number>>({});
   const smoothLavaRef = useRef<Record<string, { progress: number; updatedAt: number }>>({});
   const [visualLavaMap, setVisualLavaMap] = useState<Record<string, number>>({});
 
   const drillingWells = useMemo(
     () => allWells.filter((w) => w.status === 'drilling'),
+    [allWells],
+  );
+
+  const reamingWells = useMemo(
+    () => allWells.filter((w) => w.status !== 'drilling' && Boolean(w.activeReam)),
     [allWells],
   );
 
@@ -543,6 +605,17 @@ export function LiveOperationScreen({
 
   useEffect(() => {
     const now = performance.now();
+    for (const well of reamingWells) {
+      const simProgress = well.activeReam?.progress01 ?? 0;
+      const prev = smoothReamRef.current[well.id];
+      if (!prev || Math.abs(simProgress - prev.progress) > 1e-4) {
+        smoothReamRef.current[well.id] = { progress: simProgress, updatedAt: now };
+      }
+    }
+  }, [reamingWells]);
+
+  useEffect(() => {
+    const now = performance.now();
     for (const well of lavaRisingWells) {
       const simFill = well.lavaFillProgress01 ?? 0;
       const prev = smoothLavaRef.current[well.id];
@@ -553,7 +626,10 @@ export function LiveOperationScreen({
   }, [lavaRisingWells]);
 
   useEffect(() => {
-    if ((drillingWells.length === 0 && lavaRisingWells.length === 0) || isPaused) {
+    if (
+      (drillingWells.length === 0 && reamingWells.length === 0 && lavaRisingWells.length === 0) ||
+      isPaused
+    ) {
       return undefined;
     }
 
@@ -574,6 +650,25 @@ export function LiveOperationScreen({
           }
         }
         setVisualProgressMap(nextDrill);
+      }
+
+      if (reamingWells.length > 0) {
+        const nextReam: Record<string, number> = {};
+        for (const well of reamingWells) {
+          const ream = well.activeReam;
+          if (!ream) continue;
+          const simProgress = ream.progress01 ?? 0;
+          const entry = smoothReamRef.current[well.id];
+          const duration = Math.max(0.5, ream.durationSeconds ?? 2);
+          if (!entry) {
+            nextReam[well.id] = simProgress;
+          } else {
+            const dtSec = Math.max(0, (now - entry.updatedAt) / 1000);
+            const maxLead = Math.min(1, entry.progress + (1.05 * speed) / duration);
+            nextReam[well.id] = Math.min(maxLead, entry.progress + (dtSec * speed) / duration);
+          }
+        }
+        setVisualReamMap(nextReam);
       }
 
       if (lavaRisingWells.length > 0) {
@@ -599,31 +694,38 @@ export function LiveOperationScreen({
     };
     rafId = window.requestAnimationFrame(tickVisual);
     return () => window.cancelAnimationFrame(rafId);
-  }, [drillingWells, lavaRisingWells, isPaused, speed]);
+  }, [drillingWells, reamingWells, lavaRisingWells, isPaused, speed]);
 
-  // Local drilling & lava-rise fallback timer when screen is rendered standalone without App session
+  // Local drilling, reaming & lava-rise fallback timer when screen is rendered standalone without App session
   useEffect(() => {
     if (isWellsControlled || isPaused) return undefined;
     const hasLocalWork = localWells.some(
       (w) =>
         w.status === 'drilling' ||
+        Boolean(w.activeReam) ||
         (w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1),
     );
     if (!hasLocalWork) return undefined;
 
     const timer = window.setInterval(() => {
       const dt = 0.25 * speed;
-      setLocalWells((prev) =>
-        prev.map((w) => {
-          if (w.status === 'drilling') {
-            return advanceWellDrilling(w, activeParcel, dt, effectiveDrillLevel);
+      setLocalWells((prev) => {
+        let completedAny = false;
+        const next = prev.map((w) => {
+          if (w.status === 'drilling' || w.activeReam) {
+            const advanced = advanceWellDrilling(w, activeParcel, dt, effectiveDrillLevel);
+            if (w.status === 'drilling' && advanced.status !== 'drilling') {
+              completedAny = true;
+            }
+            return advanced;
           }
           if (w.status === 'active' && (w.lavaFillProgress01 ?? 1) < 1) {
             return advanceWellLavaFill(w, dt, LAVA_RISE_DURATION_SECONDS);
           }
           return w;
-        }),
-      );
+        });
+        return completedAny ? propagateConnectedPipeNetwork(next) : next;
+      });
     }, 250);
     return () => window.clearInterval(timer);
   }, [isWellsControlled, isPaused, localWells, activeParcel, speed, effectiveDrillLevel]);
@@ -775,10 +877,21 @@ export function LiveOperationScreen({
       availableCash: effectiveCash,
       drillSpeedLevel: effectiveDrillLevel,
       drillUpgradeLevel,
+      plasmaCutterHead: permanentUpgrades?.plasmaCutterHead,
+      stasisAquiferSeal: permanentUpgrades?.stasisAquiferSeal,
       existingWells: allWells,
       parentWells: completedWells,
     }),
-    [effectiveSnap, effectiveCash, effectiveDrillLevel, drillUpgradeLevel, allWells, completedWells],
+    [
+      effectiveSnap,
+      effectiveCash,
+      effectiveDrillLevel,
+      drillUpgradeLevel,
+      permanentUpgrades?.plasmaCutterHead,
+      permanentUpgrades?.stasisAquiferSeal,
+      allWells,
+      completedWells,
+    ],
   );
 
   const resolvedPath = useMemo(
@@ -802,12 +915,123 @@ export function LiveOperationScreen({
     [pathPoints, activeParcel, drillOptions],
   );
 
-  // Branch snap target while hovering before plotting segment 2
+  const isAtSurfaceRigStart =
+    pathPoints.length === 0 || (pathPoints.length === 1 && pathPoints[0].y <= SURFACE_Y + 2);
+
+  // Exit ream mode cleanly if no completed wells are available
+  useEffect(() => {
+    if (completedWells.length === 0 && (reamMode || reamDraft)) {
+      setReamMode(false);
+      setReamDraft(null);
+    }
+  }, [completedWells.length, reamMode, reamDraft]);
+
+  const reamTargetWell = useMemo(
+    () =>
+      reamDraft
+        ? completedWells.find((w) => w.id === reamDraft.wellId && !w.activeReam) ?? null
+        : null,
+    [reamDraft, completedWells],
+  );
+
+  const reamEstimate = useMemo(() => {
+    if (!reamMode || !reamDraft || !reamTargetWell || reamDraft.end01 === null) {
+      return null;
+    }
+    return estimateReamSpan(activeParcel, reamTargetWell, reamDraft.start01, reamDraft.end01, {
+      drillSpeedLevel: effectiveDrillLevel,
+      drillUpgradeLevel,
+    });
+  }, [reamMode, reamDraft, reamTargetWell, activeParcel, effectiveDrillLevel, drillUpgradeLevel]);
+
+  const reamSpanFraction = reamEstimate
+    ? Math.abs(reamEstimate.end01 - reamEstimate.start01)
+    : 0;
+  const isReamSpanTooShort = Boolean(
+    reamEstimate && reamSpanFraction < MIN_REAM_SPAN_FRACTION,
+  );
+  const isReamAlreadyWidened = Boolean(
+    reamEstimate && !isReamSpanTooShort && reamEstimate.newSpanCoverage01 < 0.01,
+  );
+  const isReamUnaffordable = Boolean(reamEstimate && reamEstimate.cost > effectiveCash);
+  const canConfirmReam = Boolean(
+    reamMode &&
+      reamTargetWell &&
+      reamEstimate &&
+      !isReamSpanTooShort &&
+      !isReamAlreadyWidened &&
+      !isReamUnaffordable,
+  );
+
+  const reamHoverTarget = useMemo(() => {
+    if (!reamMode || !rawHoverPoint || reamDraft) return null;
+    return findReamTargetOnWells(rawHoverPoint, completedWells, { tolerance: 6 });
+  }, [reamMode, rawHoverPoint, reamDraft, completedWells]);
+
+  // Branch snap target while hovering before plotting segment 2 from the surface rig
   const branchHoverTarget: BranchSnapResult | null = useMemo(() => {
-    if (!hoverPoint || pathPoints.length > 1 || scanTargetMode || moveRigMode) return null;
-    if (hoverPoint.y <= SURFACE_Y + 2) return null;
-    return findBranchSnapTarget(hoverPoint, completedWells, DEFAULT_BRANCH_SNAP_TOLERANCE);
-  }, [hoverPoint, pathPoints.length, scanTargetMode, moveRigMode, completedWells]);
+    if (!rawHoverPoint || !isAtSurfaceRigStart || scanTargetMode || moveRigMode || reamMode) return null;
+    if (rawHoverPoint.y <= SURFACE_Y + 2) return null;
+    return findBranchSnapTarget(rawHoverPoint, completedWells, DEFAULT_BRANCH_SNAP_TOLERANCE);
+  }, [rawHoverPoint, isAtSurfaceRigStart, scanTargetMode, moveRigMode, reamMode, completedWells]);
+
+  // Pipe-to-pipe connection snap target while plotting from an existing start/branch point
+  const connectHoverTarget: BranchSnapResult | null = useMemo(() => {
+    if (
+      scanTargetMode ||
+      moveRigMode ||
+      reamMode ||
+      !rawHoverPoint ||
+      rawHoverPoint.y <= SURFACE_Y + 2 ||
+      pathPoints.length < 1 ||
+      branchHoverTarget
+    ) {
+      return null;
+    }
+    return findPipeConnectionTarget(rawHoverPoint, completedWells, {
+      tolerance: DEFAULT_BRANCH_SNAP_TOLERANCE,
+      excludePoint: pathPoints[0],
+      minDistanceFromExclude: DEFAULT_MIN_TOTAL_LENGTH,
+      preferDifferentFromWellId: validation.parentWellId,
+    });
+  }, [
+    scanTargetMode,
+    moveRigMode,
+    reamMode,
+    rawHoverPoint,
+    pathPoints,
+    branchHoverTarget,
+    completedWells,
+    validation.parentWellId,
+  ]);
+
+  const connectedSubmergedWellIds = useMemo(() => {
+    const submergedIds = new Set<string>();
+    const components = getConnectedWellComponents(allWells);
+    for (const component of components) {
+      const hasMatchedReservoirs = component.some((w) =>
+        (w.tappedReservoirIds ?? []).some((id) =>
+          activeParcel.reservoirs.some((res) => res.id === id),
+        ),
+      );
+      const componentSubmerged = component.some((w) => {
+        if (w.status !== 'active') return false;
+        const matchedReservoirs = (w.tappedReservoirIds ?? [])
+          .map((id) => activeParcel.reservoirs.find((res) => res.id === id))
+          .filter((res): res is NonNullable<typeof res> => Boolean(res));
+        if (matchedReservoirs.length > 0) {
+          return matchedReservoirs.some((res) => isPipeWithinLavaBubble(w.path, res));
+        }
+        return !hasMatchedReservoirs;
+      });
+      if (componentSubmerged) {
+        for (const w of component) {
+          submergedIds.add(w.id);
+        }
+      }
+    }
+    return submergedIds;
+  }, [allWells, activeParcel.reservoirs]);
 
   const isBranchedStart = useMemo(() => {
     if (pathPoints.length === 0) return false;
@@ -838,34 +1062,13 @@ export function LiveOperationScreen({
       if (fault.revealed) faultIds.add(fault.id);
     }
 
-    return { reservoirIds, mineralIds, aquiferIds, faultIds };
-  }, [allWells, activeParcel, discoveredReservoirIds]);
-
-  const hasPipeAboveLava = useMemo(() => {
-    const activeNonDrillingWells = allWells.filter((w) => w.status === 'active');
-    if (activeNonDrillingWells.length === 0) return false;
-
-    const reservoirMap = new Map(activeParcel.reservoirs.map((res) => [res.id, res]));
-    let anyUnsubmergedWithHeat = false;
-    let anySubmerged = false;
-
-    for (const well of activeNonDrillingWells) {
-      const matched = (well.tappedReservoirIds ?? [])
-        .map((id) => reservoirMap.get(id))
-        .filter((res): res is NonNullable<typeof res> => Boolean(res));
-      if (matched.length === 0) {
-        anySubmerged = true;
-        continue;
-      }
-      if (matched.some((res) => isPipeWithinLavaBubble(well.path, res))) {
-        anySubmerged = true;
-      } else if (matched.some((res) => res.remainingHeat > 0)) {
-        anyUnsubmergedWithHeat = true;
-      }
+    if (isShiftRevealActive) {
+      for (const res of activeParcel.reservoirs) reservoirIds.add(res.id);
+      for (const m of activeParcel.minerals ?? []) mineralIds.add(m.id);
     }
 
-    return anyUnsubmergedWithHeat && !anySubmerged;
-  }, [allWells, activeParcel.reservoirs]);
+    return { reservoirIds, mineralIds, aquiferIds, faultIds };
+  }, [allWells, activeParcel, discoveredReservoirIds, isShiftRevealActive]);
 
   const visibleEchoPings = useMemo<EchoPing[]>(() => {
     const byTarget = new Map<string, EchoPing>();
@@ -946,6 +1149,8 @@ export function LiveOperationScreen({
     const clampedX = Math.round(Math.max(4, Math.min(96, targetX)) * 10) / 10;
     setScanTargetMode(false);
     setMoveRigMode(false);
+    setReamMode(false);
+    setReamDraft(null);
     if (onDispatchScanCar) {
       onDispatchScanCar(clampedX);
     }
@@ -958,11 +1163,16 @@ export function LiveOperationScreen({
     });
   };
 
-  const rigRelocateCost = SIMULATION_DEFAULTS.rigRelocateCost;
+  const rigRelocateCost =
+    selectedCommanderId === 'kel'
+      ? Math.round(SIMULATION_DEFAULTS.rigRelocateCost * 0.8)
+      : SIMULATION_DEFAULTS.rigRelocateCost;
 
   const handleRelocateRigAt = (targetX: number) => {
     const clampedX = Math.round(Math.max(12, Math.min(88, targetX)));
     setMoveRigMode(false);
+    setReamMode(false);
+    setReamDraft(null);
     if (Math.abs(clampedX - lockedRigX) < 1) {
       setStageToast({
         id: `rig-same-${Date.now()}`,
@@ -998,7 +1208,17 @@ export function LiveOperationScreen({
     });
   };
 
-  // SVG Pointer Handlers (Drilling + Branching + Scan Car Surface Click + Rig Relocation)
+  const findConnectTargetAt = (point: Point): BranchSnapResult | null =>
+    point.y > SURFACE_Y + 2
+      ? findPipeConnectionTarget(point, completedWells, {
+          tolerance: DEFAULT_BRANCH_SNAP_TOLERANCE,
+          excludePoint: pathPoints[0],
+          minDistanceFromExclude: DEFAULT_MIN_TOTAL_LENGTH,
+          preferDifferentFromWellId: validation.parentWellId,
+        })
+      : null;
+
+  // SVG Pointer Handlers (Drilling + Branching + Pipe Widening + Scan Car Surface Click + Rig Relocation)
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     const svg = svgRef.current;
     if (!svg) return;
@@ -1020,8 +1240,74 @@ export function LiveOperationScreen({
       // Ignore in test environments
     }
 
+    if (reamMode) {
+      setRawHoverPoint(raw);
+      setHoverPoint(getProcessedPlotPoint(raw));
+
+      if (!reamDraft) {
+        const hitA = findReamTargetOnWells(raw, completedWells, { tolerance: 6 });
+        if (!hitA) {
+          setStageToast({
+            id: `ream-miss-${Date.now()}`,
+            tone: 'scan',
+            text: isDe
+              ? 'Tippe auf ein fertiges Bohrloch, um Punkt A zum Aufweiten zu setzen.'
+              : 'Tap on a completed borehole to lock Point A for widening.',
+          });
+          return;
+        }
+        setReamDraft({
+          wellId: hitA.well.id,
+          startPoint: hitA.point,
+          start01: hitA.fraction01,
+          endPoint: null,
+          end01: null,
+        });
+        dragRef.current = {
+          pointerId: e.pointerId,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          isDragging: false,
+          startedAsBranch: false,
+        };
+        return;
+      }
+
+      const hitB = findReamTargetOnWells(raw, completedWells, {
+        wellId: reamDraft.wellId,
+        tolerance: 16,
+      });
+      if (!hitB) {
+        setStageToast({
+          id: `ream-same-well-${Date.now()}`,
+          tone: 'warning',
+          text: isDe
+            ? 'Punkt B muss auf demselben Bohrloch liegen (oder „Leeren“ zum Neu-Wählen).'
+            : 'Select Point B on the same borehole (or Clear to pick another pipe).',
+        });
+        return;
+      }
+      setReamDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              endPoint: hitB.point,
+              end01: hitB.fraction01,
+            }
+          : prev,
+      );
+      dragRef.current = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        isDragging: false,
+        startedAsBranch: false,
+      };
+      return;
+    }
+
     let startedAsBranch = false;
-    if (pathPoints.length <= 1 && raw.y > SURFACE_Y + 2) {
+    if (isAtSurfaceRigStart && raw.y > SURFACE_Y + 2) {
       const branchTarget = findBranchSnapTarget(
         raw,
         completedWells,
@@ -1041,6 +1327,7 @@ export function LiveOperationScreen({
       startedAsBranch,
     };
 
+    setRawHoverPoint(raw);
     setHoverPoint(getProcessedPlotPoint(raw));
   };
 
@@ -1050,6 +1337,7 @@ export function LiveOperationScreen({
 
     const raw = clientToSimPoint(svg, e.clientX, e.clientY, vbWidth);
     const processed = getProcessedPlotPoint(raw);
+    setRawHoverPoint(raw);
     setHoverPoint(processed);
 
     const drag = dragRef.current;
@@ -1059,8 +1347,29 @@ export function LiveOperationScreen({
       e.clientX - drag.startClientX,
       e.clientY - drag.startClientY,
     );
-    if (!drag.isDragging && screenDist > 8) {
+    if (!drag.isDragging && screenDist > 6) {
       drag.isDragging = true;
+    }
+
+    if (reamMode) {
+      if (drag.isDragging && reamDraft) {
+        const proj = findReamTargetOnWells(raw, completedWells, {
+          wellId: reamDraft.wellId,
+          tolerance: Infinity,
+        });
+        if (proj) {
+          setReamDraft((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  endPoint: proj.point,
+                  end01: proj.fraction01,
+                }
+              : prev,
+          );
+        }
+      }
+      return;
     }
 
     if (drag.isDragging) {
@@ -1107,6 +1416,36 @@ export function LiveOperationScreen({
     const raw = clientToSimPoint(svg, e.clientX, e.clientY, vbWidth);
     const processed = getProcessedPlotPoint(raw);
 
+    if (reamMode) {
+      if (!reamDraft) return;
+      if (drag.isDragging) {
+        const proj = findReamTargetOnWells(raw, completedWells, {
+          wellId: reamDraft.wellId,
+          tolerance: Infinity,
+        });
+        if (proj) {
+          setReamDraft((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  endPoint: proj.point,
+                  end01: proj.fraction01,
+                }
+              : prev,
+          );
+        }
+      } else if (reamDraft.endPoint === null) {
+        setStageToast({
+          id: `ream-point-a-${Date.now()}`,
+          tone: 'scan',
+          text: isDe
+            ? 'Punkt A gesetzt — tippe oder ziehe entlang desselben Rohrs bis Punkt B.'
+            : 'Point A locked — tap or drag along the same pipe to set Point B.',
+        });
+      }
+      return;
+    }
+
     if (!drag.isDragging) {
       // Drill starting point is locked to a single surface spot; do not move it for free on surface click
       if (raw.y <= SURFACE_Y + 2 && pathPoints.length <= 1) {
@@ -1125,29 +1464,35 @@ export function LiveOperationScreen({
         setStageToast({
           id: `branch-lock-${Date.now()}`,
           tone: 'scan',
-          text: 'Branched off borehole! Tap or drag deeper to extend.',
+          text: isDe
+            ? 'Abzweig am Bohrloch gesetzt! Tippe oder ziehe weiter (oder zu einem anderen Rohr zum Verbinden).'
+            : 'Branched off borehole! Tap or drag deeper to extend, or connect to another pipe.',
         });
         return;
       }
-
-      setPathPoints((prev) =>
-        addWaypoint(prev, processed, {
-          snapEnabled: effectiveSnap,
-          parcel: activeParcel,
-          maxWaypoints: SIMULATION_DEFAULTS.maxWaypointsPerWell,
-        }),
-      );
-    } else {
-      setPathPoints((prev) => {
-        const last = prev[prev.length - 1];
-        if (!last || segmentDistance(last, processed) < 2) return prev;
-        return addWaypoint(prev, processed, {
-          snapEnabled: effectiveSnap,
-          parcel: activeParcel,
-          maxWaypoints: SIMULATION_DEFAULTS.maxWaypointsPerWell,
-        });
-      });
     }
+
+    const connectTarget = findConnectTargetAt(raw);
+    const targetPoint = connectTarget ? connectTarget.branchFromPoint : processed;
+    const waypointOptions = {
+      snapEnabled: !connectTarget && effectiveSnap,
+      parcel: activeParcel,
+      maxWaypoints: SIMULATION_DEFAULTS.maxWaypointsPerWell,
+    };
+
+    setPathPoints((prev) => {
+      const last = prev[prev.length - 1];
+      if (drag.isDragging) {
+        if (connectTarget) {
+          if (last && prev.length >= 2 && segmentDistance(last, targetPoint) <= 2) {
+            return [...prev.slice(0, -1), { ...targetPoint }];
+          }
+        } else if (!last || segmentDistance(last, targetPoint) < 2) {
+          return prev;
+        }
+      }
+      return addWaypoint(prev, targetPoint, waypointOptions);
+    });
   };
 
   const handleSelectSurfacePad = (padX: number) => {
@@ -1157,6 +1502,9 @@ export function LiveOperationScreen({
     }
     if (moveRigMode) {
       handleRelocateRigAt(padX);
+      return;
+    }
+    if (reamMode) {
       return;
     }
     if (Math.abs(padX - lockedRigX) < 1) {
@@ -1174,9 +1522,64 @@ export function LiveOperationScreen({
     });
   };
 
-  const handleUndo = () => setPathPoints((prev) => undoWaypoint(prev));
+  const handleUndo = () => {
+    if (reamMode && reamDraft) {
+      if (reamDraft.endPoint !== null) {
+        setReamDraft((prev) =>
+          prev ? { ...prev, endPoint: null, end01: null } : null,
+        );
+      } else {
+        setReamDraft(null);
+      }
+      return;
+    }
+    setPathPoints((prev) => undoWaypoint(prev));
+  };
+
   const handleClear = () => {
+    if (reamMode) {
+      setReamDraft(null);
+      return;
+    }
     setPathPoints(clearWaypoints({ x: lockedRigX, y: SURFACE_Y }));
+  };
+
+  const handleConfirmReam = () => {
+    if (!canConfirmReam || !reamTargetWell || !reamEstimate) return;
+    if (onStartReam) {
+      onStartReam(reamTargetWell.id, reamEstimate.start01, reamEstimate.end01);
+    } else {
+      const result = startWellReamJob(
+        reamTargetWell,
+        activeParcel,
+        reamEstimate.start01,
+        reamEstimate.end01,
+        {
+          drillSpeedLevel: effectiveDrillLevel,
+          drillUpgradeLevel,
+        },
+      );
+      if ('error' in result) {
+        setStageToast({
+          id: `ream-err-${Date.now()}`,
+          tone: 'warning',
+          text: result.error,
+        });
+        return;
+      }
+      setLocalWells((prev) =>
+        prev.map((w) => (w.id === reamTargetWell.id ? result.well : w)),
+      );
+      setLocalSpentCredits((prev) => prev + result.cost);
+    }
+    setStageToast({
+      id: `ream-started-${Date.now()}`,
+      tone: 'positive',
+      text: isDe
+        ? `🔩 Rohr aufweiten auf ${reamTargetWell.name} gestartet (−€${reamEstimate.cost}, ×${reamEstimate.projectedMultiplier.toFixed(2)} Durchfluss)`
+        : `🔩 Widening ${reamTargetWell.name} (−€${reamEstimate.cost}, ×${reamEstimate.projectedMultiplier.toFixed(2)} flow)`,
+    });
+    setReamDraft(null);
   };
 
   const canConfirmDrill =
@@ -1201,7 +1604,10 @@ export function LiveOperationScreen({
           snapToLayer: false,
         },
       );
-      setLocalWells((prev) => [...prev, liveWell]);
+      setLocalWells((prev) => {
+        const next = [...prev, liveWell];
+        return liveWell.status !== 'drilling' ? propagateConnectedPipeNetwork(next) : next;
+      });
       if (!liveWell.parentWellId && resolvedPath[0]) {
         setLocalRigX(resolvedPath[0].x);
       }
@@ -1226,6 +1632,71 @@ export function LiveOperationScreen({
         : 'Testing grant: +€1,000 credits added.',
     });
   };
+
+  const handleBorrowLoan = (amount: number) => {
+    if (debtPrincipal + amount > loanLimit) return;
+    if (onRequestLoan) {
+      onRequestLoan(amount);
+    } else {
+      setLocalLoanAmount((prev) => prev + amount);
+    }
+    setStageToast({
+      id: `loan-${Date.now()}`,
+      tone: 'scan',
+      text: isDe
+        ? `Orbital-Kredit +€${amount} erhalten (+${Math.round(loanInterestRate * 100)}% Zinsen am Schichtende).`
+        : `Orbital Credit +€${amount} credited (+${Math.round(loanInterestRate * 100)}% interest at settlement).`,
+    });
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === ' ') {
+        e.preventDefault();
+        onTogglePause();
+      } else if (e.key === '1') {
+        onSetSpeed(1);
+      } else if (e.key === '2') {
+        onSetSpeed(2);
+      } else if (e.key === '3') {
+        onSetSpeed(3);
+      } else if (e.key === 'q' || e.key === 'Q') {
+        if (canUseScanCar) {
+          setMoveRigMode(false);
+          setReamMode(false);
+          setReamDraft(null);
+          setScanTargetMode((prev) => !prev);
+        }
+      } else if (e.key === 'm' || e.key === 'M') {
+        if (effectiveCash >= rigRelocateCost) {
+          setScanTargetMode(false);
+          setReamMode(false);
+          setReamDraft(null);
+          setMoveRigMode((prev) => !prev);
+        }
+      } else if (e.key === 't' || e.key === 'T') {
+        if (canAffordBuyRover) {
+          onBuyRover?.();
+        }
+      } else if (e.key === 'z' || e.key === 'Z') {
+        handleUndo();
+      } else if (e.key === 'f' || e.key === 'F') {
+        setLoanModalOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   // Economy, Upgrades & Market Metrics
   const currentDrillTier = getDrillSpeedTier(effectiveDrillLevel);
@@ -1324,6 +1795,8 @@ export function LiveOperationScreen({
 
   const westHub = activePlant.markets.west;
   const eastHub = activePlant.markets.east;
+  const bothMarketsFalling =
+    westHub.priceTrend === 'falling' && eastHub.priceTrend === 'falling';
   const autoTargetSide = selectTargetMarketSide(activePlant.markets, activePlant.dispatchPolicy);
 
   const roundTimeRemaining =
@@ -1606,6 +2079,8 @@ export function LiveOperationScreen({
               disabled={!canUseScanCar}
               onClick={() => {
                 setMoveRigMode(false);
+                setReamMode(false);
+                setReamDraft(null);
                 setScanTargetMode((prev) => !prev);
               }}
               title={
@@ -1650,6 +2125,8 @@ export function LiveOperationScreen({
               disabled={effectiveCash < rigRelocateCost}
               onClick={() => {
                 setScanTargetMode(false);
+                setReamMode(false);
+                setReamDraft(null);
                 setMoveRigMode((prev) => !prev);
               }}
               title={
@@ -1659,6 +2136,28 @@ export function LiveOperationScreen({
               }
             >
               {isDe ? `🏗️ Bohrpunkt (€${rigRelocateCost})` : `🏗️ Move Rig (€${rigRelocateCost})`}
+            </button>
+            <button
+              type="button"
+              className={`tf-dock-pill tf-dock-pill--ream ${reamMode ? 'is-active' : ''}`}
+              disabled={completedWells.length === 0}
+              aria-pressed={reamMode}
+              onClick={() => {
+                setScanTargetMode(false);
+                setMoveRigMode(false);
+                setReamMode((prev) => {
+                  const next = !prev;
+                  if (!next) setReamDraft(null);
+                  return next;
+                });
+              }}
+              title={
+                isDe
+                  ? `Punkt-zu-Punkt Rohr aufweiten (bis ×${WIDE_PIPE_MAX_FLOW_MULTIPLIER.toFixed(2)} Durchfluss)`
+                  : `Widen an existing pipe section point-to-point (up to ×${WIDE_PIPE_MAX_FLOW_MULTIPLIER.toFixed(2)} flow)`
+              }
+            >
+              {isDe ? '🔩 Rohr aufweiten' : '🔩 Widen Pipe'}
             </button>
             <button
               type="button"
@@ -1672,7 +2171,7 @@ export function LiveOperationScreen({
               type="button"
               className="tf-dock-pill tf-dock-pill--quiet"
               onClick={handleUndo}
-              disabled={pathPoints.length <= 1}
+              disabled={reamMode ? !reamDraft : pathPoints.length <= 1}
             >
               {isDe ? 'Zurück' : 'Undo'}
             </button>
@@ -1680,18 +2179,35 @@ export function LiveOperationScreen({
               type="button"
               className="tf-dock-pill tf-dock-pill--quiet"
               onClick={handleClear}
-              disabled={pathPoints.length <= 1}
+              disabled={reamMode ? !reamDraft : pathPoints.length <= 1}
             >
               {isDe ? 'Leeren' : 'Clear'}
             </button>
-            <button
-              type="button"
-              className="tf-dock-pill tf-dock-pill--drill"
-              onClick={handleConfirmDrill}
-              disabled={!canConfirmDrill}
-            >
-              {isDe ? 'Bohren' : 'Drill'} (€{estimate.cost})
-            </button>
+            {reamMode ? (
+              <button
+                type="button"
+                className="tf-dock-pill tf-dock-pill--drill"
+                onClick={handleConfirmReam}
+                disabled={!canConfirmReam}
+              >
+                {reamEstimate
+                  ? isDe
+                    ? `🔩 Aufweiten (€${reamEstimate.cost})`
+                    : `🔩 Widen (€${reamEstimate.cost})`
+                  : isDe
+                    ? '🔩 Aufweiten'
+                    : '🔩 Widen'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="tf-dock-pill tf-dock-pill--drill"
+                onClick={handleConfirmDrill}
+                disabled={!canConfirmDrill}
+              >
+                {isDe ? 'Bohren' : 'Drill'} (€{estimate.cost})
+              </button>
+            )}
             <button
               type="button"
               className="tf-dock-pill tf-dock-pill--upgrade"
@@ -1729,13 +2245,39 @@ export function LiveOperationScreen({
                   type="button"
                   className={`tf-dispatch-btn ${
                     opt.id === 'hold' ? 'is-hold' : ''
+                  } ${
+                    opt.id === 'hold' && bothMarketsFalling && activePlant.dispatchPolicy !== 'hold'
+                      ? 'is-recommended'
+                      : ''
                   } ${activePlant.dispatchPolicy === opt.id ? 'is-active' : ''}`}
+                  title={
+                    opt.id === 'hold'
+                      ? isDe
+                        ? 'Depot / Stopp: Lava im Depot puffern, wenn die Börsenpreise fallen'
+                        : 'Depot / Hold: store lava in Depot when market prices dip'
+                      : undefined
+                  }
                   onClick={() => onSetDispatchPolicy?.(opt.id)}
                 >
                   {opt.label}
                 </button>
               ))}
             </div>
+            {bothMarketsFalling && (
+              <span
+                className="tf-markets-falling-hint"
+                role="status"
+                title={
+                  isDe
+                    ? 'Beide Strombörsen fallen gleichzeitig — nutze Stopp/Depot, um Lava zu puffern'
+                    : 'Both West & East prices are dipping — use Hold to park lava in Depot'
+                }
+              >
+                {isDe
+                  ? '📉 Beide Börsen fallen — Lava im Depot puffern'
+                  : '📉 Both markets falling — park lava in Depot (Hold)'}
+              </span>
+            )}
             <span
               className="tf-depot-fallback-badge"
               title={
@@ -1799,6 +2341,18 @@ export function LiveOperationScreen({
             </span>
             <button
               type="button"
+              className="tf-dock-pill tf-dock-pill--quiet"
+              onClick={() => setLoanModalOpen(true)}
+              title={
+                isDe
+                  ? 'Orbital-Kreditterminal (F)'
+                  : 'Orbital Credit Terminal (F)'
+              }
+            >
+              💳 {isDe ? 'Kredit' : 'Loan'}
+            </button>
+            <button
+              type="button"
               className="tf-dock-pill tf-dock-pill--test-credits"
               onClick={handleAddTestCredits}
               title={
@@ -1826,6 +2380,33 @@ export function LiveOperationScreen({
       <div className="tf-stage tf-live-world-stage" ref={stageRef}>
         {/* Floating Status / Mode Banners */}
         <div className="tf-world-hud-top">
+          {isShiftRevealActive && (
+            <div className="tf-shift-reveal-banner" role="status">
+              <span>
+                {isDe
+                  ? '🛰 Schichtende Lidar-Aufklärung: Alle verbliebenen Lava- & Diamantvorkommen enthüllt!'
+                  : '🛰 End-of-Shift Subsurface Lidar Reveal: All untouched magma pockets & diamonds exposed!'}
+              </span>
+              <button
+                type="button"
+                className="tf-dock-pill tf-dock-pill--finish"
+                onClick={() => (onDismissReveal ? onDismissReveal() : onFinishRound())}
+              >
+                {isDe ? 'Zum Schichtbericht ▶' : 'Open Shift Report ▶'}
+              </button>
+            </div>
+          )}
+
+          {!isShiftRevealActive && roundTimeRemaining > 0 && roundTimeRemaining <= 60 && (
+            <div className="tf-world-banner tf-world-banner--warning" role="status">
+              <span>
+                {isDe
+                  ? `⏱ Letzte ${Math.ceil(roundTimeRemaining)}s der Schicht — bestehende Lava jetzt verkaufen!`
+                  : `⏱ Final ${Math.ceil(roundTimeRemaining)}s extraction window — cash in stored lava now!`}
+              </span>
+            </div>
+          )}
+
           {scanTargetMode && (
             <div className="tf-world-banner tf-world-banner--scan" role="status">
               <span>
@@ -1862,7 +2443,38 @@ export function LiveOperationScreen({
             </div>
           )}
 
-          {!scanTargetMode && !moveRigMode && isDepleted && (
+          {reamMode && !scanTargetMode && !moveRigMode && (
+            <div className="tf-world-banner tf-world-banner--scan" role="status">
+              <span>
+                {!reamDraft
+                  ? isDe
+                    ? '🔩 Rohr aufweiten: Tippe auf Punkt A eines fertigen Bohrlochs.'
+                    : '🔩 Widen Pipe: Tap Point A on any completed borehole.'
+                  : reamDraft.endPoint === null
+                    ? isDe
+                      ? '🔩 Punkt A gesetzt — tippe oder ziehe entlang desselben Rohrs zu Punkt B.'
+                      : '🔩 Point A locked — tap or drag along the same pipe to set Point B.'
+                    : reamEstimate
+                      ? isDe
+                        ? `🔩 Abschnitt bereit: €${reamEstimate.cost} · ×${reamEstimate.projectedMultiplier.toFixed(2)} Durchfluss — „Aufweiten“ klicken!`
+                        : `🔩 Span ready: €${reamEstimate.cost} · ×${reamEstimate.projectedMultiplier.toFixed(2)} flow — click Widen!`
+                      : ''}
+              </span>
+              <button
+                type="button"
+                className="tf-world-banner-close"
+                onClick={() => {
+                  setReamMode(false);
+                  setReamDraft(null);
+                }}
+                aria-label="Cancel pipe widening mode"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {!scanTargetMode && !moveRigMode && !reamMode && isDepleted && (
             <div className="tf-world-banner tf-world-banner--danger" role="status">
               <span>
                 {isDe
@@ -1872,7 +2484,7 @@ export function LiveOperationScreen({
             </div>
           )}
 
-          {!scanTargetMode && !moveRigMode && !isDepleted && isLavaFlooding && (
+          {!scanTargetMode && !moveRigMode && !reamMode && !isDepleted && isLavaFlooding && (
             <div className="tf-world-banner tf-world-banner--danger" role="status">
               <span>
                 {isDe
@@ -1882,7 +2494,7 @@ export function LiveOperationScreen({
             </div>
           )}
 
-          {!scanTargetMode && !moveRigMode && !isDepleted && !isLavaFlooding && floodTimerSec > 0.05 && (
+          {!scanTargetMode && !moveRigMode && !reamMode && !isDepleted && !isLavaFlooding && floodTimerSec > 0.05 && (
             <div className="tf-world-banner tf-world-banner--warning" role="status">
               <span>
                 {isDe
@@ -1892,22 +2504,7 @@ export function LiveOperationScreen({
             </div>
           )}
 
-          {!scanTargetMode &&
-            !moveRigMode &&
-            !isDepleted &&
-            !isLavaFlooding &&
-            floodTimerSec <= 0.05 &&
-            hasPipeAboveLava && (
-              <div className="tf-world-banner tf-world-banner--warning" role="status">
-                <span>
-                  {isDe
-                    ? '⬆ Rohr über dem Lava-Pegel — tiefer in die Lavablase bohren oder abzweigen!'
-                    : '⬆ Pipe above lava level — branch or drill deeper into the lava bubble!'}
-                </span>
-              </div>
-            )}
-
-          {!scanTargetMode && !moveRigMode && !isDepleted && !isLavaFlooding && floodTimerSec <= 0.05 && stageToast && (
+          {!scanTargetMode && !moveRigMode && !reamMode && !isDepleted && !isLavaFlooding && floodTimerSec <= 0.05 && stageToast && (
             <div
               className={`tf-world-banner tf-world-banner--${stageToast.tone}`}
               role="status"
@@ -1926,23 +2523,67 @@ export function LiveOperationScreen({
         </div>
 
         {/* Bottom-Left Live Plot Telemetry Pill */}
-        {resolvedPath.length >= 2 && (
+        {reamMode && reamDraft ? (
           <div
             className={`tf-world-plot-pill ${
-              plotError ? 'is-error' : plotWarning ? 'is-warning' : 'is-valid'
+              isReamSpanTooShort || isReamAlreadyWidened || isReamUnaffordable
+                ? 'is-error'
+                : canConfirmReam
+                  ? 'is-valid'
+                  : 'is-warning'
             }`}
             role="status"
           >
-            {plotError ? (
-              <span>⛔ {plotError}</span>
+            {!reamEstimate ? (
+              <span>
+                {isDe
+                  ? '🔩 Punkt A gesetzt — Punkt B auf demselben Rohr wählen'
+                  : '🔩 Point A locked — pick Point B on same pipe'}
+              </span>
+            ) : isReamSpanTooShort ? (
+              <span>
+                {isDe
+                  ? '⛔ Abschnitt zu kurz — wähle einen längeren Rohrabschnitt'
+                  : '⛔ Section too short — drag a longer span'}
+              </span>
+            ) : isReamAlreadyWidened ? (
+              <span>
+                {isDe
+                  ? '⛔ Abschnitt bereits vollständig aufgeweitet'
+                  : '⛔ Section already widened'}
+              </span>
+            ) : isReamUnaffordable ? (
+              <span>
+                {isDe
+                  ? `⛔ Nicht genug Guthaben (€${reamEstimate.cost} > €${Math.round(effectiveCash)})`
+                  : `⛔ Insufficient cash (€${reamEstimate.cost} > €${Math.round(effectiveCash)})`}
+              </span>
             ) : (
               <span>
-                {isBranchedStart ? '🌿 Branch' : '🔩 Borehole'} · {estimate.maxDepthMeters}m ·{' '}
-                <strong>${estimate.cost}</strong>
-                {plotWarning ? ` · ⚠ ${plotWarning}` : ''}
+                {isDe ? '🔩 Aufweiten' : '🔩 Widen'} · €{reamEstimate.cost} ·{' '}
+                <strong>×{reamEstimate.projectedMultiplier.toFixed(2)}</strong>
               </span>
             )}
           </div>
+        ) : (
+          resolvedPath.length >= 2 && (
+            <div
+              className={`tf-world-plot-pill ${
+                plotError ? 'is-error' : plotWarning ? 'is-warning' : 'is-valid'
+              }`}
+              role="status"
+            >
+              {plotError ? (
+                <span>⛔ {plotError}</span>
+              ) : (
+                <span>
+                  {isBranchedStart ? '🌿 Branch' : '🔩 Borehole'} · {estimate.maxDepthMeters}m ·{' '}
+                  <strong>${estimate.cost}</strong>
+                  {plotWarning ? ` · ⚠ ${plotWarning}` : ''}
+                </span>
+              )}
+            </div>
+          )
         )}
 
         {/* Bottom-Right Subtle Live Summary Strip */}
@@ -1962,12 +2603,17 @@ export function LiveOperationScreen({
           ref={svgRef}
           viewBox={`${VB_X} ${VB_Y} ${vbWidth} ${VB_H}`}
           preserveAspectRatio="xMidYMid meet"
-          className={`tf-stage-svg tf-live-world-svg ${scanTargetMode || moveRigMode ? 'is-scan-mode' : ''}`}
+          className={`tf-stage-svg tf-live-world-svg ${
+            scanTargetMode || moveRigMode ? 'is-scan-mode' : reamMode ? 'is-ream-mode' : ''
+          }`}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
-          onPointerLeave={() => setHoverPoint(null)}
+          onPointerLeave={() => {
+            setHoverPoint(null);
+            setRawHoverPoint(null);
+          }}
           xmlns="http://www.w3.org/2000/svg"
           role="img"
           aria-label="Unified 2D geothermal surface and subterranean operations map"
@@ -2054,6 +2700,70 @@ export function LiveOperationScreen({
                 opacity="0.16"
               />
             </pattern>
+
+            <mask
+              id="liveGroundFogMask"
+              maskUnits="userSpaceOnUse"
+              x="0"
+              y={WORLD_SURFACE_Y}
+              width={vbWidth}
+              height={VB_H - WORLD_SURFACE_Y}
+            >
+              <rect
+                x="0"
+                y={WORLD_SURFACE_Y}
+                width={vbWidth}
+                height={VB_H - WORLD_SURFACE_Y}
+                fill="#ffffff"
+              />
+              {allWells
+                .filter((well) => well.status !== 'planned' && well.path.length > 0)
+                .map((well) => {
+                  const isDrilling = well.status === 'drilling';
+                  const progress = isDrilling
+                    ? visualProgressMap[well.id] ?? well.drillProgress01 ?? 0
+                    : 1;
+                  const head = isDrilling
+                    ? getDrillHeadStateAtProgress(well.path, activeParcel, progress)
+                    : null;
+                  const exploredSimPoints = head ? head.completedPoints : well.path;
+                  if (exploredSimPoints.length === 0) return null;
+
+                  const exploredWorldPts = exploredSimPoints
+                    .map((pt) => {
+                      const wp = simPointToWorld(pt, vbWidth);
+                      return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                    })
+                    .join(' ');
+                  const endSimPoint = head
+                    ? head.position
+                    : exploredSimPoints[exploredSimPoints.length - 1];
+                  const endWorld = simPointToWorld(endSimPoint, vbWidth);
+
+                  return (
+                    <g key={`fog-cutout-${well.id}`}>
+                      <polyline
+                        points={exploredWorldPts}
+                        fill="none"
+                        stroke="#404040"
+                        strokeWidth={20}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <circle cx={endWorld.x} cy={endWorld.y} r={15} fill="#404040" />
+                      <polyline
+                        points={exploredWorldPts}
+                        fill="none"
+                        stroke="#000000"
+                        strokeWidth={15}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <circle cx={endWorld.x} cy={endWorld.y} r={11} fill="#000000" />
+                    </g>
+                  );
+                })}
+            </mask>
 
             <filter id="liveThermalBloom" x="-30%" y="-30%" width="160%" height="160%">
               <feGaussianBlur stdDeviation="1.6" result="blur" />
@@ -2239,6 +2949,51 @@ export function LiveOperationScreen({
               opacity="0.45"
             />
 
+            {/* Snap-to-layer Guides (under fog until explored or revealed) */}
+            {effectiveSnap &&
+              snapBoundaries.map((boundary) => {
+                const wy = simYToWorldY(boundary);
+                return (
+                  <line
+                    key={`snap-guide-${boundary}`}
+                    x1="0"
+                    y1={wy}
+                    x2={vbWidth}
+                    y2={wy}
+                    stroke="#38bdf8"
+                    strokeWidth="0.32"
+                    strokeDasharray="1.8 1.5"
+                    opacity="0.55"
+                  />
+                );
+              })}
+
+            {/* Ground Fog of War (hides unexplored strata & hardness until drilled; lifted on Shift-End Lidar Reveal) */}
+            {!isShiftRevealActive && (
+              <g
+                className="tf-ground-fog-of-war"
+                mask="url(#liveGroundFogMask)"
+                pointerEvents="none"
+              >
+                <rect
+                  x="0"
+                  y={WORLD_SURFACE_Y}
+                  width={vbWidth}
+                  height={VB_H - WORLD_SURFACE_Y}
+                  fill="#070f1d"
+                  opacity="0.97"
+                />
+                <rect
+                  x="0"
+                  y={WORLD_SURFACE_Y}
+                  width={vbWidth}
+                  height={VB_H - WORLD_SURFACE_Y}
+                  fill="url(#liveFogGrid)"
+                  opacity="0.85"
+                />
+              </g>
+            )}
+
             {/* Depth Axis Ticks & Labels along left parcel boundary (clear of West Exchange Wheel) */}
             {depthTicks.map((meters) => {
               const simY =
@@ -2409,25 +3164,6 @@ export function LiveOperationScreen({
                 </g>
               );
             })}
-
-            {/* Snap-to-layer Guides */}
-            {effectiveSnap &&
-              snapBoundaries.map((boundary) => {
-                const wy = simYToWorldY(boundary);
-                return (
-                  <line
-                    key={`snap-guide-${boundary}`}
-                    x1="0"
-                    y1={wy}
-                    x2={vbWidth}
-                    y2={wy}
-                    stroke="#38bdf8"
-                    strokeWidth="0.32"
-                    strokeDasharray="1.8 1.5"
-                    opacity="0.55"
-                  />
-                );
-              })}
 
             {/* STRICT FOG-OF-WAR REVEALED SUBSURFACE FORMATIONS */}
             {(activeParcel.aquifers ?? [])
@@ -2657,14 +3393,7 @@ export function LiveOperationScreen({
                     return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
                   })
                   .join(' ');
-                const isActive = well.status === 'active';
-                const matchedReservoirs = (well.tappedReservoirIds ?? [])
-                  .map((id) => activeParcel.reservoirs.find((res) => res.id === id))
-                  .filter((res): res is NonNullable<typeof res> => Boolean(res));
-                const isSubmergedInLava =
-                  isActive &&
-                  (matchedReservoirs.length === 0 ||
-                    matchedReservoirs.some((res) => isPipeWithinLavaBubble(well.path, res)));
+                const isSubmergedInLava = connectedSubmergedWellIds.has(well.id);
                 const lavaProgress = isSubmergedInLava
                   ? visualLavaMap[well.id] ?? well.lavaFillProgress01 ?? 1
                   : 0;
@@ -2675,6 +3404,13 @@ export function LiveOperationScreen({
                   ? getLavaFillPolylinePoints(fullPath, lavaProgress)
                   : [];
                 const lavaWorldPts = lavaFillPoints
+                  .map((p) => {
+                    const wp = simPointToWorld(p, vbWidth);
+                    return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                  })
+                  .join(' ');
+                const lavaUpwardWorldPts = [...lavaFillPoints]
+                  .reverse()
                   .map((p) => {
                     const wp = simPointToWorld(p, vbWidth);
                     return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
@@ -2700,11 +3436,10 @@ export function LiveOperationScreen({
                 const branchWorld = well.branchFromPoint
                   ? simPointToWorld(well.branchFromPoint, vbWidth)
                   : null;
+                const connectWorld = well.connectToPoint
+                  ? simPointToWorld(well.connectToPoint, vbWidth)
+                  : null;
                 const headWorld = well.path[0] ? simPointToWorld(well.path[0], vbWidth) : null;
-                const tipWorld =
-                  isActive && !isSubmergedInLava && well.path.length > 0
-                    ? simPointToWorld(well.path[well.path.length - 1], vbWidth)
-                    : null;
 
                 return (
                   <g key={well.id} className="tf-well-path">
@@ -2718,6 +3453,44 @@ export function LiveOperationScreen({
                       strokeLinejoin="round"
                       opacity="0.72"
                     />
+                    {/* Widened pipe outer casing & amber/gold bore wall */}
+                    {(well.wideSpans ?? []).map((span, sIdx) => {
+                      const spanPts = slicePolylineByFraction(
+                        well.path,
+                        span.start01,
+                        span.end01,
+                      );
+                      if (spanPts.length < 2) return null;
+                      const spanWorldPts = spanPts
+                        .map((p) => {
+                          const wp = simPointToWorld(p, vbWidth);
+                          return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                        })
+                        .join(' ');
+                      return (
+                        <g key={`wide-${well.id}-${sIdx}`}>
+                          <polyline
+                            points={spanWorldPts}
+                            fill="none"
+                            stroke="#0f172a"
+                            strokeWidth="4.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            opacity="0.88"
+                            className="tf-well-wide-span"
+                          />
+                          <polyline
+                            points={spanWorldPts}
+                            fill="none"
+                            stroke="#fbbf24"
+                            strokeWidth="3.0"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            opacity="0.9"
+                          />
+                        </g>
+                      );
+                    })}
                     {/* Cooled borehole wall */}
                     <polyline
                       points={wellWorldPts}
@@ -2728,7 +3501,7 @@ export function LiveOperationScreen({
                       strokeLinejoin="round"
                       strokeDasharray={well.status === 'blocked' ? '2 1.2' : undefined}
                     />
-                    {/* Bottom-to-top glowing lava fill across full path (including parent stem!) */}
+                    {/* Bottom-to-top glowing lava column & unmistakable upward animated flow pulses */}
                     {isSubmergedInLava && lavaFillPoints.length >= 2 && (
                       <>
                         <polyline
@@ -2740,32 +3513,166 @@ export function LiveOperationScreen({
                           strokeLinejoin="round"
                           className={!isPaused ? 'tf-pipe-erupting tf-lava-column' : 'tf-lava-column'}
                         />
-                        {!isPaused && (
-                          <polyline
-                            points={lavaWorldPts}
-                            fill="none"
-                            stroke="#fef08a"
-                            strokeWidth="0.75"
-                            strokeLinecap="round"
-                            strokeDasharray="1.8 4.0"
-                            opacity="0.92"
-                          />
-                        )}
+                        {/* Thicker glowing lava flow & brighter upward pulse inside widened spans when filled */}
+                        {lavaProgress >= 0.98 &&
+                          (well.wideSpans ?? []).map((span, sIdx) => {
+                            const spanPts = slicePolylineByFraction(
+                              well.path,
+                              span.start01,
+                              span.end01,
+                            );
+                            if (spanPts.length < 2) return null;
+                            const wideLavaPts = spanPts
+                              .map((p) => {
+                                const wp = simPointToWorld(p, vbWidth);
+                                return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                              })
+                              .join(' ');
+                            const wideLavaUpPts = [...spanPts]
+                              .reverse()
+                              .map((p) => {
+                                const wp = simPointToWorld(p, vbWidth);
+                                return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                              })
+                              .join(' ');
+                            return (
+                              <g key={`wide-lava-${well.id}-${sIdx}`}>
+                                <polyline
+                                  points={wideLavaPts}
+                                  fill="none"
+                                  stroke="#fb923c"
+                                  strokeWidth="2.8"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  opacity="0.95"
+                                />
+                                <polyline
+                                  points={wideLavaUpPts}
+                                  fill="none"
+                                  stroke="#fef08a"
+                                  strokeWidth="1.45"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  strokeDasharray="2.4 3.6"
+                                  opacity="0.98"
+                                  className={
+                                    isPaused ? 'tf-lava-flow-up is-paused' : 'tf-lava-flow-up'
+                                  }
+                                />
+                              </g>
+                            );
+                          })}
+                        <polyline
+                          points={lavaUpwardWorldPts}
+                          fill="none"
+                          stroke="#fef08a"
+                          strokeWidth="1.05"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeDasharray="2.4 3.6"
+                          opacity="0.95"
+                          className={isPaused ? 'tf-lava-flow-up is-paused' : 'tf-lava-flow-up'}
+                        />
+                        <polyline
+                          points={lavaUpwardWorldPts}
+                          fill="none"
+                          stroke="#ffffff"
+                          strokeWidth="0.55"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeDasharray="0.9 5.1"
+                          opacity="0.88"
+                          className={isPaused ? 'tf-lava-flow-up-fast is-paused' : 'tf-lava-flow-up-fast'}
+                        />
                       </>
                     )}
-                    {/* Pipe tip marker when molten lava surface has dropped below pipe tip */}
-                    {tipWorld && (
-                      <circle
-                        cx={tipWorld.x}
-                        cy={tipWorld.y}
-                        r="1.35"
-                        fill="none"
-                        stroke="#fbbf24"
-                        strokeWidth="0.5"
-                        strokeDasharray="0.9 0.7"
-                        className="tf-pipe-above-lava-tip"
-                      />
-                    )}
+                    {/* Active point-to-point reaming progress & animated rotary reamer drill bit */}
+                    {well.activeReam && (() => {
+                      const ream = well.activeReam;
+                      const reamProgress = Math.max(
+                        0,
+                        Math.min(1, visualReamMap[well.id] ?? ream.progress01 ?? 0),
+                      );
+                      const targetPts = slicePolylineByFraction(
+                        well.path,
+                        ream.start01,
+                        ream.end01,
+                      );
+                      if (targetPts.length < 2) return null;
+                      const targetWorldPts = targetPts
+                        .map((p) => {
+                          const wp = simPointToWorld(p, vbWidth);
+                          return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                        })
+                        .join(' ');
+                      const activeEnd01 =
+                        ream.start01 + (ream.end01 - ream.start01) * reamProgress;
+                      const donePts = slicePolylineByFraction(
+                        well.path,
+                        ream.start01,
+                        activeEnd01,
+                      );
+                      const doneWorldPts =
+                        donePts.length >= 2
+                          ? donePts
+                              .map((p) => {
+                                const wp = simPointToWorld(p, vbWidth);
+                                return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                              })
+                              .join(' ')
+                          : '';
+                      const tipSim =
+                        donePts.length > 0 ? donePts[donePts.length - 1] : targetPts[0];
+                      const tipWorld = simPointToWorld(tipSim, vbWidth);
+                      return (
+                        <g className="tf-live-ream-well">
+                          <polyline
+                            points={targetWorldPts}
+                            fill="none"
+                            stroke="#fbbf24"
+                            strokeWidth="3.5"
+                            strokeDasharray="1.8 1.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            opacity="0.62"
+                          />
+                          {doneWorldPts && (
+                            <polyline
+                              points={doneWorldPts}
+                              fill="none"
+                              stroke="#fbbf24"
+                              strokeWidth="3.2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              opacity="0.95"
+                            />
+                          )}
+                          <g
+                            className="tf-ream-bit"
+                            transform={`translate(${tipWorld.x}, ${tipWorld.y})`}
+                          >
+                            <g className={isPaused ? '' : 'tf-drill-head-vibrate'}>
+                              <circle
+                                cx="0"
+                                cy="0"
+                                r="2.2"
+                                fill="#fbbf24"
+                                stroke="#081426"
+                                strokeWidth="0.45"
+                              />
+                              <polygon
+                                points="-2.5,0 0,-2.5 2.5,0 0,2.5"
+                                fill="#fef08a"
+                                stroke="#f97316"
+                                strokeWidth="0.3"
+                              />
+                              <circle cx="-2.4" cy="-1.6" r="0.55" fill="#fef08a" className="tf-spark" />
+                              <circle cx="2.4" cy="1.6" r="0.5" fill="#fb923c" className="tf-spark tf-spark-2" />
+                            </g>
+                          </g>
+                        </g>
+                      );
+                    })()}
                     {/* Glowing rising lava meniscus front before reaching exit hole */}
                     {lavaFrontWorld && (
                       <circle
@@ -2799,6 +3706,18 @@ export function LiveOperationScreen({
                           strokeWidth="0.4"
                         />
                       )
+                    )}
+                    {/* Pipe-to-pipe connection collar */}
+                    {connectWorld && (
+                      <circle
+                        cx={connectWorld.x}
+                        cy={connectWorld.y}
+                        r="1.35"
+                        fill="#fbbf24"
+                        stroke="#081426"
+                        strokeWidth="0.4"
+                        className="tf-pipe-connect-collar"
+                      />
                     )}
                   </g>
                 );
@@ -2961,8 +3880,38 @@ export function LiveOperationScreen({
               </g>
             )}
 
+            {/* Pipe-to-Pipe Connect Snap Target Indicator */}
+            {connectHoverTarget && (
+              <g
+                className="tf-connect-snap-indicator"
+                transform={`translate(${simXToWorldX(connectHoverTarget.branchFromPoint.x, vbWidth)}, ${simYToWorldY(connectHoverTarget.branchFromPoint.y)})`}
+              >
+                <circle
+                  cx="0"
+                  cy="0"
+                  r="3.1"
+                  fill="rgba(34, 211, 238, 0.22)"
+                  stroke="#fbbf24"
+                  strokeWidth="0.55"
+                  className="tf-branch-pulse"
+                />
+                <circle cx="0" cy="0" r="1.15" fill="#22d3ee" />
+                <rect x="-6" y="-5.6" width="12" height="3" rx="0.8" fill="#081426" opacity="0.9" />
+                <text
+                  x="0"
+                  y="-3.5"
+                  textAnchor="middle"
+                  fill="#67e8f9"
+                  fontSize="1.9"
+                  fontWeight="900"
+                >
+                  CONNECT
+                </text>
+              </g>
+            )}
+
             {/* User Plotted Borehole Preview */}
-            {resolvedPath.length >= 2 && (
+            {!reamMode && resolvedPath.length >= 2 && (
               <g className="tf-planned-borehole">
                 <polyline
                   points={polylineWorldPoints}
@@ -2996,24 +3945,205 @@ export function LiveOperationScreen({
               </g>
             )}
 
-            {/* Hover Guide Preview Segment */}
-            {hoverPoint &&
+            {/* Ream Hover Target & Draft Point A -> Point B Selection Overlay */}
+            {reamHoverTarget && (
+              <g
+                className="tf-ream-hover-target"
+                transform={`translate(${simXToWorldX(reamHoverTarget.point.x, vbWidth)}, ${simYToWorldY(reamHoverTarget.point.y)})`}
+              >
+                <circle
+                  cx="0"
+                  cy="0"
+                  r="2.8"
+                  fill="rgba(251, 191, 36, 0.2)"
+                  stroke="#fbbf24"
+                  strokeWidth="0.5"
+                  className="tf-branch-pulse"
+                />
+                <circle cx="0" cy="0" r="1.1" fill="#fbbf24" />
+              </g>
+            )}
+
+            {reamMode && reamDraft && (() => {
+              const ptA = simPointToWorld(reamDraft.startPoint, vbWidth);
+              const ptB = reamDraft.endPoint
+                ? simPointToWorld(reamDraft.endPoint, vbWidth)
+                : null;
+              const draftSpanPts =
+                reamTargetWell && reamDraft.end01 !== null
+                  ? slicePolylineByFraction(
+                      reamTargetWell.path,
+                      reamDraft.start01,
+                      reamDraft.end01,
+                    )
+                  : [];
+              const draftWorldPts =
+                draftSpanPts.length >= 2
+                  ? draftSpanPts
+                      .map((p) => {
+                        const wp = simPointToWorld(p, vbWidth);
+                        return `${wp.x.toFixed(2)},${wp.y.toFixed(2)}`;
+                      })
+                      .join(' ')
+                  : '';
+              const midSim =
+                draftSpanPts.length > 0
+                  ? draftSpanPts[Math.floor(draftSpanPts.length / 2)]
+                  : reamDraft.endPoint ?? reamDraft.startPoint;
+              const midWorld = simPointToWorld(midSim, vbWidth);
+              const spanColor =
+                isReamSpanTooShort || isReamAlreadyWidened || isReamUnaffordable
+                  ? '#ef4444'
+                  : '#22d3ee';
+
+              return (
+                <g className="tf-ream-draft-overlay">
+                  {draftWorldPts && (
+                    <polyline
+                      points={draftWorldPts}
+                      fill="none"
+                      stroke={spanColor}
+                      strokeWidth="3.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      opacity="0.86"
+                    />
+                  )}
+                  <circle
+                    cx={ptA.x}
+                    cy={ptA.y}
+                    r="1.9"
+                    fill="#fbbf24"
+                    stroke="#081426"
+                    strokeWidth="0.45"
+                  />
+                  <text
+                    x={ptA.x + 2.8}
+                    y={ptA.y - 1.5}
+                    fill="#fef08a"
+                    fontSize="2.2"
+                    fontWeight="900"
+                  >
+                    A
+                  </text>
+                  {ptB && (
+                    <>
+                      <circle
+                        cx={ptB.x}
+                        cy={ptB.y}
+                        r="1.9"
+                        fill={spanColor}
+                        stroke="#081426"
+                        strokeWidth="0.45"
+                      />
+                      <text
+                        x={ptB.x + 2.8}
+                        y={ptB.y - 1.5}
+                        fill="#e0f2fe"
+                        fontSize="2.2"
+                        fontWeight="900"
+                      >
+                        B
+                      </text>
+                    </>
+                  )}
+                  {reamEstimate && (
+                    <g
+                      className="tf-ream-draft-badge"
+                      transform={`translate(${Math.min(vbWidth - 22, midWorld.x + 6)}, ${Math.max(WORLD_SURFACE_Y + 4, midWorld.y - 3)})`}
+                    >
+                      <rect
+                        x="-1"
+                        y="-3.2"
+                        width="21"
+                        height="4.4"
+                        rx="1.1"
+                        fill="#081426"
+                        stroke={spanColor}
+                        strokeWidth="0.38"
+                        opacity="0.94"
+                      />
+                      <text
+                        x="9.5"
+                        y="-0.3"
+                        textAnchor="middle"
+                        fill="#fef08a"
+                        fontSize="2.0"
+                        fontWeight="900"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        €{reamEstimate.cost} · ×{reamEstimate.projectedMultiplier.toFixed(2)}
+                      </text>
+                    </g>
+                  )}
+                </g>
+              );
+            })()}
+
+            {/* Hover Guide Preview Segment + Floating Drag -€cost Pill */}
+            {(connectHoverTarget || (hoverPoint && hoverPoint.y > SURFACE_Y)) &&
               !scanTargetMode &&
               !moveRigMode &&
+              !reamMode &&
               resolvedPath.length >= 1 &&
-              hoverPoint.y > SURFACE_Y &&
-              !branchHoverTarget && (
-                <line
-                  x1={simXToWorldX(resolvedPath[resolvedPath.length - 1].x, vbWidth)}
-                  y1={simYToWorldY(resolvedPath[resolvedPath.length - 1].y)}
-                  x2={simXToWorldX(hoverPoint.x, vbWidth)}
-                  y2={simYToWorldY(hoverPoint.y)}
-                  stroke="#7dd3fc"
-                  strokeWidth="0.65"
-                  strokeDasharray="1.5 1.5"
-                  opacity="0.52"
-                />
-              )}
+              !branchHoverTarget && (() => {
+                const previewTarget = connectHoverTarget
+                  ? connectHoverTarget.branchFromPoint
+                  : hoverPoint!;
+                const hx = simXToWorldX(previewTarget.x, vbWidth);
+                const hy = simYToWorldY(previewTarget.y);
+                const previewEst = estimateDrillCost(
+                  activeParcel,
+                  [...resolvedPath, previewTarget],
+                  {
+                    ...drillOptions,
+                    snapEnabled: false,
+                    snapToLayer: false,
+                    parentWells: undefined,
+                  },
+                );
+                return (
+                  <g>
+                    <line
+                      x1={simXToWorldX(resolvedPath[resolvedPath.length - 1].x, vbWidth)}
+                      y1={simYToWorldY(resolvedPath[resolvedPath.length - 1].y)}
+                      x2={hx}
+                      y2={hy}
+                      stroke="#7dd3fc"
+                      strokeWidth="0.65"
+                      strokeDasharray="1.5 1.5"
+                      opacity="0.52"
+                    />
+                    <g
+                      className="tf-drag-cost-pill"
+                      transform={`translate(${Math.min(vbWidth - 18, hx + 4)}, ${Math.max(SURFACE_Y + 4, hy - 3)})`}
+                    >
+                      <rect
+                        x="-1"
+                        y="-3.1"
+                        width="14.5"
+                        height="4.2"
+                        rx="1.1"
+                        fill="#081426"
+                        stroke="#38bdf8"
+                        strokeWidth="0.35"
+                        opacity="0.92"
+                      />
+                      <text
+                        x="6.2"
+                        y="-0.3"
+                        textAnchor="middle"
+                        fill="#fde68a"
+                        fontSize="2.2"
+                        fontWeight="900"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        −€{previewEst.cost}
+                      </text>
+                    </g>
+                  </g>
+                );
+              })()}
           </g>
 
           {/* ==============================================================
@@ -3462,9 +4592,15 @@ export function LiveOperationScreen({
 
             for (const hole of activeWellheads) {
               const idleHere = activePlant.rovers.filter(
-                (r) => r.state === 'idle' && Math.abs(r.x - hole.x) <= 0.15,
+                (r) =>
+                  r.state === 'idle' &&
+                  Math.abs(r.x - hole.x) <= 0.15 &&
+                  !(r.duty === 'depot' && (!hasDepot || depotStoredTH >= depotCapacityTH - 1e-6)),
               );
-              const firstSpout = idleHere.find((r) => r.cargoTH > 0) ?? idleHere[0];
+              const firstSpout =
+                idleHere.length > 0
+                  ? idleHere.reduce((best, curr) => (curr.cargoTH > best.cargoTH ? curr : best), idleHere[0])
+                  : undefined;
               if (firstSpout) {
                 spoutRoverByHoleId.set(hole.id, firstSpout.id);
               }
@@ -3715,7 +4851,66 @@ export function LiveOperationScreen({
             );
           })}
         </svg>
+
+        {showTutorial && !localTutorialDismissed && (
+          <div className="tf-tutorial-card" role="dialog" aria-label={isDe ? 'Schicht-Einführung' : 'First-Shift Holotutorial'}>
+            <div className="tf-tutorial-card-head">
+              <span>{isDe ? '🛰 Holo-Briefing' : '🛰 First-Shift Holotutorial'}</span>
+              <button
+                type="button"
+                className="tf-dock-pill tf-dock-pill--quiet"
+                onClick={() => {
+                  setLocalTutorialDismissed(true);
+                  onDismissTutorial?.();
+                }}
+              >
+                {isDe ? 'Tutorial überspringen' : 'Skip Tutorial'}
+              </button>
+            </div>
+            <span>
+              {isDe
+                ? '1) Scan-Auto (Q) senden · 2) Ins Lavafeld bohren · 3) Links/Rechts-Räder steuern Transporter · Hotkeys: Space/1-3/Q/M/T/Z/F.'
+                : '1) Send Scan Car (Q) · 2) Drill into lava bubble · 3) Dial Left/Right exchange wheels · Hotkeys: Space/1-3/Q/M/T/Z/F.'}
+            </span>
+          </div>
+        )}
       </div>
+
+      {loanModalOpen && (
+        <div className="tf-loan-modal-backdrop" role="dialog" aria-modal="true" aria-label={isDe ? 'Orbital-Kreditterminal' : 'Orbital Credit Terminal'}>
+          <div className="tf-loan-modal">
+            <h2>💳 {isDe ? 'Orbital-Kreditterminal' : 'Orbital Credit Terminal'}</h2>
+            <p>
+              {isDe
+                ? `Notfall-Liquidität aufnehmen (+${Math.round(loanInterestRate * 100)}% Zinsen beim Schichtabschluss). Aktuelle Schuld: €${Math.round(debtPrincipal)} / €${Math.round(loanLimit)}.`
+                : `Draw emergency shift credit (+${Math.round(loanInterestRate * 100)}% interest settled at round end). Current debt: €${Math.round(debtPrincipal)} / €${Math.round(loanLimit)}.`}
+            </p>
+            <div className="tf-loan-actions">
+              {ORBITAL_LOAN_DEFAULTS.increments.map((amt) => {
+                const disabled = debtPrincipal + localLoanAmount + amt > loanLimit;
+                return (
+                  <button
+                    key={amt}
+                    type="button"
+                    className="tf-btn tf-btn--cta"
+                    disabled={disabled}
+                    onClick={() => handleBorrowLoan(amt)}
+                  >
+                    +€{amt} {isDe ? 'Kredit' : 'Loan'}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className="tf-btn tf-btn--quiet"
+                onClick={() => setLoanModalOpen(false)}
+              >
+                {isDe ? 'Schließen' : 'Close'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

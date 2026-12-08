@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createRoundSession } from '../../src/game/session';
+import { createRoundSession, setDispatchPolicy } from '../../src/game/session';
 import {
   clearRoundSession,
   clearSavedSession,
@@ -187,5 +187,77 @@ describe('local round persistence (SaveSystem)', () => {
     expect(migratedCompleted?.plant.roundDurationSeconds).toBe(600);
     expect(migratedCompleted?.plant.operatingState).toBe('completed');
     expect(migratedCompleted?.plant.roundTimeRemainingSeconds).toBe(0);
+  });
+
+  it('normalizes loaded rovers from older sessions to current tier capacities and clamps cargoTH', () => {
+    const storage = memoryStorage();
+    const session = createRoundSession(101);
+    const legacySession = {
+      ...session,
+      roverCapacityLevel: 1,
+      plant: {
+        ...session.plant,
+        roverCapacityLevel: 1,
+        rovers: [
+          {
+            ...session.plant.rovers[0],
+            capacityTH: 80,
+            speedUnitsPerSec: 12,
+            cargoTH: 65,
+          },
+        ],
+      },
+    };
+    storage.setItem(ROUND_SESSION_KEY, JSON.stringify(legacySession));
+    const loadedLv1 = loadSession(storage);
+    expect(loadedLv1?.plant.rovers[0].capacityTH).toBe(24);
+    expect(loadedLv1?.plant.rovers[0].speedUnitsPerSec).toBe(16);
+    expect(loadedLv1?.plant.rovers[0].cargoTH).toBe(24);
+    expect(loadedLv1?.rovers?.[0].capacityTH).toBe(24);
+    expect(loadedLv1?.rovers?.[0].cargoTH).toBe(24);
+
+    const legacyLv2 = {
+      ...session,
+      roverCapacityLevel: 2,
+      plant: {
+        ...session.plant,
+        roverCapacityLevel: 2,
+        rovers: [
+          {
+            ...session.plant.rovers[0],
+            capacityTH: 130,
+            speedUnitsPerSec: 18,
+            cargoTH: 15,
+          },
+        ],
+      },
+    };
+    storage.setItem(ROUND_SESSION_KEY, JSON.stringify(legacyLv2));
+    const loadedLv2 = loadSession(storage);
+    expect(loadedLv2?.plant.rovers[0].capacityTH).toBe(39);
+    expect(loadedLv2?.plant.rovers[0].speedUnitsPerSec).toBe(21);
+    expect(loadedLv2?.plant.rovers[0].cargoTH).toBe(15);
+  });
+
+  it('persists autoFollowBestMarket and per-side marketSeed across save/load roundtrips', () => {
+    const storage = memoryStorage();
+    let session = createRoundSession(123);
+    expect(session.plant.autoFollowBestMarket).toBe(false);
+    expect(typeof session.plant.markets.west.marketSeed).toBe('number');
+    expect(typeof session.plant.markets.east.marketSeed).toBe('number');
+
+    session = setDispatchPolicy(session, 'auto');
+    expect(session.plant.autoFollowBestMarket).toBe(true);
+    const westSeed = session.plant.markets.west.marketSeed;
+    const eastSeed = session.plant.markets.east.marketSeed;
+
+    saveSession(session, storage);
+    const loaded = loadSession(storage);
+
+    expect(loaded?.plant.autoFollowBestMarket).toBe(true);
+    expect(loaded?.plant.markets.west.marketSeed).toBe(westSeed);
+    expect(loaded?.plant.markets.east.marketSeed).toBe(eastSeed);
+    expect(loaded?.markets?.west.marketSeed).toBe(westSeed);
+    expect(loaded?.markets?.east.marketSeed).toBe(eastSeed);
   });
 });

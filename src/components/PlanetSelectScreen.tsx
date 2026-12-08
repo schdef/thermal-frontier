@@ -1,13 +1,23 @@
 import { useState } from 'react';
+import { AlienAvatar } from './AlienAvatar';
 import { useI18n } from '../i18n/I18nContext';
-import { PLANET_CONFIGS, type PlanetInfo } from '../simulation/constants';
-import type { PlanetConfig } from '../simulation/types';
+import {
+  COMMANDER_PROFILES,
+  PLANET_CONFIGS,
+  PLANET_UNLOCK_THRESHOLDS,
+  type PlanetInfo,
+} from '../simulation/constants';
+import type { CommanderId, PlanetConfig } from '../simulation/types';
 
 export interface PlanetSelectScreenProps {
   currentPlanet?: PlanetInfo | PlanetConfig;
   campaignRound: number;
   playerCash: number;
   hasSavedGame?: boolean;
+  selectedCommanderId?: CommanderId;
+  unlockedPlanetIds?: string[];
+  playerNetWorth?: number;
+  onSelectCommander?: (commanderId: CommanderId) => void;
   onStartRound: (planetId?: string) => void;
   onNewGame?: () => void;
   onContinue?: () => void;
@@ -63,7 +73,10 @@ const PREVIEW_EXTRAS: PlanetDisplayItem[] = [
   },
 ];
 
-function mapConfigToDisplay(config: PlanetConfig): PlanetDisplayItem {
+function mapConfigToDisplay(
+  config: PlanetConfig,
+  unlockedPlanetIds: string[] = ['zephyr-7'],
+): PlanetDisplayItem {
   const icon =
     config.id === 'zephyr-7'
       ? '🌋'
@@ -80,11 +93,13 @@ function mapConfigToDisplay(config: PlanetConfig): PlanetDisplayItem {
         ? 'Moderate'
         : 'Standard';
 
+  const isPlayable = Boolean(config.playable || unlockedPlanetIds.includes(config.id));
+
   return {
     id: config.id,
     name: config.name,
-    playable: config.playable,
-    badge: config.playable ? 'ACTIVE SECTOR' : 'LOCKED SECTOR',
+    playable: isPlayable,
+    badge: isPlayable ? 'ACTIVE SECTOR' : 'LOCKED SECTOR',
     thermalPotential: config.thermalPotential,
     thermalDetail: `${config.thermalPotentialRange[0]}–${config.thermalPotentialRange[1]}°C`,
     mineralPotential: config.mineralPotential,
@@ -97,29 +112,35 @@ function mapConfigToDisplay(config: PlanetConfig): PlanetDisplayItem {
   };
 }
 
-const PLANET_ITEMS: PlanetDisplayItem[] = [
-  ...PLANET_CONFIGS.map(mapConfigToDisplay),
-  ...PREVIEW_EXTRAS,
-];
-
 export function PlanetSelectScreen({
   currentPlanet,
   campaignRound,
   playerCash,
   hasSavedGame = false,
+  selectedCommanderId = 'solis',
+  unlockedPlanetIds = ['zephyr-7'],
+  playerNetWorth,
+  onSelectCommander,
   onStartRound,
   onNewGame,
   onContinue,
   onResetGame,
 }: PlanetSelectScreenProps) {
+  const planetItems: PlanetDisplayItem[] = [
+    ...PLANET_CONFIGS.map((cfg) => mapConfigToDisplay(cfg, unlockedPlanetIds)),
+    ...PREVIEW_EXTRAS,
+  ];
   const initialIndex = Math.max(
     0,
-    PLANET_ITEMS.findIndex((item) => item.id === currentPlanet?.id),
+    planetItems.findIndex((item) => item.id === currentPlanet?.id),
   );
   const [selectedPlanetIndex, setSelectedPlanetIndex] = useState(initialIndex);
   const { lang, setLang, money, t } = useI18n();
-  const planet = PLANET_ITEMS[selectedPlanetIndex] ?? PLANET_ITEMS[0];
+  const planet = planetItems[selectedPlanetIndex] ?? planetItems[0];
   const isDe = lang === 'de';
+  const activeCommander =
+    COMMANDER_PROFILES.find((c) => c.id === selectedCommanderId) ?? COMMANDER_PROFILES[0];
+  const unlockReq = PLANET_UNLOCK_THRESHOLDS[planet.id];
   const localizeTrait = (val: string): string => {
     if (!isDe) return val;
     const map: Record<string, string> = {
@@ -253,6 +274,56 @@ export function PlanetSelectScreen({
 
           <p className="tf-planet-card-desc">{planet.description}</p>
 
+          {/* Deep-Space Sci-Fi Commander & Faction Selection */}
+          <div className="tf-commander-strip" role="group" aria-label={isDe ? 'Commander wählen' : 'Select Commander'}>
+            <div className="tf-commander-strip-head">
+              <span>{isDe ? '🚀 Commander & Fraktion' : '🚀 Commander & Corp'}</span>
+              <small>
+                {activeCommander.emblem} {activeCommander.corporation}
+              </small>
+            </div>
+            <div className="tf-commander-showcase">
+              <AlienAvatar
+                characterId={activeCommander.id}
+                size={46}
+                mood="happy"
+                accentColor={activeCommander.color}
+                label={activeCommander.name}
+              />
+              <div className="tf-commander-showcase-copy">
+                <strong>{activeCommander.name}</strong>
+                <span>{isDe ? activeCommander.titleDe : activeCommander.title}</span>
+              </div>
+            </div>
+            <div className="tf-commander-pills">
+              {COMMANDER_PROFILES.map((profile) => {
+                const selected = profile.id === activeCommander.id;
+                return (
+                  <button
+                    key={profile.id}
+                    type="button"
+                    className={`tf-commander-pill ${selected ? 'is-selected' : ''}`}
+                    aria-pressed={selected}
+                    title={isDe ? profile.perkSummaryDe : profile.perkSummary}
+                    onClick={() => onSelectCommander?.(profile.id)}
+                  >
+                    <AlienAvatar
+                      characterId={profile.id}
+                      size={18}
+                      mood={selected ? 'happy' : 'idle'}
+                      accentColor={profile.color}
+                    />
+                    <span>{profile.name.split(' ').slice(-1)[0]}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <small className="tf-commander-perk">
+              <strong>{activeCommander.name}:</strong>{' '}
+              {isDe ? activeCommander.perkSummaryDe : activeCommander.perkSummary}
+            </small>
+          </div>
+
           <div className="tf-planet-card-actions">
             <button
               type="button"
@@ -306,7 +377,7 @@ export function PlanetSelectScreen({
               role="tablist"
               aria-label="Planet pagination"
             >
-              {PLANET_ITEMS.map((choice, idx) => (
+              {planetItems.map((choice, idx) => (
                 <button
                   key={choice.id}
                   type="button"
@@ -476,9 +547,13 @@ export function PlanetSelectScreen({
 
           {!planet.playable && (
             <div className="tf-locked-overlay-pill">
-              {isDe
-                ? '🔒 Vorschau gesperrt — Wähle Zephyr-7 zum Starten'
-                : '🔒 Locked Preview — Select Zephyr-7 to Launch'}
+              {unlockReq
+                ? isDe
+                  ? `🔒 Gesperrt — Ab ${money(unlockReq)} Vermögen (${money(playerNetWorth ?? playerCash)})`
+                  : `🔒 Locked — Unlocks at ${money(unlockReq)} Net Worth`
+                : isDe
+                  ? '🔒 Vorschau gesperrt — Wähle Zephyr-7 zum Starten'
+                  : '🔒 Locked Preview — Select Zephyr-7 to Launch'}
             </div>
           )}
         </div>
@@ -489,7 +564,7 @@ export function PlanetSelectScreen({
           aria-label="Planet selection buttons"
         >
           <span className="tf-hex-column-label">{isDe ? 'SEKTOREN' : 'SECTORS'}</span>
-          {PLANET_ITEMS.map((choice, index) => {
+          {planetItems.map((choice, index) => {
             const isActive = index === selectedPlanetIndex;
             return (
               <button

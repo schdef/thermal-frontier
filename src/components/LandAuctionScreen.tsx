@@ -1,7 +1,19 @@
 import { useEffect, useMemo, useState } from 'react';
+import { AlienAvatar } from './AlienAvatar';
 import { useI18n } from '../i18n/I18nContext';
-import { RIVAL_COMPANIES, SIMULATION_DEFAULTS } from '../simulation/constants';
-import type { AuctionState, BidderId, Parcel as SimParcel, RivalCompany } from '../simulation/types';
+import {
+  COMMANDER_PROFILES,
+  RIVAL_COMPANIES,
+  SIMULATION_DEFAULTS,
+  getCommanderProfile,
+} from '../simulation/constants';
+import type {
+  AuctionState,
+  BidderId,
+  CommanderId,
+  Parcel as SimParcel,
+  RivalCompany,
+} from '../simulation/types';
 import type { Parcel as UiParcel } from '../ui/types';
 
 export interface LandAuctionScreenProps {
@@ -9,6 +21,7 @@ export interface LandAuctionScreenProps {
   rawParcels?: SimParcel[];
   auctions?: Record<string, AuctionState>;
   rivals?: RivalCompany[];
+  selectedCommanderId?: CommanderId;
   budget: number;
   committedCash?: number;
   selectedParcelId?: string;
@@ -59,6 +72,7 @@ export function LandAuctionScreen({
   rawParcels,
   auctions,
   rivals: propRivals,
+  selectedCommanderId = 'solis',
   budget,
   committedCash = 0,
   selectedParcelId,
@@ -80,6 +94,7 @@ export function LandAuctionScreen({
   const { lang, money, compactMoney } = useI18n();
   const isDe = lang === 'de';
   const gridCols = SIMULATION_DEFAULTS.parcelGridCols;
+  const playerProfile = getCommanderProfile(selectedCommanderId);
 
   const selectedParcel =
     parcels.find((p) => p.id === selectedParcelId) ??
@@ -234,8 +249,33 @@ export function LandAuctionScreen({
     return result;
   }, [rawParcels, gridCols]);
 
-  // Disable bidding on other parcels once the player secures 1 parcel or if already drilled
-  const canPlayerBidOnSelected = isOpen && !playerWon && !isSelectedDrilled;
+  // Enforce single active bid at a time: lock bidding on other parcels while player leads an open parcel
+  const playerLeadingOtherParcelId = useMemo(() => {
+    if (!auctions) return null;
+    for (const [parcelId, auc] of Object.entries(auctions)) {
+      if (
+        auc &&
+        auc.status === 'open' &&
+        auc.highBidder === 'player' &&
+        parcelId !== selectedParcel.id
+      ) {
+        return parcelId;
+      }
+    }
+    return null;
+  }, [auctions, selectedParcel.id]);
+
+  const playerLeadingOtherParcelNumber = useMemo(() => {
+    if (!playerLeadingOtherParcelId) return null;
+    const idx = parcels.findIndex((p) => p.id === playerLeadingOtherParcelId);
+    return idx >= 0 ? idx + 1 : null;
+  }, [playerLeadingOtherParcelId, parcels]);
+
+  const playerLockedByActiveBid = Boolean(playerLeadingOtherParcelId);
+
+  // Disable bidding on other parcels once the player secures 1 parcel, leads another open bid, or if already drilled
+  const canPlayerBidOnSelected =
+    isOpen && !playerWon && !isSelectedDrilled && !playerLockedByActiveBid;
 
   const [bidBump, setBidBump] = useState<number>(0);
   useEffect(() => {
@@ -603,9 +643,18 @@ export function LandAuctionScreen({
               title={isDe ? 'Deine Firma (max. 1 Sektor)' : 'Your company (1 parcel max)'}
             >
               <div className="tf-rival-chip-top">
-                <span className="tf-rival-emblem" aria-hidden="true">
-                  ★
-                </span>
+                <AlienAvatar
+                  characterId={playerProfile.id}
+                  size={24}
+                  mood={
+                    playerWon
+                      ? 'happy'
+                      : activeHighBidder === 'player'
+                        ? 'competitive'
+                        : 'idle'
+                  }
+                  accentColor="#22c55e"
+                />
                 <span className="tf-rival-name">{isDe ? 'Du' : 'You'}</span>
               </div>
               <div className="tf-rival-meta">
@@ -638,6 +687,10 @@ export function LandAuctionScreen({
                 selectedAuction?.rivalBudgets?.[
                   displayRivals.findIndex((r) => r.id === rival.id)
                 ] ?? rival.budget;
+              const rivalProfile = COMMANDER_PROFILES.find(
+                (p) => p.corporation === rival.name,
+              );
+              const rivalAvatarId = rivalProfile?.id ?? rival.id;
 
               return (
                 <div
@@ -649,9 +702,20 @@ export function LandAuctionScreen({
                   title={`${rival.name} (${rival.personality})`}
                 >
                   <div className="tf-rival-chip-top">
-                    <span className="tf-rival-emblem" aria-hidden="true">
-                      {rival.emblem}
-                    </span>
+                    <AlienAvatar
+                      characterId={rivalAvatarId}
+                      size={22}
+                      mood={
+                        rivalSecured
+                          ? 'happy'
+                          : isLeading
+                            ? 'competitive'
+                            : isDropped
+                              ? 'sad'
+                              : 'idle'
+                      }
+                      accentColor={rival.color}
+                    />
                     <span className="tf-rival-name">
                       {rival.name.split(' ')[0]}
                     </span>
@@ -818,7 +882,11 @@ export function LandAuctionScreen({
                   ? isDe
                     ? `Du hast Sektor #${playerSecured?.parcelNumber ?? 1} (${playerSecured?.parcelName ?? selectedParcel.name}) gesichert! 1-Sektor-Limit erreicht.`
                     : `You secured Parcel #${playerSecured?.parcelNumber ?? 1} (${playerSecured?.parcelName ?? selectedParcel.name})! 1-parcel limit reached — bidding on other parcels is locked.`
-                  : auctionEnded
+                  : playerLockedByActiveBid
+                    ? isDe
+                      ? `Aktives Gebot auf Sektor #${playerLeadingOtherParcelNumber ?? '?'} — erst überboten werden oder zurückziehen`
+                      : `Active bid on Parcel #${playerLeadingOtherParcelNumber ?? '?'} — wait to be outbid or withdraw before bidding elsewhere`
+                    : auctionEnded
                     ? isDe
                       ? `Konkurrenz hat diesen Sektor gewonnen (${formatBidderName(activeHighBidder, displayRivals)}). Wähle ein anderes freies Feld.`
                       : `The rivals won this parcel (${formatBidderName(activeHighBidder, displayRivals)}). Select another card to bid.`

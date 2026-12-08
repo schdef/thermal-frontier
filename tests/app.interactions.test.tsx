@@ -427,6 +427,7 @@ describe('playable round controls', () => {
   });
 
   it('+1k button adds $1,000 credits in full App Live Ops flow without inflating sales and displays 10:00 timer', async () => {
+    vi.useFakeTimers();
     const base = createRoundSession(42, 1000, { initialPhase: 'operate' });
     const ownedId = base.parcels[0].id;
     saveSession({
@@ -458,6 +459,9 @@ describe('playable round controls', () => {
     await act(async () => finishBtn.click());
     expect(container.textContent).toContain('Round Report');
     expect(container.textContent).toContain('Electricity revenue');
+    expect(container.textContent).toContain('Time bonus (time left)');
+    expect(loadSession()?.cash).toBe(3_000);
+    expect(loadSession()?.settlement?.timeBonus).toBe(1_000);
 
     await act(async () => root.unmount());
     container.remove();
@@ -582,6 +586,104 @@ describe('playable round controls', () => {
     expect(container.textContent).toContain('Guthaben');
     expect(container.textContent).toContain('Aktuelles Gebot');
     expect(localStorage.getItem('thermal-frontier-lang')).toBe('de');
+
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it('starts point-to-point pipe widening via Widen Pipe tool in full App Live Ops flow', async () => {
+    vi.useFakeTimers();
+    const base = createRoundSession(42, 1500, { initialPhase: 'operate' });
+    const ownedId = base.parcels[0].id;
+    const completedWell = {
+      id: 'well-ream-1',
+      name: 'W-01',
+      parcelId: ownedId,
+      path: [
+        { x: 50, y: 18 },
+        { x: 50, y: 80 },
+      ],
+      totalLength: 62,
+      maxDepth: 400,
+      cost: 80,
+      crossedLayers: ['ashstone', 'obsidian'],
+      intersectedFaults: [],
+      intersectedAquifers: [],
+      tappedReservoirIds: [],
+      flowContribution: 8,
+      wellheadTempC: 250,
+      status: 'active' as const,
+      drillProgress01: 1,
+      lavaFillProgress01: 1,
+    };
+    saveSession({
+      ...base,
+      ownedParcelId: ownedId,
+      ownedParcelIds: [ownedId],
+      selectedParcelId: ownedId,
+      wells: [completedWell],
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => root.render(<App />));
+
+    const widenToolBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Widen Pipe'),
+    ) as HTMLButtonElement;
+    expect(widenToolBtn).toBeTruthy();
+    expect(widenToolBtn.disabled).toBe(false);
+
+    await act(async () => widenToolBtn.click());
+    expect(widenToolBtn.getAttribute('aria-pressed')).toBe('true');
+
+    const svg = container.querySelector('.tf-live-world-svg') as SVGSVGElement;
+    expect(svg).toBeTruthy();
+    svg.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        width: 180,
+        height: 94,
+        right: 180,
+        bottom: 94,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const toClient = (simX: number, simY: number) => ({
+      clientX: 15 + (simX / 100) * 150,
+      clientY: 17.5 + ((simY - 18) / 82) * 73.5,
+    });
+    const ptA = toClient(50, 28);
+    const ptB = toClient(50, 68);
+    const makeEvt = (type: string, coords: { clientX: number; clientY: number }) =>
+      Object.assign(new MouseEvent(type, { ...coords, bubbles: true }), { pointerId: 1 });
+
+    await act(async () => {
+      svg.dispatchEvent(makeEvt('pointerdown', ptA));
+      svg.dispatchEvent(makeEvt('pointerup', ptA));
+    });
+    await act(async () => {
+      svg.dispatchEvent(makeEvt('pointerdown', ptB));
+      svg.dispatchEvent(makeEvt('pointerup', ptB));
+    });
+
+    const widenConfirmBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Widen (€'),
+    ) as HTMLButtonElement;
+    expect(widenConfirmBtn).toBeTruthy();
+    expect(widenConfirmBtn.disabled).toBe(false);
+
+    await act(async () => widenConfirmBtn.click());
+
+    const updated = loadSession();
+    expect(updated?.wells[0].activeReam).toBeTruthy();
+    expect((updated?.cash ?? 1500)).toBeLessThan(1500);
+    expect(container.querySelector('.tf-live-ream-well')).toBeTruthy();
 
     await act(async () => root.unmount());
     container.remove();
